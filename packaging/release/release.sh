@@ -75,12 +75,17 @@ if [ $windows = 1 ]; then
     if [ -n "$ready" ]; then
         echo "They are in the draft already."
     else
-        gh workflow run build.yml --ref "$branch" -f "release=$tag"
-        for _ in $(seq 30); do
-            sleep 3
-            run=$(gh run list --workflow build.yml --event workflow_dispatch --commit "$head" --json databaseId,status --jq '[.[] | select(.status != "completed")][0].databaseId // ""')
-            [ -z "$run" ] || break
-        done
+        find_run() { gh run list --workflow build.yml --event workflow_dispatch --commit "$head" --json databaseId,status,displayTitle --jq "[.[] | select(.status != \"completed\" and .displayTitle == \"build $tag\")][0].databaseId // \"\""; }
+        # One may be going on already, such as the failed part of an earlier one.
+        run=$(find_run)
+        if [ -z "$run" ]; then
+            gh workflow run build.yml --ref "$branch" -f "release=$tag"
+            for _ in $(seq 30); do
+                sleep 3
+                run=$(find_run)
+                [ -z "$run" ] || break
+            done
+        fi
         [ -n "$run" ] || die "the build on GitHub did not start"
         echo "$project/actions/runs/$run"
     fi
@@ -115,7 +120,7 @@ tar -czf "$work/tinyasr-${asr:0:12}-source.tar.gz" --exclude '*/models/*.tzf.gz'
 if [ $windows = 1 ]; then
     if [ -n "$run" ]; then
         step "Waiting for Windows"
-        gh run watch "$run" --exit-status --interval 15 >/dev/null || die "the build on GitHub failed: $project/actions/runs/$run"
+        gh run watch "$run" --exit-status --interval 15 >/dev/null || die "the build on GitHub failed: $project/actions/runs/$run  If only chance was to blame: gh run rerun $run --failed, and this script again"
     fi
     gh release download "$tag" --pattern "BloodFlow-$version-setup.exe" --pattern "BloodFlow-$version-windows-x64.zip" --pattern "BloodFlow-$version-SHA256SUMS.txt" --dir "$work"
     # Made on Windows, with its line ends.

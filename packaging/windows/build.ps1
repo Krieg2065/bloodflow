@@ -28,7 +28,12 @@ function Build-Exe {
     if ($LASTEXITCODE -ne 0) { throw "blood build failed with exit code $LASTEXITCODE" }
 }
 
+# GitHub makes the helper in a job of its own and keeps it, as long as nothing it is made of changes.
 function Build-Helper {
+    if ($env:BLOODFLOW_HELPER_READY -eq '1') {
+        if (-not (Test-Path "$root\build\helper\bloodflow-clean.exe")) { throw 'BLOODFLOW_HELPER_READY is set, but there is no helper' }
+        return
+    }
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\helper.ps1" | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "the helper build failed with exit code $LASTEXITCODE" }
 }

@@ -29,7 +29,8 @@ mkdir -p "$work" "$app/Contents/MacOS" "$app/Contents/Resources/models" "$app/Co
     "$app/Contents/Resources/sounds" "$app/Contents/Resources/Licenses"
 
 cd "$root"
-"$here/helper.sh"
+# GitHub keeps the helper from one run to the next, as long as nothing it is made of changes.
+if [ "${BLOODFLOW_HELPER_READY:-}" = 1 ]; then [ -x "$root/build/helper/bloodflow-clean" ] || die "BLOODFLOW_HELPER_READY is set, but there is no helper"; else "$here/helper.sh"; fi
 "$here/blood.sh" build tinydictate.mac.app.main -o "$work/BloodFlow"
 [ "$(lipo -archs "$work/BloodFlow")" = arm64 ] || die "the program is not arm64"
 

@@ -1,4 +1,6 @@
 name: build
+# release.sh finds a run again by this name.
+run-name: "build ${{ inputs.release }}"
 
 on:
   push:
@@ -65,32 +67,28 @@ jobs:
       - name: Build the layer probe
         run: packaging/mac/blood.sh build tinydictate.mac.probe.main -o build/probe
 
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: kept
+        with:
+          path: build/helper/bloodflow-clean
+          key: helper-macos-${{ hashFiles('helper/**', 'packaging/mac/helper.sh') }}
+
       # Signed ad hoc here; the published app is built and signed on the maintainer's Mac.
       - name: Package
+        env:
+          BLOODFLOW_HELPER_READY: ${{ steps.kept.outputs.cache-hit == 'true' && '1' || '' }}
         run: packaging/mac/build.sh
 
-  windows:
+  # The Windows half: one job for each thing that can go on beside the others. What failed can be run again alone, with
+  # `gh run rerun RUN --failed`.
+  windows-check:
     runs-on: windows-latest
-    permissions:
-      contents: write
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Install Blood
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $script = Join-Path $env:RUNNER_TEMP 'install.ps1'
-          Invoke-WebRequest -OutFile $script `
-            "https://raw.githubusercontent.com/anomalyco/blood/$env:BLOOD_COMMIT/tools/install/install.ps1"
-          if ((Get-FileHash $script -Algorithm SHA256).Hash -ne $env:INSTALL_PS1_SHA256) {
-            throw 'install.ps1 does not match its recorded digest'
-          }
-          & $script -Version $env:BLOOD_VERSION -ExpectedSha256 $env:BLOOD_WINDOWS_SHA256 -NoPathUpdate
-          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+      - uses: ./.github/actions/blood-windows
 
       - name: Check
         shell: pwsh
@@ -106,16 +104,79 @@ jobs:
           blood test
           exit $LASTEXITCODE
 
+  # Five minutes of llama.cpp, and the same until its sources or its script change.
+  windows-helper:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: kept
+        with:
+          path: build/helper/bloodflow-clean.exe
+          key: helper-windows-${{ hashFiles('helper/**', 'packaging/windows/helper.ps1') }}
+      - name: Build the clean-up helper
+        if: steps.kept.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          & packaging/windows/helper.ps1
+          if (-not $?) { exit 1 }
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: helper-windows
+          path: build/helper/bloodflow-clean.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  windows-package:
+    needs: windows-helper
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood-windows
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: helper-windows
+          path: build/helper
+
       - name: Package
         shell: pwsh
+        env:
+          BLOODFLOW_HELPER_READY: '1'
         run: |
           & packaging/windows/build.ps1
           if (-not $?) { exit 1 }
           exit $LASTEXITCODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-windows
+          path: dist/BloodFlow-*
+          if-no-files-found: error
+          retention-days: 3
+
+  windows-model:
+    needs: windows-package
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood-windows
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-windows
+          path: dist
 
       # The app fetches its model from Hugging Face by itself, and the test sets run with it. No graphics card here.
       - name: The formatting model, for real
-        if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           blood build tinydictate.win.clean_bench.main -o build/clean-bench.exe
@@ -124,14 +185,37 @@ jobs:
           python -u tests/win_model_test.py (Get-Item dist/BloodFlow-*-setup.exe).FullName build/clean-bench.exe tests/format/tuned.tsv tests/format/unseen.tsv tests/clean/cases.tsv
           exit $LASTEXITCODE
 
+  windows-paste:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood-windows
+
       - name: Paste into a browser, for real
-        if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           blood build tinydictate.win.paste_probe.main -o build/paste-probe.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -u tests/paste_test.py build/paste-probe.exe "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
           exit $LASTEXITCODE
+
+  windows-update:
+    needs: windows-helper
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood-windows
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: helper-windows
+          path: build/helper
 
       # Installs an older version on this runner and lets it update itself.
       - name: Try a real update
@@ -142,9 +226,22 @@ jobs:
           python -u packaging/release/update_test.py run
           exit $LASTEXITCODE
 
+  # Only when everything above has passed.
+  windows-release:
+    needs: [windows-check, windows-package, windows-model, windows-paste, windows-update]
+    if: inputs.release != ''
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-windows
+          path: dist
+
       # Into the draft that packaging/release/release.sh has made. Nothing is public before that script publishes it.
       - name: Add the files to the draft release
-        if: inputs.release != ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
