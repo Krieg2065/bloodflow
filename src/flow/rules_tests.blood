@@ -106,7 +106,7 @@ test "a correction without any doubt is applied" {
 
 test "cleanup fixes spacing and capitals" {
     assert cleaned("hello   world , it works .  yes!  really? ok") == "Hello world, it works. Yes! Really? Ok"
-    assert cleaned("  see e.g. this\nnew line ") == "See e.g. this\nNew line"
+    assert cleaned("  see e.g. this\nnew text ") == "See e.g. this\nNew text"
     assert cleaned("iPhone is out. example.com too") == "iPhone is out. example.com too"
     assert cleaned("привет. как дела") == "Привет. Как дела"
 }

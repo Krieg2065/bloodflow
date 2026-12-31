@@ -84,12 +84,21 @@ priv fn drop_stop(mut d: Draft) {
     d.text = text[..(text.len() - 1)].clone()
 }
 
+/// The last line is an item of a list.
+priv fn ends_with_item(text: str) -> bool {
+    let line = ""
+    for l in text.trim().split("\n") { line = l.clone() }
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) >= 48 && line.byte(n) <= 57 { n += 1 }
+    line.starts_with("- ") || n > 0 && line[n..].starts_with(". ")
+}
+
 /// Not after an address, where a stop would become part of it, nor after a snippet.
 priv fn add_stop(mut d: Draft) {
     let run = last_run(d.text)
     if run.is_empty() { return }
     let w = word_of(run)
-    if w.core.is_empty() || !w.tail.is_empty() { return }
+    if w.core.is_empty() || !w.tail.is_empty() || ends_with_item(d.text) { return }
     let last = std.text.scalar_at(w.core, std.text.char_start_before(w.core, w.core.len()))
     let ending = w.core.clone()
     if is_slot(last) {

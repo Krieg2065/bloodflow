@@ -125,12 +125,15 @@ priv fn with_first_letter(text: str, at: u64, capital: bool, lang: str) -> str {
 priv fn capitalise_sentences(mut d: Draft) {
     let out = ""
     let start = true
+    let greeted = false
     for run in runs_of(d.text) {
         if is_blank_run(run) {
-            if run.contains("\n") { start = true }
+            // After "Hallo Anna," German goes on with a small letter.
+            if run.contains("\n") { start = !greeted }
             out.push(run)
             continue
         }
+        greeted = tinydictate.lang.base(d.lang) == "de" && run.ends_with(",")
         let w = word_of(run)
         if start && !w.core.is_empty() {
             let c = std.text.scalar_at(w.core, 0)

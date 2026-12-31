@@ -1,0 +1,242 @@
+/// Emails: the greeting and the closing get lines of their own.
+namespace tinydictate.flow
+
+/// An email's parts with the line breaks between them. Without greeting and closing all of it is body.
+priv struct Letter { head: str = "", body: str, foot: str = "" }
+
+/// Longest first, so that "good morning" is not cut short.
+priv fn greetings(lang: str) -> Vec<str> {
+    match lang {
+        "" | "en" => ["good morning", "good afternoon", "good evening", "hello", "hey", "hiya", "hi", "dear", "greetings"]
+        "de" => ["sehr geehrte", "sehr geehrter", "guten morgen", "guten tag", "guten abend", "liebe", "lieber", "hallo", "hi", "hey", "moin", "servus"]
+        "fr" => ["bonjour", "bonsoir", "salut", "cher", "chère", "chers", "chères", "coucou"]
+        "es" => ["buenos días", "buenas tardes", "buenas noches", "estimado", "estimada", "estimados", "querido", "querida", "hola"]
+        "it" => ["buongiorno", "buonasera", "gentile", "caro", "cara", "ciao", "salve"]
+        "pt" => ["bom dia", "boa tarde", "boa noite", "prezado", "prezada", "caro", "cara", "olá", "oi"]
+        "nl" => ["goedemorgen", "goedemiddag", "goedenavond", "beste", "geachte", "hallo", "hoi"]
+        _ => []
+    }
+}
+
+priv fn closings(lang: str) -> Vec<str> {
+    match lang {
+        "" | "en" => [
+            "thank you very much", "thank you so much", "thanks very much", "thanks so much", "thanks a lot", "thanks in advance", "thanks again", "thank you again", "thank you", "many thanks", "thanks",
+            "with best regards", "with kind regards", "best regards", "kind regards", "warm regards", "warmest regards", "kindest regards", "regards", "best wishes", "warm wishes", "all the best", "best",
+            "yours sincerely", "yours truly", "yours faithfully", "sincerely yours", "sincerely", "respectfully", "cheers", "talk soon", "speak soon", "see you soon", "take care", "love", "yours",
+        ]
+        "de" => ["mit freundlichen grüßen", "mit freundlichem gruß", "mit besten grüßen", "freundliche grüße", "viele grüße", "beste grüße", "liebe grüße", "schöne grüße", "herzliche grüße", "vielen dank", "danke", "gruß", "grüße", "bis bald"]
+        "fr" => ["bien cordialement", "cordialement", "bien à vous", "bien à toi", "amicalement", "salutations", "merci beaucoup", "merci d'avance", "merci", "à bientôt", "bises"]
+        "es" => ["saludos cordiales", "un cordial saludo", "un saludo", "un abrazo", "saludos", "atentamente", "muchas gracias", "gracias", "hasta pronto"]
+        "it" => ["cordiali saluti", "distinti saluti", "un caro saluto", "un saluto", "saluti", "grazie mille", "grazie", "a presto"]
+        "pt" => ["atenciosamente", "cumprimentos", "com os melhores cumprimentos", "abraços", "um abraço", "obrigado", "obrigada", "até breve"]
+        "nl" => ["met vriendelijke groet", "met vriendelijke groeten", "vriendelijke groeten", "groeten", "groetjes", "bedankt", "alvast bedankt"]
+        _ => []
+    }
+}
+
+/// How many words from `at` on spell `phrase`; 0 for none. With `loose` a comma may stand inside.
+priv fn spells(words: [Word], at: u64, phrase: str) -> u64 {
+    let n: u64 = 0
+    for part in phrase.split(" ") {
+        let k = at + n
+        if k >= words.len() || phrase_key(words[k].core) != part || !words[k].lead.is_empty() || n > 0 && !words[k - 1].tail.is_empty() { return 0 }
+        n += 1
+    }
+    n
+}
+
+priv fn is_everyone(w: str) -> bool {
+    match w {
+        "all" | "everyone" | "everybody" | "team" | "both" | "there" | "folks" | "guys" | "sir" | "madam" | "alle" | "zusammen" | "allerseits" | "tous" | "toutes" | "équipe" | "todos" | "todas" | "equipo" | "tutti" | "allemaal" => true
+        _ => false
+    }
+}
+
+priv fn is_link(w: str) -> bool { match w { "and" | "or" | "und" | "et" | "y" | "e" | "à" | "a" | "en" | "von" | "van" | "de" | "damen" | "herren" => true, _ => false } }
+
+/// Written with a capital, as names are. Days and months are more often the start of what follows.
+priv fn is_name(w: Word) -> bool {
+    if w.core.is_empty() { return false }
+    let c = std.text.scalar_at(w.core, 0)
+    if is_slot(c) { return true }
+    if lower_of(c) == c { return false }
+    let k = phrase_key(w.core)
+    match k { "i" | "i'm" | "i'll" | "i'd" | "i've" => return false, _ => {} }
+    let kind = tinydictate.clean.kind_of_word(k)
+    kind != 2 && kind != 3 || k == "may" || k == "april" || k == "june" || k == "august"
+}
+
+/// Where the greeting ends; 0 when there is none.
+priv fn greeting_end(words: [Word], lang: str) -> u64 {
+    let n: u64 = 0
+    for g in greetings(lang) { if n == 0 { n = spells(words, 0, g) } }
+    if n == 0 { return 0 }
+    let at = n
+    let tail = words[n - 1].tail.clone()
+    // "Good morning, Priya." and "Hi, I ordered"
+    let comma = tail == ","
+    if !tail.is_empty() && !comma { return if is_light(tail) && n < words.len() { n } else { 0 } }
+    let names: u64 = 0
+    while at < words.len() && names < 6 {
+        let k = phrase_key(words[at].core)
+        let known = is_name(words[at]) || is_everyone(k) || at + 1 < words.len() && words[at].tail.is_empty() && is_link(k)
+        if !known || !words[at].lead.is_empty() || !is_light(words[at].tail) { break }
+        names += 1
+        at += 1
+        let closed = !words[at - 1].tail.is_empty() && !(words[at - 1].tail == "." && is_shortened(words[at - 1].core))
+        if closed || is_everyone(k) && !(at < words.len() && is_link(phrase_key(words[at].core))) { break }
+    }
+    if at >= words.len() { return 0 }
+    let closed = names > 0 && !words[at - 1].tail.is_empty() && !(words[at - 1].tail == "." && is_shortened(words[at - 1].core))
+    // After a comma a name must be all there is: "Hi, Anna called" is no greeting for Anna.
+    if comma { return if closed && names <= 3 { at } else { n } }
+    if closed { return at }
+    if names == 0 { return 0 }
+    if is_everyone(phrase_key(words[at - 1].core)) { return at }
+    // Nothing marks the end of the name: one or two words with a capital, then something without.
+    let plain = match phrase_key(words[at].core) { "i" | "i'm" | "i'll" | "i'd" | "i've" => true, _ => !is_name(words[at]) }
+    if names <= 2 && plain && !is_link(phrase_key(words[at - 1].core)) && phrase_key(words[at].core) != "is" && phrase_key(words[at].core) != "was" && phrase_key(words[at].core) != "said" { at } else { 0 }
+}
+
+/// Where the closing begins and how long it is without the name; `(len, 0)` when there is none.
+priv fn closing_at(words: [Word], from: u64, lang: str) -> (u64, u64) {
+    let last = words.len()
+    let list = closings(lang)
+    // The closing and a name of up to three words.
+    let first = if last > 8 { last - 8 } else { 0 }
+    for at in std.num.max(first, from)..last {
+        let open = at == from || !words[at - 1].tail.is_empty()
+        let stopped = at == from || ends_a_sentence(words[at - 1].tail)
+        for phrase in list {
+            let n = spells(words, at, phrase)
+            if n == 0 { continue }
+            let end = at + n
+            let tail = words[end - 1].tail.clone()
+            if !is_light(tail) || tail.contains("?") { break }
+            if end == last {
+                if stopped && at > from { return (at, n) }
+                break
+            }
+            if last - end > 3 || ends_a_sentence(tail) && tail != "." && tail != "!" { break }
+            let named = true
+            for k in end..last { if !is_name(words[k]) || !words[k].lead.is_empty() || k + 1 < last && !words[k].tail.is_empty() && !is_shortened(words[k].core) || !is_light(words[k].tail) || words[k].tail.contains("?") { named = false } }
+            if !named { break }
+            // Said in one breath: "bring your numbers thanks Leo", but not "send him my best Leo".
+            if !open {
+                match phrase_key(words[at - 1].core) { "my" | "the" | "our" | "your" | "say" | "said" | "with" | "to" | "and" | "his" | "her" | "a" | "many" | "of" | "in" | "is" | "much" => break, _ => {} }
+                if phrase == "best" || phrase == "love" || phrase == "yours" || phrase == "regards" && !tail.is_empty() { break }
+            }
+            return (at, n)
+        }
+    }
+    (last, 0)
+}
+
+priv fn without_tail(words: [Word]) -> str {
+    let text = joined_words(words)
+    while text.ends_with(".") && !ends_shortened(words[words.len() - 1]) || text.ends_with(",") || text.ends_with("!") || text.ends_with(";") || text.ends_with(":") { text = text[..(text.len() - 1)].clone() }
+    text
+}
+
+/// Takes the email in `d` apart. The name under it goes into a slot of its own, so that no style changes it.
+priv fn letter_of(mut d: Draft, lang: str, style: WritingStyle) -> Letter {
+    let lines: Vec<str> = []
+    for l in d.text.split("\n") { lines.push(l.clone()) }
+    let head = ""
+    let foot = ""
+    let first = split_words(lines[0])
+    let greeted = greeting_end(first, lang)
+    if greeted > 0 && (greeted < first.len() || lines.len() > 1) {
+        let names: Vec<Word> = []
+        for i in 0..greeted {
+            let w = first[i].clone()
+            if i + 1 < greeted && w.tail == "," { w.tail = "" }
+            names.push(w)
+        }
+        let after = match style { .VeryCasual => " ", .Casual => "\n", _ => "\n\n" }
+        head = "${without_tail(names)},$after"
+        let body = joined_words(first[greeted..])
+        // German goes on with a small letter.
+        lines[0] = if lang == "de" || style == .VeryCasual { body } else { capitalised(body, lang) }
+    }
+    let end = lines.len() - 1
+    let last = split_words(lines[end])
+    let (at, n) = closing_at(last, 0, lang)
+    if n > 0 && (at > 0 || end > 0 || greeted > 0) {
+        let phrase = without_tail(last[at..(at + n)])
+        if style != .VeryCasual { phrase = capitalised(phrase, lang) }
+        let name = last[(at + n)..]
+        if name.len() > 0 {
+            std.text.push_scalar(mut foot, SLOT + d.slots.len().to_u32())
+            d.slots.push(Slot { text: filled(Draft { text: without_tail(name), slots: d.slots.clone(), lang: d.lang.clone() }), verbatim: true })
+            foot = "$phrase${if lang == "de" { "" } else { "," }}\n$foot"
+        } else { foot = phrase }
+        let body = joined_words(last[..at])
+        if !body.is_empty() {
+            if body.ends_with(",") { body = body[..(body.len() - 1)].clone() }
+            let mark = body.ends_with(".") || body.ends_with("?") || body.ends_with("!") || body.ends_with("…") || body.ends_with(":")
+            if !mark && style != .VeryCasual { body.push(".") }
+        }
+        lines[end] = body
+        while lines.len() > 1 && lines[lines.len() - 1].is_empty() { let _ = (try lines.pop()).ok() }
+        let gap = if style == .VeryCasual { "\n" } else { "\n\n" }
+        foot = if lines.len() == 1 && lines[0].is_empty() { foot } else { "$gap$foot" }
+    }
+    Letter { head, body: std.text.join(with_looking_forward(lines, lang), "\n"), foot }
+}
+
+/// "Looking forward to your answer." stands alone at the end of a longer email.
+priv fn with_looking_forward(lines: [str], lang: str) -> Vec<str> {
+    let out = lines.to_vec()
+    if lang != "" && lang != "en" { return out }
+    let words = split_words(out[out.len() - 1])
+    let t = clean_words(words)
+    if words.len() < 20 { return out }
+    let at = last_sentence(t, words.len())
+    let start = "${key_at(words, at)} ${key_at(words, at + 1)}"
+    if at > 0 && (start == "looking forward" || start == "i look" && key_at(words, at + 2) == "forward" || start == "please let" && key_at(words, at + 2) == "me" && at >= 40) {
+        out[out.len() - 1] = joined_words(words[..at])
+        out.push("")
+        out.push(joined_words(words[at..]))
+    }
+    out
+}
+
+test "greeting and closing get their own lines" {
+    let cases: [(str, str); 11] = [
+        ("Hi Anna, thank you for the quick reply. It works for us. Best regards, Tom.", "Hi Anna,\n\nThank you for the quick reply. It works for us.\n\nBest regards,\nTom"),
+        ("Dear Mr. Collins, is the flat still free? Kind regards, Julia Brandt.", "Dear Mr. Collins,\n\nIs the flat still free?\n\nKind regards,\nJulia Brandt"),
+        ("Hello everyone the meeting is moved. Please bring your numbers thanks Leo", "Hello everyone,\n\nThe meeting is moved. Please bring your numbers.\n\nThanks,\nLeo"),
+        ("Good morning, Priya. The client called. Thank you, Ben.", "Good morning Priya,\n\nThe client called.\n\nThank you,\nBen"),
+        ("Hi, I ordered a lamp. Many thanks, Ellen Price.", "Hi,\n\nI ordered a lamp.\n\nMany thanks,\nEllen Price"),
+        ("Hi Tom, my son is sick. Can you take notes for me? Thanks.", "Hi Tom,\n\nMy son is sick. Can you take notes for me?\n\nThanks"),
+        ("Hi Sam I am late today.", "Hi Sam,\n\nI am late today."),
+        ("Hi Anna and Ben, all is well.", "Hi Anna and Ben,\n\nAll is well."),
+        ("Good afternoon, my name is Peter.", "Good afternoon,\n\nMy name is Peter."),
+        ("I will come tomorrow. Best, Nina", "I will come tomorrow.\n\nBest,\nNina"),
+        ("Hi Priya. Two changes. First, a bigger logo. Second, a blue page. Can you do that today? Thank you, Ben.", "Hi Priya,\n\nTwo changes:\n1. A bigger logo\n2. A blue page\n\nCan you do that today?\n\nThank you,\nBen"),
+    ]
+    for (said, wanted) in cases { assert laid(said, .Email) == wanted }
+}
+
+test "an email without greeting or closing stays as it is" {
+    for text in [
+        "Please find the contract attached. Let me know if you have any questions.", "Tell Anna that the thanks should go to the whole team. She did most of the work, but the others helped.",
+        "Hi Anna,", "Send him my best. He was ill", "I got the keys. Thank you for your help with the move.", "Hi is a short word.", "Thanks", "Did you say thanks, Anna?",
+    ] { assert laid(text, .Email) == text }
+    // Elsewhere nothing is a letter.
+    assert laid("Hi Anna, all is well. Best, Tom.", .Other) == "Hi Anna, all is well. Best, Tom."
+}
+
+test "letters in other languages, and in the relaxed styles" {
+    let d = Draft { text: "Hallo Herr Weber, vielen Dank für Ihre Nachricht. Mit freundlichen Grüßen, Klara Vogt.", slots: [], lang: "de" }
+    lay_out(mut d, .Email, .Off)
+    assert filled(d) == "Hallo Herr Weber,\n\nvielen Dank für Ihre Nachricht.\n\nMit freundlichen Grüßen\nKlara Vogt"
+    let f = Draft { text: "Bonjour Claire, merci pour votre message. Cordialement, Hugo.", slots: [], lang: "fr" }
+    lay_out(mut f, .Email, .Off)
+    assert filled(f) == "Bonjour Claire,\n\nMerci pour votre message.\n\nCordialement,\nHugo"
+    let c = Draft { text: "Hi Tom, my son is sick. Thanks, Ana.", slots: [], lang: "en" }
+    lay_out(mut c, .Email, .Casual)
+    assert filled(c) == "Hi Tom,\nMy son is sick.\n\nThanks,\nAna"
+}

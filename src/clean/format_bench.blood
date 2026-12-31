@@ -1,0 +1,108 @@
+/// Measures the whole formatting of `tests/format/*.tsv`: rules, model, guard and layout, as the app does it.
+///     clean-bench tests/format/tuned.tsv rules
+///     clean-bench tests/format/tuned.tsv HELPER MODEL cleanup1|chat [medium]
+/// A case is right when its lines, words, capitals and stops are one of the wanted versions; commas and the stop at the end
+/// of a line are free. "Not explained" lists every text whose words are not the wanted ones and not the spoken ones
+/// without what may go; read those.
+namespace tinydictate.clean.bench
+
+struct Layout { group: str, lang: str, kind: tinydictate.flow.AppKind, said: str, wants: Vec<str> }
+
+struct Score { group: str, right: u64 = 0, all: u64 = 0 }
+
+priv fn kind_named(name: str) -> tinydictate.flow.AppKind {
+    match name { "email" => .Email, "chat" => .Personal, "work" => .Work, "document" | "note" => .Document, "prompt" => .Prompt, _ => .Other }
+}
+
+priv fn layouts_in(file: str) -> Vec<Layout> {
+    let out: Vec<Layout> = []
+    for line in file.split("\n") {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let cells: Vec<str> = []
+        for c in line.split("\t") { cells.push(c.clone()) }
+        if cells.len() != 5 { continue }
+        let wants: Vec<str> = []
+        for w in cells[4].split("||") { wants.push(w.replace("\\n", "\n")) }
+        out.push(Layout { group: cells[0].clone(), lang: cells[1].clone(), kind: kind_named(cells[2]), said: cells[3].clone(), wants })
+    }
+    out
+}
+
+pub fn is_layout_file(file: str) -> bool { layouts_in(file).len() > 0 }
+
+/// Without commas, and without the stop at the end of each line.
+pub fn loose(text: str) -> str {
+    let lines: Vec<str> = []
+    for l in text.trim().split("\n") {
+        let line = l.replace(",", "").replace(";", "").trim().clone()
+        while line.ends_with(".") || line.ends_with(":") { line = line[..(line.len() - 1)].clone() }
+        lines.push(line)
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn is_right(c: Layout, got: str) -> bool {
+    for w in c.wants { if loose(w) == loose(got) { return true } }
+    false
+}
+
+/// The words are the wanted ones, or the spoken ones without what may go.
+priv fn is_explained(c: Layout, got: str) -> bool {
+    for w in c.wants { if tinydictate.clean.same_words(tinydictate.clean.words(w, c.lang), tinydictate.clean.words(got, c.lang)) { return true } }
+    tinydictate.clean.judge(tinydictate.flow.Rules { cleanup: true }.tidied(c.said, c.lang), got, c.lang, []) != .Refused
+}
+
+/// One line, for people to read.
+priv fn shown(text: str) -> str { text.replace("\n", "\\n") }
+
+pub fn run_layout(file: str, helper: u64, speech: tinydictate.clean.Speech, level: tinydictate.flow.Level) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, tinydictate.platform.Helper }
+{
+    let scores: Vec<Score> = []
+    let (id, asked, refused, right, all, strange): (u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0)
+    let times: Vec<u64> = []
+    let rules = tinydictate.flow.Rules { cleanup: true, level }
+    for c in layouts_in(file) {
+        let round = tinydictate.clean.Round.at_level(rules.tidied(c.said, c.lang), c.lang, [], [], level == .Medium && speech == .Chat)
+        let raw = ""
+        if helper != 0 && c.kind != .Prompt {
+            let before = std.perf.now_ns()
+            let any = false
+            for i in 0..round.pieces.len() {
+                if !round.pieces[i].waiting { continue }
+                id += 1
+                asked += 1
+                any = true
+                let _ = tinydictate.platform.Helper.send(helper, tinydictate.clean.job_order(id, speech, round.pieces[i].said))
+                if wait(helper) is .Answer { text, ended: true, .. } { raw = text; round.take(i, raw) } else { round.take(i, "") }
+            }
+            if any { times.push((std.perf.now_ns() - before) / 1_000_000) }
+        }
+        refused += round.refused
+        let got = rules.apply_in(round.text(), c.kind, c.lang)
+        let ok = is_right(c, got)
+        let explained = is_explained(c, got)
+        all += 1
+        if ok { right += 1 }
+        let known = false
+        for s in 0..scores.len() { if scores[s].group == c.group { known = true; scores[s].all += 1; if ok { scores[s].right += 1 } } }
+        if !known { scores.push(Score { group: c.group.clone(), right: if ok { 1 } else { 0 }, all: 1 }) }
+        if !explained { strange += 1 }
+        if !ok || !explained || level == .Medium {
+            std.sys.Stdio.eprintln("${if ok { "right" } else { "OTHER" }}${if explained { "" } else { " NOT EXPLAINED" }} [${c.group}] ${c.said}\n   > ${shown(got)}${if round.refused > 0 { "\n   refused: ${shown(raw)}" } else { "" }}")
+        }
+    }
+    let parts: Vec<str> = []
+    for s in scores { parts.push("${s.group} ${s.right}/${s.all}") }
+    std.sys.Stdio.eprintln("$right of $all right: ${std.text.join(parts, ", ")}")
+    times.sort()
+    let middle = if times.len() == 0 { 0 } else { times[times.len() / 2] }
+    let slowest = if times.len() == 0 { 0 } else { times[times.len() - 1] }
+    std.sys.Stdio.eprintln("$strange not explained, $asked pieces asked, $refused answers refused; for a text that waits: median $middle ms, slowest $slowest ms")
+    if strange == 0 { 0 } else { 1 }
+}
+
+test "commas and final stops are free, lines and words are not" {
+    assert loose("Hi Anna,\n\nFine.") == loose("Hi Anna\n\nFine") && loose("a\nb") != loose("a b") && loose("One. Two") != loose("One Two")
+    assert layouts_in("# x\nemail\ten\temail\tHi\tHi\\nyou||Hi").len() == 1 && layouts_in("email\ten\temail\tHi\tHi\\nyou||Hi")[0].wants[0] == "Hi\nyou"
+}

@@ -10,8 +10,9 @@ pub enum Speech {
     Chat
 }
 
-pub fn serve_order(model: str, speech: Speech, idle_s: u64) -> str {
-    let system = if speech == .Chat { ",\"system\":${std.json.encode(SYSTEM)}" } else { "" }
+/// `reword` for the level Medium.
+pub fn serve_order(model: str, speech: Speech, idle_s: u64, reword: bool) -> str {
+    let system = if speech == .Chat { ",\"system\":${std.json.encode(if reword { REWORD_SYSTEM } else { SYSTEM })}" } else { "" }
     "{\"do\":\"serve\",\"model\":${std.json.encode(model)},\"idle_s\":$idle_s$system}"
 }
 
@@ -90,9 +91,9 @@ test "orders are one line of JSON, whatever the text holds" {
     assert !order.contains("\n")
     let v = std.json.Value.parse(order)?
     assert number_at(v, "id") == 7 && text_of(v, "prompt") == "text: say \"hi\" \\ and go\nout:"
-    let chat = serve_order("/a b/m.gguf", .Chat, 300)
+    let chat = serve_order("/a b/m.gguf", .Chat, 300, false)
     assert !chat.contains("\n") && text_of(std.json.Value.parse(chat)?, "system") == SYSTEM
-    assert !serve_order("/m", .Cleanup1, 60).contains("system")
+    assert !serve_order("/m", .Cleanup1, 60, false).contains("system")
 }
 
 test "the helper's lines are understood, and junk is nothing" {

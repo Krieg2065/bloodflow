@@ -1,0 +1,368 @@
+/// Lists and paragraphs: how a dictation is set out on lines. Only blanks, line breaks, list marks and the words that
+/// announce an item change here; emails are in `letter.blood`.
+namespace tinydictate.flow
+
+/// Longer items are a story that begins with "first", not a list.
+const MOST_ITEM_WORDS: u64 = 50
+
+priv fn split_words(line: str) -> Vec<Word> {
+    let words: Vec<Word> = []
+    for run in runs_of(line) { if !is_blank_run(run) { words.push(word_of(run)) } }
+    words
+}
+
+priv fn joined_words(words: [Word]) -> str {
+    let out = ""
+    for w in words {
+        if !out.is_empty() { out.push(" ") }
+        out.push(word_text(w))
+    }
+    out
+}
+
+/// The ways to count that people use aloud. The items of one list all use the same.
+@derive(Copy, Eq)
+priv enum Counting { Ordinal, Numbered, Bare, Bullet }
+
+/// The announcement of an item: "second", "number two", "two" or "bullet point".
+priv struct Opener { at: u64, len: u64, counting: Counting }
+
+priv fn ordinals(lang: str) -> Vec<(str, str)> {
+    match lang {
+        "" | "en" => [("first", "firstly"), ("second", "secondly"), ("third", "thirdly"), ("fourth", "fourthly"), ("fifth", "fifthly"), ("sixth", "sixth"), ("seventh", "seventh"), ("eighth", "eighth"), ("ninth", "ninth"), ("tenth", "tenth")]
+        "de" => [("erstens", "erstens"), ("zweitens", "zweitens"), ("drittens", "drittens"), ("viertens", "viertens"), ("fünftens", "fünftens"), ("sechstens", "sechstens")]
+        "fr" => [("premièrement", "premièrement"), ("deuxièmement", "deuxièmement"), ("troisièmement", "troisièmement"), ("quatrièmement", "quatrièmement")]
+        "es" => [("primero", "primero"), ("segundo", "segundo"), ("tercero", "tercero"), ("cuarto", "cuarto"), ("quinto", "quinto")]
+        _ => []
+    }
+}
+
+const NUMBER_NAMES: [str; 12] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"]
+
+/// Whether `w` stands for the number `n`, from 1.
+priv fn says_number(w: str, n: u64) -> bool { w == "$n" || n <= NUMBER_NAMES.len() && w == NUMBER_NAMES[n - 1] }
+
+/// The `n`th item announced at `at`, from 1.
+priv fn opener_at(words: [Word], t: [tinydictate.clean.Tok], at: u64, n: u64, counting: Counting, lang: str) -> Option<Opener> {
+    let w = t[at].w.clone()
+    let paused = at == 0 || t[at].gap != tinydictate.clean.NO_PAUSE || t[at - 1].w == "and" && (at < 2 || t[at - 1].gap != tinydictate.clean.NO_PAUSE)
+    let after = at + 1 < words.len() && t[at + 1].gap != tinydictate.clean.NO_PAUSE
+    match counting {
+        .Ordinal => {
+            let list = ordinals(lang)
+            if n > list.len() || !paused && !(n == 1 && after) { return .None }
+            let (a, b) = list[n - 1]
+            if w != a && w != b { return .None }
+            // "First I went home" may begin a story; "second" without a pause is an adjective.
+            if after || w != a { .Some(Opener { at, len: 1, counting }) } else { .None }
+        }
+        .Numbered => {
+            if lang != "" && lang != "en" || w != "number" && w != "step" && w != "point" || at + 1 >= words.len() || after || !says_number(t[at + 1].w, n) { return .None }
+            if !paused && w != "number" { return .None }
+            if at > 0 && !paused && is_before_noun(t[at - 1].w) { return .None }
+            .Some(Opener { at, len: 2, counting })
+        }
+        .Bare => {
+            if lang != "" && lang != "en" || !says_number(w, n) { return .None }
+            if at > 0 && t[at - 1].w == "and" && !after { return .None }
+            .Some(Opener { at, len: 1, counting })
+        }
+        .Bullet => {
+            if lang != "" && lang != "en" || w != "bullet" && w != "next" { return .None }
+            let from = if w == "next" { at + 1 } else { at }
+            if from >= words.len() || t[from].w != "bullet" || from > at && t[from].gap != tinydictate.clean.NO_PAUSE { return .None }
+            if at > 0 && !paused && is_before_noun(t[at - 1].w) { return .None }
+            let len = from - at + 1
+            if at + len < words.len() && t[at + len].w == "point" && t[at + len].gap == tinydictate.clean.NO_PAUSE { len += 1 } else if w != "next" { return .None }
+            .Some(Opener { at, len, counting })
+        }
+    }
+}
+
+priv fn is_before_noun(w: str) -> bool {
+    match w { "a" | "an" | "the" | "this" | "that" | "my" | "your" | "our" | "is" | "was" | "of" | "in" | "on" | "to" | "at" | "by" | "phone" | "each" | "every" | "room" | "with" | "one" => true, _ => false }
+}
+
+/// Something is announced that can be counted: "three things", "the agenda".
+priv fn announces(words: [tinydictate.clean.Tok]) -> bool {
+    let from = if words.len() > 16 { words.len() - 16 } else { 0 }
+    for i in from..words.len() {
+        match words[i].w {
+            "list" | "agenda" | "things" | "items" | "steps" | "points" | "reasons" | "topics" | "tasks" | "goals" | "ideas" | "priorities" | "todo" | "todos" | "questions" | "changes"
+                | "options" | "follows" | "following" | "ingredients" | "rules" | "problems" | "documents" | "pack" | "buy" | "parts" | "plan" => return true
+            "to" => if i + 1 < words.len() && words[i + 1].w == "do" { return true }
+            "punkte" | "dinge" | "gründe" | "schritte" | "folgendes" | "choses" | "raisons" | "étapes" | "points" | "cosas" | "razones" | "pasos" | "puntos" => return true
+            _ => {}
+        }
+        // "two chairs. First, ..." counts them itself.
+        if i + 1 < words.len() && value_of(words[i].w) is .Some(v) { if v > 1 { return true } }
+    }
+    false
+}
+
+priv fn find_openers(words: [Word], t: [tinydictate.clean.Tok], counting: Counting, lang: str) -> Vec<Opener> {
+    let best: Vec<Opener> = []
+    let i: u64 = 0
+    while i < words.len() {
+        if opener_at(words, t, i, 1, counting, lang) is .None { i += 1; continue }
+        let found: Vec<Opener> = []
+        let k = i
+        while k < words.len() {
+            if opener_at(words, t, k, found.len() + 1, counting, lang) is .Some(o) {
+                k += o.len
+                found.push(o)
+            } else { k += 1 }
+        }
+        if found.len() > best.len() { best = move found }
+        // The first place where counting starts is the list's.
+        if best.len() > 1 { break }
+        i += 1
+    }
+    if best.len() < 2 { return [] }
+    for x in 0..best.len() {
+        let from = best[x].at + best[x].len
+        let to = if x + 1 < best.len() { best[x + 1].at } else { words.len() }
+        if to <= from || x + 1 < best.len() && to - from > MOST_ITEM_WORDS { return [] }
+    }
+    if counting == .Numbered && t[best[0].at].gap == tinydictate.clean.NO_PAUSE && best[0].at > 0 && !announces(t[..best[0].at]) { return [] }
+    if counting == .Bare {
+        let set_off = true
+        for o in best { if !(o.at + 1 < words.len() && t[o.at + 1].gap != tinydictate.clean.NO_PAUSE && (o.at == 0 || t[o.at].gap != tinydictate.clean.NO_PAUSE)) { set_off = false } }
+        // "I have one dog, two cats and three birds" is no list; "agenda one budget two hiring three move" is.
+        if !set_off && (best.len() < 3 || !announces(t[..best[0].at]) || best[best.len() - 1].at + 1 >= words.len()) { return [] }
+        // "one, two, three" only counts.
+        for x in 1..best.len() { if best[x].at == best[x - 1].at + 1 { return [] } }
+    }
+    best
+}
+
+/// The text of one item: a capital at the front, no comma or full stop at the end.
+priv fn item_text(words: [Word], lang: str) -> str {
+    let end = words.len()
+    if end > 1 && phrase_key(words[end - 1].core) == "and" { end -= 1 }
+    let text = joined_words(words[..end])
+    let stops: u64 = 0
+    let t = clean_words(words[..end])
+    for i in 1..t.len() { if t[i].gap == tinydictate.clean.STOP { stops += 1 } }
+    while text.ends_with(",") || text.ends_with(";") || text.ends_with(":") || stops == 0 && text.ends_with(".") && !text.ends_with("..") && !ends_shortened(words[end - 1]) { text = text[..(text.len() - 1)].clone() }
+    capitalised(text, lang)
+}
+
+/// "p.m." keeps its stop.
+priv fn ends_shortened(w: Word) -> bool { w.core.contains(".") && !w.core.contains("@") && w.core.len() <= 4 }
+
+/// A line with a spoken list, set out. The parts are separate blocks: what comes before with the list, and what comes after.
+priv fn with_list(line: str, lang: str) -> str {
+    let words = split_words(line)
+    if words.len() < 5 { return line.clone() }
+    let t = clean_words(words)
+    for counting in [Counting.Bullet, Counting.Ordinal, Counting.Numbered, Counting.Bare] {
+        let found = find_openers(words, t, counting, lang)
+        if found.len() == 0 { continue }
+        let out = ""
+        let start = found[0].at
+        if start > 0 && phrase_key(words[start - 1].core) == "and" { start -= 1 }
+        if start > 0 {
+            let lead = joined_words(words[..start])
+            let ends = lead.ends_with(".") || lead.ends_with(",") || lead.ends_with(";")
+            // A sentence before a list introduces it only when it speaks of what is listed.
+            if counting == .Bullet || counting == .Bare || announces(t[last_sentence(t, start)..start]) || !lead.ends_with(".") && !lead.ends_with("?") && !lead.ends_with("!") {
+                if ends && !lead.ends_with("..") { lead = lead[..(lead.len() - 1)].clone() }
+                if !lead.ends_with(":") && !lead.ends_with("?") && !lead.ends_with("!") { lead.push(":") }
+            }
+            out.push("$lead\n")
+        }
+        let rest = words.len()
+        for x in 0..found.len() {
+            let from = found[x].at + found[x].len
+            let to = if x + 1 < found.len() { found[x + 1].at } else { words.len() }
+            if x + 1 == found.len() {
+                // The last item ends with its sentence.
+                for k in (from + 1)..to { if t[k].gap == tinydictate.clean.STOP { to = k; break } }
+                rest = to
+            }
+            if x > 0 { out.push("\n") }
+            out.push(if counting == .Bullet { "- " } else { "${x + 1}. " })
+            out.push(item_text(words[from..to], lang))
+        }
+        if rest < words.len() { out.push("\n\n${capitalised(joined_words(words[rest..]), lang)}") }
+        return out
+    }
+    line.clone()
+}
+
+priv fn last_sentence(t: [tinydictate.clean.Tok], end: u64) -> u64 {
+    let at = end - 1
+    while at > 0 && t[at].gap != tinydictate.clean.STOP { at -= 1 }
+    at
+}
+
+/// A paragraph is not opened before so many words, and not for a rest shorter than this.
+const PARAGRAPH_WORDS: u64 = 18
+const REST_WORDS: u64 = 8
+/// Longer ones are cut even when nothing says that the subject changes.
+const LONG_PARAGRAPH: u64 = 110
+
+/// The first words of a sentence that turns to something else.
+const TURNS: [str; 26] = [
+    "on another note", "on a different note", "on a separate note", "on a side note", "another thing", "one more thing", "the other thing", "as for", "regarding", "concerning", "with regard to",
+    "with regards to", "moving on", "by the way", "in other news", "separately", "apart from that", "other than that", "in any case", "finally", "lastly", "to sum up", "in conclusion", "in summary", "speaking of", "when it comes to",
+]
+
+priv fn turns_away(t: [tinydictate.clean.Tok], from: u64, to: u64, lang: str) -> bool {
+    let start = ""
+    for i in from..std.num.min(from + 5, to) {
+        if !start.is_empty() { start.push(" ") }
+        start.push(t[i].w)
+    }
+    match lang {
+        "" | "en" => {}
+        "de" => {
+            if start.starts_with("was ") && (has_word(t, from, to, "betrifft") || has_word(t, from, to, "angeht")) { return true }
+            return starts_with_any(start, ["übrigens", "zum schluss", "ein anderes thema", "noch etwas", "außerdem", "bezüglich "])
+        }
+        "fr" => return starts_with_any(start, ["par ailleurs", "en ce qui concerne", "quant à", "concernant", "autre chose", "pour finir", "enfin"])
+        "es" => return starts_with_any(start, ["por otro lado", "en cuanto a", "por otra parte", "respecto a", "otra cosa", "por último", "para terminar"])
+        _ => return false
+    }
+    for p in TURNS { if start == p || start.starts_with("$p ") { return true } }
+    // "About the garden, I think" and "On the budget, we have"
+    if t[from].w == "about" || t[from].w == "on" || t[from].w == "for" {
+        for k in (from + 2)..std.num.min(from + 6, to) {
+            if t[k].gap == tinydictate.clean.PAUSE {
+                let named = t[from + 1].w == "the" || t[from + 1].w == "your" || t[from + 1].w == "our" || t[from + 1].w == "my"
+                return named && t[from].w != "for" && !is_time_or_place(t[k - 1].w)
+            }
+        }
+    }
+    false
+}
+
+priv fn starts_with_any(text: str, list: [str]) -> bool {
+    for p in list { if text.starts_with(p) { return true } }
+    false
+}
+
+/// "On the weekend, we" goes on with the same story.
+priv fn is_time_or_place(w: str) -> bool {
+    match w { "weekend" | "day" | "morning" | "evening" | "way" | "first" | "last" | "next" | "left" | "right" | "side" | "hand" | "same" | "whole" | "phone" | "road" | "train" => true, _ => tinydictate.clean.kind_of_word(w) != 0 }
+}
+
+priv fn has_word(t: [tinydictate.clean.Tok], from: u64, to: u64, w: str) -> bool {
+    for i in from..to { if t[i].w == w { return true } }
+    false
+}
+
+/// Breaks one long line where the subject changes.
+priv fn with_paragraphs(line: str, lang: str) -> str {
+    let words = split_words(line)
+    if words.len() < PARAGRAPH_WORDS + REST_WORDS { return line.clone() }
+    let t = clean_words(words)
+    let starts: Vec<u64> = [0]
+    for i in 1..words.len() { if t[i].gap == tinydictate.clean.STOP { starts.push(i) } }
+    starts.push(words.len())
+    let cuts: Vec<u64> = [0]
+    for s in 1..(starts.len() - 1) {
+        let open = cuts[cuts.len() - 1]
+        if starts[s] - open >= PARAGRAPH_WORDS && words.len() - starts[s] >= REST_WORDS && turns_away(t, starts[s], starts[s + 1], lang) { cuts.push(starts[s]) }
+    }
+    cuts.push(words.len())
+    let all: Vec<u64> = [0]
+    for c in 0..(cuts.len() - 1) {
+        divide(t, starts, cuts[c], cuts[c + 1], mut all)
+        all.push(cuts[c + 1])
+    }
+    if all.len() < 3 { return line.clone() }
+    let out = ""
+    for c in 0..(all.len() - 1) {
+        if c > 0 { out.push("\n\n") }
+        out.push(joined_words(words[all[c]..all[c + 1]]))
+    }
+    out
+}
+
+/// Cuts a very long paragraph where the sentences before and after have the fewest words in common.
+priv fn divide(t: [tinydictate.clean.Tok], starts: [u64], from: u64, to: u64, mut cuts: Vec<u64>) {
+    if to - from <= LONG_PARAGRAPH { return }
+    let best: u64 = 0
+    let least: f32 = 1_000_000.0
+    for s in starts {
+        if s < from + 35 || s + 35 > to { continue }
+        let common: u64 = 0
+        for i in (s - 35)..s {
+            if t[i].w.len() < 4 || tinydictate.clean.is_small_word(t[i].w) { continue }
+            for k in s..(s + 35) { if t[k].w == t[i].w { common += 1; break } }
+        }
+        // "It", "they" and "but" lean on what was said before.
+        match t[s].w { "it" | "they" | "he" | "she" | "but" | "and" | "so" | "this" | "that" | "because" | "or" | "then" | "these" | "those" => { common += 3 }, _ => {} }
+        let middle = if s * 2 > from + to { s * 2 - from - to } else { from + to - s * 2 }
+        let cost = common.to_f32() + middle.to_f32() / (to - from).to_f32()
+        if cost < least { least = cost; best = s }
+    }
+    if best == 0 { return }
+    divide(t, starts, from, best, mut cuts)
+    cuts.push(best)
+    divide(t, starts, best, to, mut cuts)
+}
+
+/// How much is set out for a kind of program.
+priv fn sets_out(kind: AppKind) -> bool { match kind { .Email | .Document | .Other => true, .Personal | .Work | .Prompt => false } }
+
+priv fn lay_out(mut d: Draft, kind: AppKind, style: WritingStyle) {
+    if !sets_out(kind) || !tinydictate.core.has_capitals(d.lang) { return }
+    let lang = tinydictate.lang.base(d.lang)
+    let letter = if kind == .Email { letter_of(mut d, lang, style) } else { Letter { body: d.text.clone() } }
+    let blocks: Vec<str> = []
+    for line in letter.body.split("\n") {
+        let laid = with_list(line, lang)
+        if laid != line {
+            // What stands before and after the list may be long as well.
+            blocks.push(laid)
+        } else { blocks.push(with_paragraphs(line, lang)) }
+    }
+    d.text = "${letter.head}${std.text.join(blocks, "\n")}${letter.foot}"
+}
+
+priv fn laid(text: str, kind: AppKind) -> str {
+    let d = Draft { text: text.clone(), slots: [], lang: "en" }
+    lay_out(mut d, kind, .Off)
+    filled(d)
+}
+
+test "spoken lists are set out" {
+    let cases: [(str, str); 9] = [
+        ("For the trip we need three things. First, a tent. Second, warm blankets. Third, a good map.", "For the trip we need three things:\n1. A tent\n2. Warm blankets\n3. A good map"),
+        ("There are two reasons. One, the price went up. Two, the quality went down.", "There are two reasons:\n1. The price went up\n2. The quality went down"),
+        ("Shopping list. Number one, milk. Number two, eggs. Number three, two lemons.", "Shopping list:\n1. Milk\n2. Eggs\n3. Two lemons"),
+        ("To do today. Bullet point call the bank. Bullet point pay the rent.", "To do today:\n- Call the bank\n- Pay the rent"),
+        ("The steps are as follows. First, open the settings. Second, choose the network. Then wait a minute.", "The steps are as follows:\n1. Open the settings\n2. Choose the network\n\nThen wait a minute."),
+        ("Agenda for Monday one budget two hiring three office move", "Agenda for Monday:\n1. Budget\n2. Hiring\n3. Office move"),
+        ("Agenda for Monday: One budget, two hiring, three office move.", "Agenda for Monday:\n1. Budget\n2. Hiring\n3. Office move"),
+        ("We need first, a plan, second, some money, and third, more time.", "We need:\n1. A plan\n2. Some money\n3. More time"),
+        ("I met Bob. First, we ate. Second, we talked.", "I met Bob.\n1. We ate\n2. We talked"),
+    ]
+    for (said, wanted) in cases { assert laid(said, .Document) == wanted }
+}
+
+test "what only sounds like a list stays a sentence" {
+    for text in [
+        "First of all, I want to say thank you. It was a lovely evening.", "My first job was in a bakery and my second one was in a bank.", "She came first in the race and he came second.",
+        "One of the two chairs is broken, so I need one more.", "First I went to the bank and then I met Rosa for lunch.", "I have one dog, two cats and three birds.",
+        "Count with me: one, two, three, four.", "The bullet point is too long and the bullet point is wrong.",
+    ] { assert laid(text, .Document) == text }
+    // Chats and assistants get one line.
+    let list = "Two things. First, a tent. Second, a map."
+    assert laid(list, .Personal) == list && laid(list, .Work) == list && laid(list, .Prompt) == list
+}
+
+test "a new subject opens a paragraph, and very long ones are cut" {
+    let roof = "The builder came this morning and looked at the roof. He can start next week, and it will take four days."
+    let garden = "About the garden, I think we should wait until spring. The ground is too wet now."
+    assert laid("$roof $garden", .Document) == "$roof\n\n$garden"
+    assert laid("Short. As for the garden, wait.", .Document) == "Short. As for the garden, wait."
+    let long = ""
+    for i in 0..9 { long.push("Kites fly over number $i of the green hills near our town today. ") }
+    for i in 0..9 { long.push("Bread needs warm water, flour and salt in bowl $i of the baker. ") }
+    let cut = laid(long.trim(), .Document)
+    assert cut.contains("\n\nBread needs warm water, flour and salt in bowl 0") && cut.replace("\n\n", " ") == long.trim()
+}

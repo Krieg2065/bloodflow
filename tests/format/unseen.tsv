@@ -1,0 +1,44 @@
+# Like tuned.tsv, but written before any rule or prompt was tuned and only run at the end.
+email	en	email	Hi Rachel, thanks for sending the photos. They look great. Could we use the third one for the website? Best wishes, Kofi.	Hi Rachel,\n\nThanks for sending the photos. They look great. Could we use the third one for the website?\n\nBest wishes,\nKofi
+email	en	email	Dear Dr. Haddad, I would like to move my appointment from Thursday to, uh, to Friday. Is ten in the morning possible? Sincerely, Martin Oakes.	Dear Dr. Haddad,\n\nI would like to move my appointment from Thursday to Friday. Is ten in the morning possible?\n\nSincerely,\nMartin Oakes||Dear Dr. Haddad,\n\nI would like to move my appointment from Thursday to Friday. Is 10 in the morning possible?\n\nSincerely,\nMartin Oakes
+email	en	email	hey julie just a quick note that the parcel came today everything is in one piece thanks again talk soon Pat	Hey Julie,\n\nJust a quick note that the parcel came today. Everything is in one piece. Thanks again.\n\nTalk soon,\nPat||Hey Julie,\n\nJust a quick note that the parcel came today. Everything is in one piece.\n\nThanks again,\nTalk soon,\nPat||Hey Julie,\n\nJust a quick note that the parcel came today. Everything is in one piece. Thanks again. Talk soon.\n\nPat
+email	en	email	Hello Mr. Novak, we need three documents from you. First, a copy of your passport. Second, the signed form. Third, a recent bill. Please send them by June 5. Regards, Ines Calder.	Hello Mr. Novak,\n\nWe need three documents from you:\n1. A copy of your passport\n2. The signed form\n3. A recent bill\n\nPlease send them by June 5.\n\nRegards,\nInes Calder
+email	en	email	I got your message about the keys. I will leave them with the neighbor at number 14.	I got your message about the keys. I will leave them with the neighbor at number 14.
+email	en	email	Hi all, no meeting this week. We will not need the room on Thursday either. See you next Monday. Cheers, Ade.	Hi all,\n\nNo meeting this week. We will not need the room on Thursday either. See you next Monday.\n\nCheers,\nAde
+email	en	email	Good afternoon, my name is Peter Lund and I am looking for a used piano. Do you have one for less than 900 dollars? Thank you very much, Peter.	Good afternoon,\n\nMy name is Peter Lund and I am looking for a used piano. Do you have one for less than 900 dollars?\n\nThank you very much,\nPeter||Good afternoon,\n\nMy name is Peter Lund and I am looking for a used piano. Do you have one for less than $900?\n\nThank you very much,\nPeter
+email	en	email	Hi Greta, the invoice is 450 euros, sorry, 540 euros. I will send a new one today. Thanks for your patience. Kind regards, Will.	Hi Greta,\n\nThe invoice is 540 euros. I will send a new one today. Thanks for your patience.\n\nKind regards,\nWill||Hi Greta,\n\nThe invoice is €540. I will send a new one today. Thanks for your patience.\n\nKind regards,\nWill
+chat	en	chat	Yeah um I can pick you up at the station.	Yeah, I can pick you up at the station.||Yeah, I can pick you up at the station||Yeah I can pick you up at the station.||Yeah I can pick you up at the station
+chat	en	chat	Hi Mia, did you find your phone?	Hi Mia, did you find your phone?
+chat	en	work	Good morning, the, the customer called again. Can someone call her back before noon?	Good morning, the customer called again. Can someone call her back before noon?
+chat	en	chat	Not today. Maybe tomorrow.	Not today. Maybe tomorrow.||Not today. Maybe tomorrow
+list	en	document	We have three goals this year. First, find ten new customers. Second, open the shop in Bergen. Third, hire a designer.	We have three goals this year:\n1. Find ten new customers\n2. Open the shop in Bergen\n3. Hire a designer||We have three goals this year:\n1. Find 10 new customers\n2. Open the shop in Bergen\n3. Hire a designer
+list	en	note	Things to pack. One, socks. Two, a raincoat. Three, the charger.	Things to pack:\n1. Socks\n2. A raincoat\n3. The charger
+list	en	note	Ideas for the party. Bullet point a quiz. Bullet point live music. Bullet point a cake with candles.	Ideas for the party:\n- A quiz\n- Live music\n- A cake with candles
+list	en	other	The second time I called, nobody answered the phone.	The second time I called, nobody answered the phone.
+list	en	other	First I went to the bank and then I met Rosa for lunch.	First I went to the bank and then I met Rosa for lunch.||First, I went to the bank and then I met Rosa for lunch.||First, I went to the bank, and then I met Rosa for lunch.
+spoken	en	note	Buy stamps next line call the plumber next line water the plants	Buy stamps\nCall the plumber\nWater the plants
+spoken	en	document	The house is sold. New paragraph. We move out in April.	The house is sold.\n\nWe move out in April.
+spoken	en	note	Is the shop open on Sunday question mark	Is the shop open on Sunday?
+spoken	en	document	There should be a question mark at the end of that title.	There should be a question mark at the end of that title.
+spoken	en	other	She waited in the new line at the airport.	She waited in the new line at the airport.
+back	en	other	Book the hotel for Monday, wait, no, for Tuesday.	Book the hotel for Tuesday.
+back	en	other	The cake needs four eggs. No, sorry, five eggs.	The cake needs five eggs.||The cake needs 5 eggs.
+back	en	other	Turn on the heating. Forget that. Open the window.	Open the window.
+back	en	other	He actually said that he was sorry.	He actually said that he was sorry.
+back	en	other	I mean what I say.	I mean what I say.
+back	en	other	My sister, I mean my cousin, lives in Oslo.	My cousin lives in Oslo.
+number	en	document	The hall holds three hundred and fifty people.	The hall holds 350 people.||The hall holds three hundred and fifty people.
+number	en	document	Prices fell by four point two percent.	Prices fell by 4.2%.||Prices fell by 4.2 percent.
+number	en	other	The code is nine zero two one zero.	The code is 90210.
+number	en	other	Our site is harbor dot example dot org.	Our site is harbor.example.org.
+number	en	other	The bus comes at 6:15 and again at 6:45.	The bus comes at 6:15 and again at 6:45.
+name	en	other	Zofia Wisniewska and Ngozi Adeyemi are both on the list.	Zofia Wisniewska and Ngozi Adeyemi are both on the list.
+name	en	other	um tell Xavier that the Hartmann contract is not signed	Tell Xavier that the Hartmann contract is not signed.
+ask	en	other	How do I bake bread without yeast?	How do I bake bread without yeast?
+ask	en	document	Give me five ideas for a birthday present.	Give me five ideas for a birthday present.||Give me 5 ideas for a birthday present.
+ask	en	chat	Do you know what time it is in Tokyo?	Do you know what time it is in Tokyo?
+long	en	document	I read the book you gave me. The story starts slowly, but, um, after a hundred pages I could not stop. The brother is the best character. On another note, the car needs new tires. The garage can do it on Thursday for 320 euros. I told them that we would call back.	I read the book you gave me. The story starts slowly, but after a hundred pages I could not stop. The brother is the best character.\n\nOn another note, the car needs new tires. The garage can do it on Thursday for 320 euros. I told them that we would call back.||I read the book you gave me. The story starts slowly, but after 100 pages I could not stop. The brother is the best character.\n\nOn another note, the car needs new tires. The garage can do it on Thursday for 320 euros. I told them that we would call back.||I read the book you gave me. The story starts slowly, but after a hundred pages, I could not stop. The brother is the best character.\n\nOn another note, the car needs new tires. The garage can do it on Thursday for €320. I told them that we would call back.
+plain	en	other	We never sold the boat.	We never sold the boat.
+lang	de	email	Liebe Frau Kern, danke für die Rechnung. Ich überweise das Geld morgen. Viele Grüße, Jonas.	Liebe Frau Kern,\n\ndanke für die Rechnung. Ich überweise das Geld morgen.\n\nViele Grüße\nJonas||Liebe Frau Kern,\n\ndanke für die Rechnung. Ich überweise das Geld morgen.\n\nViele Grüße,\nJonas
+lang	fr	other	Le train part à huit heures, et non à neuf heures.	Le train part à huit heures, et non à neuf heures.
+lang	es	other	No puedo ir hoy porque tengo mucho trabajo.	No puedo ir hoy porque tengo mucho trabajo.

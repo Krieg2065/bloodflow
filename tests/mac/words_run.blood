@@ -87,7 +87,7 @@ priv fn run(args: [str]) -> u64
     let cases = cases_in(std.sys.Fs.read_text(args[0])?)
     let helper = tinydictate.platform.Helper.start(args[2])?
     defer tinydictate.platform.Helper.stop(helper)
-    let _ = tinydictate.platform.Helper.send(helper, tinydictate.clean.serve_order(args[3], .Cleanup1, 60))
+    let _ = tinydictate.platform.Helper.send(helper, tinydictate.clean.serve_order(args[3], .Cleanup1, 60, false))
     if !(answer(helper) is .Ready { .. }) { fail tinydictate.asr.AsrError { what: "the clean-up model did not start" } }
     let models = "assets/models"
     let config = tinydictate.asr.ModelConfig {

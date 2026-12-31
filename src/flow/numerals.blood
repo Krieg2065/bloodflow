@@ -1,0 +1,269 @@
+/// Numbers said in words, as people write them: 1,200, 25%, 7:45, a phone number, an address on the web. Small numbers
+/// stay words, as in "two reasons". English only; elsewhere the recogniser's own way is kept.
+namespace tinydictate.flow
+
+/// 0 to 19 and the tens; none for anything else. "oh" is a zero only between digits.
+priv fn value_of(w: str) -> Option<u64> {
+    let small = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"]
+    for i in 0..small.len() { if small[i] == w { return .Some(i) } }
+    let tens = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+    for i in 0..tens.len() { if tens[i] == w { return .Some((i + 2) * 10) } }
+    // twenty-five
+    if (try w.find("-")).ok() is .Some(cut) {
+        let (a, b) = (value_of(w[..cut].clone()), value_of(w[(cut + 1)..].clone()))
+        if a is .Some(x) && b is .Some(y) { if x >= 20 && x < 100 && y > 0 && y < 10 { return .Some(x + y) } }
+    }
+    .None
+}
+
+/// A number read at some place: how many words it took, and whether it is more than one plain number word.
+priv struct Count { len: u64, value: u64, big: bool }
+
+/// Whether the word at `k` follows without punctuation.
+priv fn flows(words: [Word], k: u64) -> bool { k > 0 && k < words.len() && words[k - 1].tail.is_empty() && words[k].lead.is_empty() }
+
+priv fn key_at(words: [Word], k: u64) -> str { if k < words.len() { phrase_key(words[k].core) } else { "" } }
+
+/// Up to 99.
+priv fn small_count(words: [Word], at: u64) -> Option<Count> {
+    let .Some(v) = value_of(key_at(words, at)) else { return .None }
+    if v >= 20 && v % 10 == 0 && flows(words, at + 1) {
+        if value_of(key_at(words, at + 1)) is .Some(u) { if u > 0 && u < 10 { return .Some(Count { len: 2, value: v + u, big: true }) } }
+    }
+    .Some(Count { len: 1, value: v, big: v >= 20 && v % 10 != 0 })
+}
+
+priv fn count_at(words: [Word], at: u64) -> Option<Count> {
+    let total: u64 = 0
+    let i = at
+    let big = false
+    let any = false
+    loop {
+        if i > at && !flows(words, i) { break }
+        let k = i
+        // "three hundred and fifty"
+        if any && big && key_at(words, k) == "and" && flows(words, k + 1) { k += 1 }
+        let .Some(c) = small_count(words, k) else { break }
+        let part = c.value
+        let next = k + c.len
+        let scaled = false
+        if part > 0 && part < 100 && flows(words, next) && key_at(words, next) == "hundred" {
+            part *= 100
+            next += 1
+            scaled = true
+            let more = if flows(words, next) && key_at(words, next) == "and" && flows(words, next + 1) { next + 1 } else { next }
+            if flows(words, more) { if small_count(words, more) is .Some(rest) { if rest.value > 0 { part += rest.value; next = more + rest.len } } }
+        }
+        let scale: u64 = if flows(words, next) { match key_at(words, next) { "thousand" => 1_000, "million" => 1_000_000, _ => 1 } } else { 1 }
+        if scale > 1 { next += 1; scaled = true }
+        // Without hundreds or thousands before it, the next number is one of its own.
+        if any && !scaled && (total % 1_000 != 0 || !big) { break }
+        if any && scale > 1 && total % (scale * 1_000) != 0 { break }
+        total += part * scale
+        big = big || scaled || c.big
+        any = true
+        i = next
+        if scale == 1 { break }
+    }
+    if any { .Some(Count { len: i - at, value: total, big }) } else { .None }
+}
+
+/// Said right after a number, these make it worth a digit.
+priv fn is_measure(w: str) -> bool {
+    match w {
+        "percent" | "dollars" | "euros" | "pounds" | "cents" | "degrees" | "minutes" | "minute" | "hours" | "kilometers" | "kilometres" | "miles" | "meters" | "metres" | "kilograms"
+            | "kilos" | "grams" | "liters" | "litres" | "am" | "pm" | "a.m" | "p.m" | "megabytes" | "gigabytes" => true
+        _ => false
+    }
+}
+
+priv fn is_half_day(w: str) -> bool { match w { "am" | "pm" | "a.m" | "p.m" => true, _ => false } }
+
+priv fn digit_word(w: str) -> str {
+    if w == "oh" { return "0" }
+    if value_of(w) is .Some(v) { if v < 10 { return "$v" } }
+    ""
+}
+
+/// Before three or four digits one of these says that they are read out; more digits need no reason.
+priv fn asks_for_digits(w: str) -> bool {
+    match w { "at" | "on" | "is" | "code" | "number" | "pin" | "room" | "flight" | "extension" | "dial" | "call" | "bus" | "gate" | "order" | "version" => true, _ => false }
+}
+
+/// "five five five one two": at least three digits, one by one.
+priv fn digits_at(words: [Word], at: u64) -> (str, u64) {
+    let out = ""
+    let k = at
+    while k < words.len() && (k == at || flows(words, k)) {
+        let digit = digit_word(key_at(words, k))
+        if digit == "" || k == at && key_at(words, k) == "oh" { break }
+        out.push(digit)
+        k += 1
+    }
+    if k - at >= 5 || k - at >= 3 && at > 0 && asks_for_digits(key_at(words, at - 1)) { (out, k - at) } else { ("", 0) }
+}
+
+/// "three thirty" after "at" and the like, or before "p.m.".
+priv fn time_at(words: [Word], at: u64) -> (str, u64) {
+    let .Some(hour) = small_count(words, at) else { return ("", 0) }
+    if hour.len != 1 || hour.value == 0 || hour.value > 12 || !flows(words, at + 1) { return ("", 0) }
+    let next = at + 1
+    let minute = ""
+    if key_at(words, next) == "oh" && flows(words, next + 1) {
+        let d = digit_word(key_at(words, next + 1))
+        if d == "" { return ("", 0) }
+        minute = "0$d"
+        next += 2
+    } else {
+        let .Some(m) = small_count(words, next) else { return ("", 0) }
+        if m.value < 10 || m.value > 59 { return ("", 0) }
+        minute = "${m.value}"
+        next += m.len
+    }
+    let told = flows(words, next) && is_half_day(key_at(words, next))
+    let asked = if at == 0 { "" } else { key_at(words, at - 1) }
+    let placed = match asked { "at" | "to" | "until" | "till" | "from" | "by" | "around" | "before" | "after" => true, _ => false }
+    // "at three fifty dollars", "from two twenty people"
+    let counted = flows(words, next) && !told && (is_measure(key_at(words, next)) || key_at(words, next) == "people" || key_at(words, next) == "hundred" || key_at(words, next) == "thousand")
+    if told || placed && !counted { ("${hour.value}:$minute", next - at) } else { ("", 0) }
+}
+
+/// "nineteen ninety five", "twenty twenty six"
+priv fn year_at(words: [Word], at: u64) -> (str, u64) {
+    let .Some(century) = value_of(key_at(words, at)) else { return ("", 0) }
+    if century < 18 || century > 20 || !flows(words, at + 1) { return ("", 0) }
+    let .Some(rest) = small_count(words, at + 1) else { return ("", 0) }
+    if rest.value < 10 || flows(words, at + 1 + rest.len) && (key_at(words, at + 1 + rest.len) == "hundred" || key_at(words, at + 1 + rest.len) == "thousand") { return ("", 0) }
+    ("$century${rest.value}", 1 + rest.len)
+}
+
+/// What to write for the number words at `at`, and how many they are.
+priv fn numeral_at(words: [Word], at: u64) -> (str, u64) {
+    let (time, t) = time_at(words, at)
+    if t > 0 { return (time, t) }
+    let (digits, n) = digits_at(words, at)
+    if n > 0 { return (digits, n) }
+    let (year, y) = year_at(words, at)
+    if y > 0 { return (year, y) }
+    let .Some(c) = count_at(words, at) else { return ("", 0) }
+    let next = at + c.len
+    let text = if c.value >= 1_000 { grouped(c.value.to_i64()) } else { "${c.value}" }
+    let known = c.big
+    if flows(words, next) && key_at(words, next) == "point" && flows(words, next + 1) {
+        let part = ""
+        let k = next + 1
+        while k < words.len() && flows(words, k) && digit_word(key_at(words, k)) != "" { part.push(digit_word(key_at(words, k))); k += 1 }
+        if part != "" { text.push(".$part"); next = k; known = true }
+    }
+    if !known && c.value < 10 && c.len == 1 && !(flows(words, next) && (key_at(words, next) == "percent" || is_half_day(key_at(words, next)))) { return ("", 0) }
+    if !known && !(flows(words, next) && is_measure(key_at(words, next))) { return ("", 0) }
+    if flows(words, next) {
+        match key_at(words, next) {
+            "percent" => return ("$text%", next + 1 - at)
+            "dollars" => return ("$$$text", next + 1 - at)
+            "euros" => return ("€$text", next + 1 - at)
+            _ => {}
+        }
+    }
+    (text, next - at)
+}
+
+priv fn is_web_ending(w: str) -> bool {
+    match w { "com" | "org" | "net" | "io" | "de" | "co" | "edu" | "gov" | "app" | "dev" | "ai" | "uk" | "eu" | "info" | "ch" | "us" | "ca" => true, _ => false }
+}
+
+priv fn is_address_word(w: str) -> bool {
+    if w.is_empty() { return false }
+    for c in w.chars() { let u: u32 = c; if !(u >= 'a' && u <= 'z' || u >= '0' && u <= '9' || u == '-') { return false } }
+    true
+}
+
+/// "harbor dot example dot org" from `at` on. The first part and the number of words.
+priv fn dotted_at(words: [Word], at: u64) -> (str, u64) {
+    if !is_address_word(key_at(words, at)) { return ("", 0) }
+    let out = key_at(words, at)
+    let k = at + 1
+    while flows(words, k) && flows(words, k + 1) {
+        let sign = match key_at(words, k) { "dot" => ".", "underscore" => "_", _ => "" }
+        if sign == "" || !is_address_word(key_at(words, k + 1)) { break }
+        out.push("$sign${key_at(words, k + 1)}")
+        k += 2
+    }
+    (out, k - at)
+}
+
+/// A spoken web or email address.
+priv fn address_at(words: [Word], at: u64) -> (str, u64) {
+    let (first, n) = dotted_at(words, at)
+    if n == 0 { return ("", 0) }
+    if flows(words, at + n) && key_at(words, at + n) == "at" && flows(words, at + n + 1) {
+        let (host, m) = dotted_at(words, at + n + 1)
+        if m >= 3 && is_web_ending(key_at(words, at + n + m)) && (n > 1 || is_about_mail(words, at)) { return ("$first@$host", n + 1 + m) }
+    }
+    if n >= 3 && is_web_ending(key_at(words, at + n - 1)) { (first, n) } else { ("", 0) }
+}
+
+/// "meet me at example dot com" has no mailbox called me.
+priv fn is_about_mail(words: [Word], at: u64) -> bool {
+    match key_at(words, at) { "me" | "us" | "you" | "him" | "her" | "them" | "it" | "is" | "be" | "look" | "find" => return false, _ => {} }
+    let from = if at > 5 { at - 5 } else { 0 }
+    for i in from..at { match key_at(words, i) { "email" | "e-mail" | "mail" | "address" | "write" | "contact" | "reach" => return true, _ => {} } }
+    false
+}
+
+priv fn write_numerals(mut d: Draft) {
+    let lang = tinydictate.lang.base(d.lang)
+    if lang != "en" { return }
+    let lines: Vec<str> = []
+    for line in d.text.split("\n") { lines.push(line_with_numerals(line)) }
+    d.text = std.text.join(lines, "\n")
+}
+
+priv fn line_with_numerals(line: str) -> str {
+    let words: Vec<Word> = []
+    for run in runs_of(line) { if !is_blank_run(run) { words.push(word_of(run)) } }
+    let out: Vec<str> = []
+    let changed = false
+    let i: u64 = 0
+    while i < words.len() {
+        let (address, a) = address_at(words, i)
+        let (text, n) = if a > 0 { (address, a) } else { numeral_at(words, i) }
+        if n == 0 { out.push(word_text(words[i])); i += 1; continue }
+        out.push("${words[i].lead}$text${words[i + n - 1].tail}")
+        changed = true
+        i += n
+    }
+    if changed { std.text.join(out, " ") } else { line.clone() }
+}
+
+test "numbers are written the way people write them" {
+    let cases: [(str, str); 20] = [
+        ("The flat costs one thousand two hundred euros a month.", "The flat costs €1,200 a month."),
+        ("We grew by twenty five percent last year.", "We grew by 25% last year."),
+        ("Call me at five five five one two three four.", "Call me at 5551234."),
+        ("The train leaves at seven forty five p.m.", "The train leaves at 7:45 p.m."),
+        ("It is moved to three thirty in the big room", "It is moved to 3:30 in the big room"),
+        ("It weighs three point five kilograms.", "It weighs 3.5 kilograms."),
+        ("Prices fell by four point two percent.", "Prices fell by 4.2%."),
+        ("The hall holds three hundred and fifty people.", "The hall holds 350 people."),
+        ("Two million three hundred thousand cars", "2,300,000 cars"),
+        ("She was born in nineteen ninety five.", "She was born in 1995."),
+        ("In twenty twenty six we move.", "In 2026 we move."),
+        ("The code is nine zero two one zero.", "The code is 90210."),
+        ("Ten minutes late, twenty-one people", "10 minutes late, 21 people"),
+        ("Write to me at anna dot berg at example dot com.", "Write to me at anna.berg@example.com."),
+        ("My email is anna at example dot com", "My email is anna@example.com"),
+        ("Our site is harbor dot example dot org.", "Our site is harbor.example.org."),
+        ("Meet me at example dot com", "Meet me at example.com"),
+        ("It opens at nine oh five", "It opens at 9:05"),
+        ("A hundred pages and two reasons", "A hundred pages and two reasons"),
+        ("At eight a.m. sharp", "At 8 a.m. sharp"),
+    ]
+    for (said, wanted) in cases { assert line_with_numerals(said) == wanted }
+}
+
+test "small numbers and plain words stay" {
+    for text in ["There are two reasons.", "What is twelve times eight?", "One of the two chairs is broken, so I need one more.", "He has one, two or three.", "The point is clear.", "I looked at the dot at the end", "Room 12 costs 40 dollars."] {
+        assert line_with_numerals(text) == text
+    }
+}

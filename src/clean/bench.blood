@@ -53,12 +53,17 @@ pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs
     let speech: tinydictate.clean.Speech = if (args.get(3) ?? "") == "chat" { .Chat } else { .Cleanup1 }
     if args.len() >= 3 {
         helper = tinydictate.platform.Helper.start(args[1]) catch { e => { std.sys.Stdio.eprintln(e.what); return 2 } }
-        let _ = tinydictate.platform.Helper.send(helper, tinydictate.clean.serve_order(args[2], speech, 60))
+        let _ = tinydictate.platform.Helper.send(helper, tinydictate.clean.serve_order(args[2], speech, 60, (args.get(4) ?? "") == "medium"))
         match wait(helper) {
             .Ready { ms } => std.sys.Stdio.eprintln("ready after $ms ms")
             .Failed(why) => { std.sys.Stdio.eprintln(tinydictate.clean.trouble_text(why)); return 2 }
             _ => { std.sys.Stdio.eprintln("the helper did not start"); return 2 }
         }
+    }
+    if is_layout_file(file) {
+        let code = run_layout(file, helper, speech, tinydictate.flow.level_from_name(args.get(4) ?? ""))
+        if helper != 0 { tinydictate.platform.Helper.stop(helper) }
+        return code
     }
     let (right, missed, wrong, asked, refused): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
     let slowest: u64 = 0

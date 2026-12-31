@@ -38,6 +38,19 @@ priv fn ends_with_stop(text: str) -> bool {
 /// A long text cut at sentence ends; joined they are the text again. A sentence that takes something back, or says the
 /// last one again, stays with the one before it.
 pub fn pieces(text: str, lang: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    // A line break was spoken, so nothing goes on over it.
+    for at in 0..text.len() {
+        if text.byte(at) != '\n' { continue }
+        for p in pieces_of_line(text[from..(at + 1)], lang) { out.push(p.clone()) }
+        from = at + 1
+    }
+    for p in pieces_of_line(text[from..], lang) { out.push(p.clone()) }
+    out
+}
+
+priv fn pieces_of_line(text: str, lang: str) -> Vec<str> {
     let sentences = sentences_of(text)
     let cues = Cues.of(lang)
     let out: Vec<str> = []
@@ -108,6 +121,7 @@ test "long texts are cut at sentence ends, a correction stays with its sentence"
     let p = pieces(one, "en")
     assert p.len() == 3 && std.text.join(p, "") == one
     for piece in p { assert !piece.starts_with("No,") }
+    assert pieces("One line\n\nand two", "en").len() == 3 && std.text.join(pieces("a. b\nc", "en"), "") == "a. b\nc"
     assert pieces("Short. Text", "en").len() == 1 && pieces("", "en").len() == 0
     let edge = "${long[..(40 * 5)]}No, wait, a short time. Then home."
     assert pieces(edge, "en")[0].contains("No, wait")

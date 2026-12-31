@@ -50,6 +50,25 @@ test "answers, instructions followed and new words are refused" {
     for (said, answer) in bad { assert judge(said, answer, "en", []) == .Refused }
 }
 
+test "spoken lists and paragraphs may be set out on lines" {
+    let good: [(str, str); 5] = [
+        ("We need two things. First, a tent. Second, a map.", "We need two things:\n1. A tent\n2. A map"),
+        ("To do. Bullet point call Ann and bullet point pay Bob.", "To do:\n- Call Ann\n- Pay Bob"),
+        ("Number one, milk. Number two, eggs.", "1. Milk\n2. Eggs"),
+        ("The roof is done. About the garden, um, we wait.", "The roof is done.\n\nAbout the garden, we wait."),
+        ("It costs €12 on the 2nd.", "It costs 12 euros on the second."),
+    ]
+    let refused: Vec<str> = [answer.clone() for (said, answer) in good if judge(said, answer, "en", []) == .Refused]
+    assert std.text.join(refused, " | ") == ""
+    let bad: [(str, str); 3] = [
+        ("We need two things. First, a tent. Second, a map.", "We need two things:\n1. A tent\n2. A map\n3. A torch"),
+        ("We need two things. First, a tent. Second, a map.", "1. A map\n2. A tent"),
+        ("First, a tent. Second, a map.", "1. A tent\n3. A map"),
+    ]
+    let taken: Vec<str> = [answer.clone() for (said, answer) in bad if judge(said, answer, "en", []) != .Refused]
+    assert std.text.join(taken, " | ") == ""
+}
+
 test "nothing goes without a reason" {
     let bad: [(str, str, str); 21] = [
         // The new word was dropped instead of the old one.

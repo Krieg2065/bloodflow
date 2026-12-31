@@ -172,7 +172,7 @@ priv fn App.wake_helper(mut a: App, m: tinydictate.flow.CleanModel) needs { std.
     } }
     a.clean.helper = id
     a.clean.ready = false
-    let order = tinydictate.clean.serve_order(a.model_path(m), speech_named(m.speech), a.clean.now.idle_min.to_u64() * 60)
+    let order = tinydictate.clean.serve_order(a.model_path(m), speech_named(m.speech), a.clean.now.idle_min.to_u64() * 60, false)
     let _ = tinydictate.platform.Helper.send(id, order)
 }
 

@@ -92,7 +92,22 @@ pub fn plain_words(text: str) -> Vec<Tok> {
 pub fn words(text: str, lang: str) -> Vec<Tok> {
     let split: Vec<Tok> = []
     for t in plain_words(text) { push_split(mut split, t, lang) }
-    joined_digits(with_digits(split, lang))
+    with_money(joined_digits(with_digits(split, lang)))
+}
+
+/// €12 is 12 euros.
+priv fn with_money(toks: [Tok]) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    while i < toks.len() {
+        let name = match toks[i].w { "$$" => "dollars", "€" => "euros", "£" => "pounds", _ => "" }
+        if name != "" && i + 1 < toks.len() && is_number(toks[i + 1].w) {
+            out.push(Tok { w: toks[i + 1].w.clone(), gap: toks[i].gap })
+            out.push(Tok { w: name })
+            i += 2
+        } else { out.push(toks[i].clone()); i += 1 }
+    }
+    out
 }
 
 priv fn push_split(mut out: Vec<Tok>, t: Tok, lang: str) {
@@ -108,6 +123,11 @@ priv fn push_split(mut out: Vec<Tok>, t: Tok, lang: str) {
         while digits < bytes.len() && bytes[digits] >= 48 && bytes[digits] <= 57 { digits += 1 }
         let gap = if first { t.gap } else { NO_PAUSE }
         first = false
+        // 1st, 2nd
+        if lang == "en" && digits > 0 && digits <= 2 && digits + 2 == p.len() {
+            let ordinal = match p { "1st" => "first", "2nd" => "second", "3rd" => "third", "4th" => "fourth", "5th" => "fifth", "6th" => "sixth", "7th" => "seventh", "8th" => "eighth", "9th" => "ninth", "10th" => "tenth", _ => "" }
+            if ordinal != "" { out.push(Tok { w: ordinal, gap }); continue }
+        }
         if digits > 0 && digits < p.len() && !p.contains(".") && !p.contains(":") {
             out.push(Tok { w: p[..digits].clone(), gap })
             out.push(Tok { w: p[digits..].clone() })
@@ -199,13 +219,14 @@ pub fn same_words(a: [Tok], b: [Tok]) -> bool {
 }
 
 test "different ways to write the same words compare equal" {
-    let same: [(str, str, str); 9] = [
+    let same: [(str, str, str); 10] = [
         ("I don't know, it's ok.", "i do not know it is okay", "en"),
         ("at three pm", "At 3 PM.", "en"),
         ("twenty five people", "25 people", "en"),
         ("two hundred euros", "200 euros", "en"),
         ("seven seven three nine", "7739", "en"),
         ("1,299.50 dollars", "1299.50 Dollars", "en"),
+        ("twelve euros on the second", "€12 on the 2nd", "en"),
         ("9 a.m., please", "9am please", "en"),
         ("um drei Uhr", "Um 3 Uhr", "de"),
         ("Ещё раз", "еще раз", "ru"),

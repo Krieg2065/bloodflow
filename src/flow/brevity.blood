@@ -1,0 +1,57 @@
+/// The level Medium without a model: roundabout phrases that always have a shorter one, English only. A model that can
+/// reword does more; this much is certain and instant.
+namespace tinydictate.flow
+
+/// "" leaves the words out.
+const SHORTER: [(str, str); 29] = [
+    ("because of the fact that", "because"), ("due to the fact that", "because"), ("owing to the fact that", "because"), ("despite the fact that", "although"), ("in spite of the fact that", "although"),
+    ("in order to", "to"), ("so as to", "to"), ("at this point in time", "now"), ("at the present time", "now"), ("at the moment in time", "now"), ("in the event that", "if"),
+    ("whether or not", "whether"), ("a large number of", "many"), ("a great number of", "many"), ("the majority of", "most"), ("in the near future", "soon"), ("on a daily basis", "daily"),
+    ("on a weekly basis", "weekly"), ("on a monthly basis", "monthly"), ("in the month of", "in"), ("has the ability to", "can"), ("have the ability to", "can"), ("is able to", "can"),
+    ("are able to", "can"), ("what i am trying to say is that", ""), ("what i'm trying to say is that", ""), ("what i want to say is that", ""),
+    ("the thing is that", ""), ("each and every", "every"),
+]
+
+priv fn shorten_phrases(mut d: Draft) {
+    let lang = tinydictate.lang.base(d.lang)
+    if lang != "" && lang != "en" { return }
+    let lines: Vec<str> = []
+    for line in d.text.split("\n") { lines.push(shorter_line(line)) }
+    d.text = std.text.join(lines, "\n")
+}
+
+priv fn shorter_line(line: str) -> str {
+    let words = split_words(line)
+    let out: Vec<str> = []
+    let changed = false
+    let capital = false
+    let i: u64 = 0
+    while i < words.len() {
+        let taken: u64 = 0
+        let first = std.text.scalar_at(words[i].core, 0)
+        let was_capital = !words[i].core.is_empty() && lower_of(first) != first
+        for (long, short) in SHORTER {
+            let n = spells(words, i, long)
+            if n == 0 { continue }
+            // "whether or not" may end a clause, where it has to stay.
+            if !words[i + n - 1].tail.is_empty() || i + n >= words.len() { continue }
+            if short != "" { out.push(if was_capital || capital { capitalised(short, "en") } else { short.clone() }); capital = false } else { capital = was_capital || capital }
+            taken = n
+            break
+        }
+        if taken > 0 { i += taken; changed = true; continue }
+        let text = word_text(words[i])
+        out.push(if capital { capitalised(text, "en") } else { text })
+        capital = false
+        i += 1
+    }
+    if changed { std.text.join(out, " ") } else { line.clone() }
+}
+
+test "roundabout phrases get shorter, and nothing else changes" {
+    assert shorter_line("We left early in order to catch the train.") == "We left early to catch the train."
+    assert shorter_line("Due to the fact that it rained, we stayed.") == "Because it rained, we stayed."
+    assert shorter_line("What I am trying to say is that we need more time.") == "We need more time."
+    assert shorter_line("Tell me whether or not he came.") == "Tell me whether he came."
+    for text in ["We will come, whether or not.", "It is in order.", "a  b"] { assert shorter_line(text) == text }
+}

@@ -63,7 +63,7 @@ priv fn cues_of(lang: str) -> Vec<(str, Force)> {
             ("sorry i mean", .Strong), ("sorry i meant", .Strong), ("wait i mean", .Strong), ("i mean", .Strong), ("i meant", .Strong),
             ("actually make that", .Strong), ("no make that", .Strong), ("make that", .Strong), ("or rather", .Strong), ("actually no", .Strong), ("no actually", .Strong),
             ("no no wait", .Strong), ("no wait", .Strong), ("wait no", .Strong), ("oh no", .Strong), ("no sorry", .Strong), ("sorry no", .Strong), ("no no", .Strong),
-            ("no scratch that", .Whole), ("scratch that", .Whole), ("strike that", .Whole), ("no", .Weak), ("sorry", .Weak), ("wait", .Weak), ("rather", .Weak), ("actually", .Weak),
+            ("no scratch that", .Whole), ("actually scratch that", .Whole), ("forget that", .Whole), ("forget it", .Whole), ("cancel that", .Whole), ("never mind that", .Whole), ("never mind", .Whole), ("nevermind", .Whole), ("scratch that", .Whole), ("strike that", .Whole), ("no", .Weak), ("sorry", .Weak), ("wait", .Weak), ("rather", .Weak), ("actually", .Weak),
         ]
         "de" => [
             ("nein ich meine", .Strong), ("nein ich meinte", .Strong), ("ich meine", .Strong), ("ich meinte", .Strong), ("nein warte", .Strong), ("warte nein", .Strong),
@@ -117,7 +117,8 @@ pub fn Cues.at(c: Cues, toks: [Tok], at: u64) -> Option<Cue> {
         let after = gap_at(toks, at + n)
         let next = if at + n < toks.len() { toks[at + n].w.clone() } else { "" }
         let fits = match force {
-            .Weak => paused && after != NO_PAUSE
+            // "three chairs, actually four chairs": the same kind of word right after it.
+            .Weak => paused && (after != NO_PAUSE || turns_to_like(toks, at, at + n))
             .Whole => paused
             .Strong => {
                 let negated = match phrase[0].w { "no" | "wait" | "sorry" | "nein" | "warte" | "ach" | "moment" | "non" | "enfin" | "pardon" | "нет" | "ой" | "or" | "ou" | "oh" | "espera" | "perdón" => n > 1, _ => is_ideograph_word(phrase[0].w) }
@@ -130,6 +131,15 @@ pub fn Cues.at(c: Cues, toks: [Tok], at: u64) -> Option<Cue> {
         if fits { best = .Some(Cue { len: n, force }) }
     }
     best
+}
+
+/// The word at `next` can stand for one of the last three before `at`.
+priv fn turns_to_like(toks: [Tok], at: u64, next: u64) -> bool {
+    if next >= toks.len() { return false }
+    let kind = kind_of_word(toks[next].w)
+    if kind == 0 { return false }
+    for i in (if at > 3 { at - 3 } else { 0 })..at { if kind_of_word(toks[i].w) == kind && toks[i].w != toks[next].w { return true } }
+    false
 }
 
 priv fn is_ideograph_word(w: str) -> bool {

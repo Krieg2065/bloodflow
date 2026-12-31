@@ -1,0 +1,162 @@
+/// Punctuation and line breaks that were spoken: "new line", "question mark", "comma". Talking about a mark, as in
+/// "remove the comma", stays words. These work at every level, also without any clean-up.
+namespace tinydictate.flow
+
+/// What a spoken mark becomes: a sign for the word before it, or a line break.
+priv struct Mark { len: u64, sign: str }
+
+priv fn break_words(lang: str) -> Vec<(str, str)> {
+    match lang {
+        "de" => [("neuer absatz", "\n\n"), ("neue zeile", "\n"), ("nächste zeile", "\n"), ("zeilenumbruch", "\n")]
+        "fr" => [("nouveau paragraphe", "\n\n"), ("nouvelle ligne", "\n"), ("à la ligne", "\n"), ("saut de ligne", "\n")]
+        "es" => [("nuevo párrafo", "\n\n"), ("punto y aparte", ".\n\n"), ("nueva línea", "\n"), ("salto de línea", "\n")]
+        "" | "en" => [("start a new paragraph", "\n\n"), ("new paragraph", "\n\n"), ("next paragraph", "\n\n"), ("new line", "\n"), ("newline", "\n"), ("next line", "\n"), ("line break", "\n"), ("skip a line", "\n\n")]
+        _ => []
+    }
+}
+
+const SIGNS: [(str, str); 9] = [
+    ("question mark", "?"), ("exclamation mark", "!"), ("exclamation point", "!"), ("full stop", "."), ("semicolon", ";"), ("semi colon", ";"),
+    ("comma", ","), ("period", "."), ("colon", ":"),
+]
+
+/// In front of these words a mark is something people talk about.
+priv fn points_at(w: str) -> bool {
+    match w {
+        "a" | "an" | "the" | "this" | "that" | "these" | "my" | "your" | "our" | "their" | "his" | "her" | "its" | "each" | "every" | "one" | "another" | "any"
+            | "no" | "same" | "whole" | "entire" | "last" | "first" | "second" | "third" | "of" | "in" | "on" | "per" | "with" | "without" | "by" | "for" | "to"
+            | "add" | "insert" | "remove" | "delete" | "use" | "type" | "put" | "press" | "say" | "says" | "said" | "called" | "word" | "missing" | "extra" | "oxford"
+            | "brand" | "whole" | "some" | "or" | "eine" | "einen" | "einer" | "der" | "die" | "den" | "une" | "la" | "le" | "un" | "una" => true
+        _ => false
+    }
+}
+
+/// After these words too.
+priv fn is_talked_about(w: str) -> bool {
+    match w { "of" | "is" | "was" | "are" | "has" | "had" | "at" | "from" | "that" | "which" | "will" | "would" | "should" | "character" | "characters" | "key" | "separated" | "splice" | "cancer" | "between" | "after" | "before" | "ends" | "ended" | "starts" | "items" | "von" | "de" | "del" => true, _ => false }
+}
+
+/// The mark spoken at `at`, if it is meant as one.
+priv fn mark_at(words: [Word], at: u64, lang: str, many: bool) -> Option<Mark> {
+    let list: Vec<(str, str)> = break_words(lang)
+    if lang == "" || lang == "en" { for (name, sign) in SIGNS { list.push((name.clone(), sign.clone())) } }
+    for (name, sign) in list {
+        let n: u64 = 0
+        let fits = true
+        for part in name.split(" ") {
+            let k = at + n
+            // Nothing but blanks may stand between its words.
+            if k >= words.len() || phrase_key(words[k].core) != part || !is_light(words[k].lead) || n > 0 && !words[k - 1].tail.is_empty() { fits = false; break }
+            n += 1
+        }
+        if !fits || !is_light(words[at + n - 1].tail) { continue }
+        let before = if at == 0 { "" } else { phrase_key(words[at - 1].core) }
+        let after = if at + n >= words.len() { "" } else { phrase_key(words[at + n].core) }
+        let open = at == 0 || !words[at - 1].tail.is_empty()
+        let closed = after == "" || !words[at + n - 1].tail.is_empty()
+        if name == "start a new paragraph" { if !open || !closed { continue } }
+        else if open && closed && !(at == 0 && after == "") {}
+        else if at == 0 && !sign.contains("\n") { continue }
+        else if !open && points_at(before) || !closed && is_talked_about(after) { continue }
+        // "The trial period." is no command; "bread comma and butter period" is.
+        if name == "period" && !open && !many && has_article(words, at) || name == "period" && !closed && !many { continue }
+        if name == "colon" && !open && !many && has_article(words, at) { continue }
+        return .Some(Mark { len: n, sign: sign.clone() })
+    }
+    .None
+}
+
+priv fn has_article(words: [Word], at: u64) -> bool {
+    let from = if at > 4 { at - 4 } else { 0 }
+    for i in from..at { if points_at(phrase_key(words[i].core)) { return true } }
+    false
+}
+
+priv fn has_other_mark(words: [Word]) -> bool {
+    for i in 1..words.len() {
+        match phrase_key(words[i].core) {
+            "comma" => if !points_at(phrase_key(words[i - 1].core)) { return true }
+            "mark" | "point" => match phrase_key(words[i - 1].core) { "question" | "exclamation" => if i < 2 || !points_at(phrase_key(words[i - 2].core)) { return true }, _ => {} }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Puts the spoken marks into the text.
+priv fn write_marks(mut d: Draft) {
+    let lang = tinydictate.lang.base(d.lang)
+    match lang { "" | "en" | "de" | "fr" | "es" => {}, _ => return }
+    let lines: Vec<str> = []
+    for line in d.text.split("\n") { lines.push(marked_line(line, lang)) }
+    d.text = std.text.join(lines, "\n")
+}
+
+priv fn marked_line(line: str, lang: str) -> str {
+    let words: Vec<Word> = []
+    for run in runs_of(line) { if !is_blank_run(run) { words.push(word_of(run)) } }
+    let many = has_other_mark(words)
+    let out = ""
+    let found = false
+    let capital = false
+    let i: u64 = 0
+    while i < words.len() {
+        if mark_at(words, i, lang, many) is .Some(m) {
+            found = true
+            let text = out.trim_end().clone()
+            if m.sign.contains("\n") {
+                if text.ends_with(",") || text.ends_with(";") { text = text[..(text.len() - 1)].clone() }
+                out = "$text${m.sign}"
+                capital = false
+            } else {
+                while text.ends_with(",") || text.ends_with(".") || text.ends_with("?") || text.ends_with("!") || text.ends_with(";") || text.ends_with(":") { text = text[..(text.len() - 1)].clone() }
+                out = "$text${m.sign}"
+                capital = m.sign == "." || m.sign == "?" || m.sign == "!"
+            }
+            i += m.len
+            continue
+        }
+        if !out.is_empty() && !out.ends_with("\n") { out.push(" ") }
+        let text = word_text(words[i])
+        out.push(if capital { capitalised(text, lang) } else { text })
+        capital = false
+        i += 1
+    }
+    // Blanks stay as they were in a line without marks.
+    if found { out } else { line.clone() }
+}
+
+priv fn marked(text: str, lang: str) -> str {
+    let d = Draft { text: text.clone(), slots: [], lang: lang.clone() }
+    write_marks(mut d)
+    d.text.clone()
+}
+
+test "spoken marks and line breaks are written" {
+    let cases: [(str, str); 12] = [
+        ("Dinner is at seven new line bring wine", "Dinner is at seven\nbring wine"),
+        ("This is the first part. New paragraph. Here is the second part.", "This is the first part.\n\nHere is the second part."),
+        ("Milk comma bread comma and butter period", "Milk, bread, and butter."),
+        ("Are you sure question mark", "Are you sure?"),
+        ("Are you sure? Question mark.", "Are you sure?"),
+        ("That is great exclamation mark see you then", "That is great! See you then"),
+        ("Room 12, next line, Harbour Street 5, next line, Leeds.", "Room 12\nHarbour Street 5\nLeeds."),
+        ("It is done full stop thank you", "It is done. Thank you"),
+        ("Two things colon milk and bread", "Two things: milk and bread"),
+        ("I am here semicolon he is not", "I am here; he is not"),
+        ("One. Start a new paragraph. Two.", "One.\n\nTwo."),
+        ("a  b", "a  b"),
+    ]
+    for (said, wanted) in cases { assert marked(said, "en") == wanted }
+    assert marked("Das ist gut. Neuer Absatz. Bis morgen", "de") == "Das ist gut.\n\nBis morgen"
+}
+
+test "talking about a mark or a line stays words" {
+    for text in [
+        "Please remove the comma in the second sentence.", "We are launching a new line of shoes in spring.", "The trial period ends on Monday.",
+        "We are still in the trial period.", "Start a new paragraph after the introduction, please.", "She waited in the new line at the airport.",
+        "There should be a question mark at the end of that title.", "The bus came to a full stop.", "Colon cancer is treatable.", "Go to the next line.",
+        "Comma separated values", "It was a long period of rain.",
+    ] { assert marked(text, "en") == text }
+    assert marked("new line", "ru") == "new line"
+}

@@ -1,7 +1,7 @@
 /// What happens to recognised text before it is typed. Plain data and pure functions: the dictation loop
 /// must never wait for the database. Whoever changes the tables behind it calls `Flow.reload_rules`.
 ///
-/// recognised > replacements, snippets and the user's spellings > cleanup > style. Finished text takes part in none of the later
+/// recognised > replacements, snippets and the user's spellings > spoken marks > cleanup > numbers > layout > style. Finished text takes part in none of the later
 /// steps: each match becomes a slot, one private character, until the end.
 namespace tinydictate.flow
 
@@ -25,6 +25,24 @@ pub fn style_from_name(name: str) -> WritingStyle {
     match name { "formal" => .Formal, "casual" => .Casual, "very_casual" => .VeryCasual, _ => .Off }
 }
 
+/// How much a dictation is changed before it is typed.
+@derive(Copy, Eq, Show)
+pub enum Level {
+    /// The words as they were recognised.
+    None
+    /// Fillers, slips and punctuation, and the layout of emails, lists and paragraphs.
+    Light
+    /// Also shorter and clearer wording.
+    Medium
+}
+
+pub const LEVELS: [Level; 3] = [.None, .Light, .Medium]
+
+pub fn Level.name(l: Level) -> str { match l { .None => "none", .Light => "light", .Medium => "medium" } }
+
+/// Anything unknown, and "", is `Light`.
+pub fn level_from_name(name: str) -> Level { match name { "none" => .None, "medium" => .Medium, _ => .Light } }
+
 pub struct Pair { from: str, to: str }
 
 /// A dictionary entry without a replacement: a spelling for the recogniser to prefer.
@@ -37,6 +55,8 @@ pub struct Rules {
     snippets: Vec<Pair> = []
     terms: Vec<Term> = []
     cleanup: bool = false
+    /// Only asked when `cleanup` is on.
+    level: Level = Level.Light
     personal: WritingStyle = WritingStyle.Off
     work: WritingStyle = WritingStyle.Off
     email: WritingStyle = WritingStyle.Off
@@ -61,6 +81,7 @@ pub fn Rules.load() -> Rules needs { sql.Db } fails { sql.Error } {
         r.terms.push(Term { text: row.phrase.clone(), added_s: row.created_ms / 1000 })
     }
     r.cleanup = clean_mode()? != .Off
+    r.level = if r.cleanup { level_from_name(setting("clean.level")?) } else { .None }
     r.personal = style_from_name(setting("style.personal")?)
     r.work = style_from_name(setting("style.work")?)
     r.email = style_from_name(setting("style.email")?)
@@ -92,8 +113,19 @@ pub fn Rules.apply(r: Rules, heard: str, kind: AppKind) -> str { r.apply_in(hear
 pub fn Rules.apply_in(r: Rules, heard: str, kind: AppKind, lang: str) -> str {
     if has_slot(heard) { return heard.clone() }
     let s = substitute(heard, r.replacements, r.snippets, r.terms, lang)
-    if r.cleanup { tidy(mut s) }
-    restyle(mut s, r.style_for(kind), r.terms)
+    let style = r.style_for(kind)
+    write_marks(mut s)
+    if r.cleanup {
+        tidy(mut s)
+        if r.level == .Medium { shorten_phrases(mut s) }
+        if kind != .Prompt {
+            write_numerals(mut s)
+            lay_out(mut s, kind, style)
+        }
+        // A short message needs no full stop.
+        if style == .Off && (kind == .Personal || kind == .Work) && is_short_message(s) { drop_stop(mut s) }
+    }
+    restyle(mut s, style, r.terms)
     filled(s)
 }
 
@@ -101,8 +133,19 @@ pub fn Rules.apply_in(r: Rules, heard: str, kind: AppKind, lang: str) -> str {
 pub fn Rules.tidied(r: Rules, heard: str, lang: str) -> str {
     if !r.cleanup || has_slot(heard) { return heard.clone() }
     let d = Draft { text: heard.clone(), slots: [], lang: lang.clone() }
+    write_marks(mut d)
     tidy(mut d)
+    write_numerals(mut d)
     d.text.clone()
+}
+
+/// One or two sentences on one line.
+priv fn is_short_message(d: Draft) -> bool {
+    if d.text.contains("\n") { return false }
+    let t = clean_words(split_words(d.text))
+    let stops: u64 = 0
+    for i in 1..t.len() { if t[i].gap == tinydictate.clean.STOP { stops += 1 } }
+    stops < 2
 }
 
 /// `text` as dictated in `style`, for the previews on the Style page.

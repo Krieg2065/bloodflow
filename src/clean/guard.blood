@@ -1,6 +1,7 @@
 /// Decides whether a model's version of a dictation may be used. The model may only leave words out, and only for a
 /// reason that is visible in the text: a filler, something said twice, or something the speaker took back. Capitals,
-/// punctuation and the way numbers are written are free. Everything else is refused, whatever the model.
+/// punctuation, line breaks, the marks of a list and the way numbers are written are free. Everything else is refused,
+/// whatever the model. For the level Medium see `reword.blood`.
 namespace tinydictate.clean
 
 @derive(Copy, Eq, Show)
@@ -19,13 +20,51 @@ const MAX_WORDS: u64 = 600
 
 pub fn judge(said: str, answer: str, lang: str, terms: [str]) -> Verdict {
     if std.text.trim(answer).is_empty() || answer.len() > said.len() * 2 + 40 { return .Refused }
-    // One line stays one: a line break could send a message.
-    if answer.contains("\n") && !said.contains("\n") { return .Refused }
     let s = words(said, lang)
-    let a = words(answer, lang)
-    if a.len() == 0 || a.len() > s.len() || s.len() > MAX_WORDS { return .Refused }
+    let a = if answer.contains("\n") { words_and_marks(answer, lang) } else { words(answer, lang) }
+    let marks: u64 = 0
+    for x in a { if is_list_mark(x.w) { marks += 1 } }
+    if a.len() == marks || a.len() > s.len() + marks || s.len() > MAX_WORDS { return .Refused }
     if same_words(s, a) { return .Same }
     if explains(s, a, lang, terms) { .Shorter } else { .Refused }
+}
+
+/// Not a word anybody says.
+const LIST_MARK: str = "\u{1}"
+
+priv fn is_list_mark(w: str) -> bool { w.starts_with(LIST_MARK) }
+
+/// The words of a text with lines. A list mark in front of a line becomes a word of its own: the item's number, or "-".
+priv fn words_and_marks(text: str, lang: str) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    for line in text.split("\n") {
+        let l = line.trim().clone()
+        let n: u64 = 0
+        while n < l.len() && l.byte(n) >= 48 && l.byte(n) <= 57 { n += 1 }
+        if n > 0 && n <= 2 && (l[n..].starts_with(". ") || l[n..].starts_with(") ")) {
+            out.push(Tok { w: "$LIST_MARK${l[..n]}", gap: STOP })
+            l = l[(n + 2)..].clone()
+        } else if l.starts_with("- ") || l.starts_with("* ") || l.starts_with("• ") {
+            out.push(Tok { w: "$LIST_MARK-", gap: STOP })
+            l = l[(l.find(" ") ?? 0)..].clone()
+        }
+        for t in words(l, lang) { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Where the words end that a list mark may stand for: "second", "number two", "and two" or "bullet point".
+priv fn announced(s: [Tok], i: u64, mark: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let from = if i < s.len() && s[i].w == "and" { i + 1 } else { i }
+    if from >= s.len() { return out }
+    let n = mark[LIST_MARK.len()..].clone()
+    let ordinal = match n { "1" => "first", "2" => "second", "3" => "third", "4" => "fourth", "5" => "fifth", "6" => "sixth", "7" => "seventh", "8" => "eighth", "9" => "ninth", "10" => "tenth", _ => "" }
+    let w = s[from].w.clone()
+    if w == n || n == "1" && w == "one" || ordinal != "" && (w == ordinal || w == "${ordinal}ly") { out.push(from + 1) }
+    let next = if from + 1 < s.len() { s[from + 1].w.clone() } else { "" }
+    if (w == "number" || w == "step" || w == "point") && (next == n || n == "1" && next == "one") || w == "bullet" && next == "point" { out.push(from + 2) }
+    out
 }
 
 /// Whether `a` is `s` without stretches that may go. Looks at every way to line the two up.
@@ -34,8 +73,10 @@ priv fn explains(s: [Tok], a: [Tok], lang: str, terms: [str]) -> bool {
     let width = a.len() + 1
     let reach: Vec<bool> = Vec.filled((s.len() + 1) * width, false)
     reach[0] = true
-    for i in 0..s.len() {
+    for i in 0..(s.len() + 1) {
         let row = i * width
+        for j in 0..a.len() { if reach[row + j] && is_list_mark(a[j].w) { for k in announced(s, i, a[j].w) { reach[k * width + j + 1] = true } } }
+        if i == s.len() { break }
         let any = false
         for j in 0..width { if reach[row + j] { any = true } }
         if !any { continue }
