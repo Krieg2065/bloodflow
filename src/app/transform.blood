@@ -94,6 +94,7 @@ pub fn App.start_transform(mut a: App, id: i64)
     if tinydictate.platform.Typer.is_secure() { a.refuse("Transforms never work in password fields."); return }
     let problem = a.tools.ai.problem()
     if problem != "" { a.refuse(problem); return }
+    a.return_clip()
     if !tinydictate.platform.Clip.keep() { a.refuse("The clipboard holds something that could not be put back afterwards. Copy something else first."); return }
     let now = std.sys.Clock.wall().ns
     let stamp = tinydictate.platform.Clip.stamp()
@@ -200,13 +201,13 @@ priv fn App.put_in_place(mut a: App, mut j: Job, after: str) -> str
         return "You typed or moved on while it was working, so nothing was replaced."
     }
     if j.screen is .Some(typed) {
-        let screen = typed.clone()
-        try { type_edit(screen.edit_to(after))? } catch { e => { a.revision += 1; return e.what.clone() } }
+        let screen = a.put_text(typed, after, true) catch { e => { a.revision += 1; return e.what.clone() } }
         a.joins.record(j.revision, after)
         a.last_transcript = std.text.trim(after).clone()
         a.done = .Some(Done { focus: j.focus, revision: j.revision, before: j.before.clone(), screen: .Some(screen) })
         return ""
     }
+    a.return_clip()
     if !tinydictate.platform.Clip.keep() { return "The clipboard holds something that could not be put back." }
     try {
         tinydictate.platform.Clip.put(after)?

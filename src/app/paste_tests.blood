@@ -1,0 +1,118 @@
+/// Where a dictation goes, and how its line breaks get there, on the desktop in memory.
+namespace tinydictate.app
+
+const MAIL: str = "Hi Anna, thank you for the plan. It works for us. Best regards, Tom."
+const MAIL_SET: str = "Hi Anna,\n\nThank you for the plan. It works for us.\n\nBest regards,\nTom"
+
+priv fn in_front(id: str, page: str, title: str) needs { Fake } {
+    let s = Fake.peek()
+    s.front = tinydictate.platform.FrontApp { name: "Front", id: id.clone() }
+    s.page = page.clone()
+    s.title = title.clone()
+    s.document = ""
+    s.clipboard = "the user's own"
+    Fake.poke(s)
+}
+
+priv fn clean_app(dir: str) -> App needs { std.sys.Fs, std.sys.Clock } {
+    let a = App.load(dir)
+    a.rules = tinydictate.flow.Rules { cleanup: true }
+    a.settings.language = "en"
+    a
+}
+
+priv fn dictated(mut a: App, text: str) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip } {
+    a.joins.clear()
+    a.phase = Phase.Finalizing
+    let (app, place) = place_in_front()
+    a.current = Current { generation: 1, revision: a.revision, target: .Some(tinydictate.platform.Typer.focus()), app, place }
+    a.complete(1, text, text, 9)
+}
+
+priv fn presses() -> u64 needs { FakeSystem } { FakeSystem.look().pressed.len() }
+
+test "an email in Gmail is pasted with its lines, and the clipboard comes back" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-paste")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = clean_app(dir.path())
+        // With the address, and with the title alone, as on Windows.
+        for (id, page, title) in [("com.google.Chrome", "mail.google.com/mail", ""), ("chrome.exe", "", "Inbox - tom@example.com - Gmail - Google Chrome"), ("outlook.exe", "", "")] {
+            in_front(id, page, title)
+            dictated(mut a, MAIL)
+            assert Fake.peek().document == MAIL_SET && a.last_transcript == MAIL_SET
+            assert Fake.peek().clipboard == MAIL_SET
+            a.mind_paste()
+            assert Fake.peek().clipboard == MAIL_SET
+            if a.pasted is .Some(p) { a.pasted = .Some(Pasted { stamp: p.stamp, since_ns: 0 }) }
+            a.mind_paste()
+            assert Fake.peek().clipboard == "the user's own" && a.pasted is .None
+        }
+    }
+}
+
+test "a newer copy of the user's is never replaced" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-paste")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = clean_app(dir.path())
+        in_front("com.apple.mail", "", "")
+        dictated(mut a, MAIL)
+        tinydictate.platform.Clip.put("copied meanwhile")?
+        a.return_clip()
+        assert Fake.peek().clipboard == "copied meanwhile"
+        // Two in a row: what comes back is still from before the first.
+        in_front("com.apple.mail", "", "")
+        dictated(mut a, MAIL)
+        dictated(mut a, MAIL)
+        a.return_clip()
+        assert Fake.peek().clipboard == "the user's own"
+    }
+}
+
+test "a chat gets one line, a spoken line break is pasted and never typed" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-paste")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = clean_app(dir.path())
+        for (id, page) in [("com.tinyspeck.slackmacgap", ""), ("chrome.exe", "web.whatsapp.com"), ("Discord.exe", "")] {
+            in_front(id, page, "")
+            let before = presses()
+            dictated(mut a, "Hi Anna, thank you for the plan. It works for us. See you at ten.")
+            assert !Fake.peek().document.contains("\n") && presses() == before
+            in_front(id, page, "")
+            dictated(mut a, "Two things. New line. Bring the key.")
+            assert Fake.peek().document.contains("\n") && presses() == before + 1
+            a.return_clip()
+        }
+    }
+}
+
+test "a terminal and a table never get a line break, and hear no layout" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-paste")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = clean_app(dir.path())
+        for (id, page) in [("com.apple.Terminal", ""), ("WindowsTerminal.exe", ""), ("com.google.Chrome", "docs.google.com/spreadsheets"), ("EXCEL.EXE", "")] {
+            in_front(id, page, "")
+            dictated(mut a, "List the files. New paragraph. Then stop.")
+            assert !Fake.peek().document.contains("\n") && Fake.peek().document.contains("Then stop.") && presses() == 0
+        }
+    }
+}
+
+test "when the clipboard cannot be kept, the text goes in on one line" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-paste")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = clean_app(dir.path())
+        let s = FakeSystem.look()
+        s.unkeepable = true
+        FakeSystem.set(s)
+        in_front("com.apple.mail", "", "")
+        dictated(mut a, MAIL)
+        assert Fake.peek().document == "Hi Anna, Thank you for the plan. It works for us. Best regards, Tom"
+        assert Fake.peek().clipboard == "the user's own" && presses() == 0 && a.last_transcript == MAIL_SET
+        assert on_one_line("a\n\n- b\n") == "a - b"
+    }
+}

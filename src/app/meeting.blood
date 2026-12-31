@@ -428,7 +428,7 @@ const MOST_TRANSCRIPT_BYTES: u64 = 20_000_000
 
 /// Quitting: stop, and wait for the last words so that they are saved too.
 pub fn App.leave_meeting(mut a: App, mut r: tinydictate.core.Recognizer, mut flow: tinydictate.flow.Flow)
-    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell, tinydictate.platform.Typer }
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
 {
     a.stop_meeting(mut r)
     let until = std.perf.now_ns() + LAST_WORDS_NS

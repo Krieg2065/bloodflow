@@ -243,7 +243,7 @@ priv fn App.try_model(mut a: App, mut j: ModelJob) -> bool needs { std.sys.Fs, s
     j.step = .Trying
     j.trial = tinydictate.clean.Trial {}
     j.asked_ns = std.perf.now_ns()
-    a.start_on(mut j, tinydictate.clean.serve_order(a.model_path(j.model), speech_named(j.model.speech), 60, false))
+    a.start_on(mut j, tinydictate.clean.serve_order(a.model_path(j.model), speech_named(j.model.speech), 60))
 }
 
 /// Runs the check again for a model that is there.

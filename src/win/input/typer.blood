@@ -7,6 +7,8 @@ pub layer WinTyper: tinydictate.platform.Typer needs { Kernel, HookSys, FocusSys
     fn focus() -> tinydictate.platform.FocusId { current_focus() }
     fn is_secure() -> bool { focus_is_secure(secure) }
     fn window_title() -> str { foreground_title() }
+    /// The title says enough, and reading the address would mean switching on each browser's slow accessibility tree.
+    fn web_page() -> str { "" }
     fn front_app() -> tinydictate.platform.FrontApp { foreground_app() }
     fn backspace(count: u64) fails { tinydictate.platform.PlatformError } {
         let left = count

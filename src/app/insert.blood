@@ -17,14 +17,14 @@ pub struct Insert {
     until_ns: i64
 }
 
-pub fn App.insert_later(mut a: App, text: str) needs { std.sys.Clock, tinydictate.platform.Typer } {
+pub fn App.insert_later(mut a: App, text: str) needs { std.sys.Clock, tinydictate.platform.Typer, tinydictate.platform.Clip } {
     let now = std.sys.Clock.wall().ns
     let here = tinydictate.platform.Typer.focus()
     a.insert = .Some(Insert { text: text.clone(), home: here.process, seen: here, since_ns: now, next_ns: now, until_ns: now + GIVE_UP_NS })
 }
 
 /// Once a turn.
-pub fn App.try_insert(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer } {
+pub fn App.try_insert(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip } {
     let .Some(i) = a.insert.clone() else { return }
     let now = std.sys.Clock.wall().ns
     if a.busy() || now > i.until_ns { a.insert = .None; return }
@@ -42,5 +42,6 @@ pub fn App.try_insert(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate
         return
     }
     a.joins.clear()
-    try { tinydictate.platform.Typer.text(i.text)? } catch { e => a.trouble(.Typing, "Could not type here", e) }
+    let (_, place) = place_in_front()
+    try { let _ = a.put_text(tinydictate.core.LiveText.new(tinydictate.core.EraseUnit.host()), i.text, place.lines)? } catch { e => a.trouble(.Typing, "Could not type here", e) }
 }

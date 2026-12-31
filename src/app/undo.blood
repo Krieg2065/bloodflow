@@ -38,8 +38,7 @@ pub fn App.try_undo(mut a: App, mut flow: tinydictate.flow.Flow)
                     tinydictate.platform.Typer.copy(d.before)?
                     tinydictate.platform.Shell.notify("Original text copied", "The cursor has moved since, so nothing was replaced. Paste it where it belongs.")
                 } else {
-                    let screen = typed.clone()
-                    type_edit(screen.edit_to(d.before))?
+                    let _ = a.put_text(typed, d.before, true)?
                     a.joins.record(d.revision, d.before)
                     a.last_transcript = std.text.trim(d.before).clone()
                 }

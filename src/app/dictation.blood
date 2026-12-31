@@ -4,7 +4,7 @@ namespace tinydictate.app
 const SAMPLES_PER_MS: u64 = 16
 
 pub fn App.begin(mut a: App, mut r: tinydictate.core.Recognizer, from_menu: bool)
-    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic, tinydictate.platform.Shell, tinydictate.platform.Typer }
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
 {
     if a.phase == Phase.Meeting { a.refuse_dictation(); return }
     // The last text does not wait for its model any longer.
@@ -31,13 +31,15 @@ pub fn App.begin(mut a: App, mut r: tinydictate.core.Recognizer, from_menu: bool
     let live = a.settings.stream_while_speaking
     let generation = r.start(a.speech(live, tinydictate.asr.Hints { title, vocabulary: move hints }))
     a.show_language()
+    let (app, place) = if from_menu { (tinydictate.platform.FrontApp {}, tinydictate.flow.Place {}) } else { place_in_front() }
     a.current = Current {
         generation,
         revision: a.revision,
         screen: tinydictate.core.LiveText.new(tinydictate.core.EraseUnit.host()),
         target: if from_menu { .None } else { .Some(tinydictate.platform.Typer.focus()) },
         pressed_ns,
-        app: if from_menu { tinydictate.platform.FrontApp {} } else { tinydictate.platform.Typer.front_app() },
+        app,
+        place,
     }
     a.phase = Phase.Recording
     if !from_menu && a.access == .Given { a.access = .Fine }
@@ -126,7 +128,7 @@ pub fn App.user_input(mut a: App) {
 }
 
 pub fn App.on_update(mut a: App, event: tinydictate.core.Event)
-    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer }
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
 {
     match event.update {
         .Ready { load_ms, .. } => {
@@ -164,14 +166,14 @@ pub fn App.on_update(mut a: App, event: tinydictate.core.Event)
 
 /// `clean` is `heard` as a model left it, or the same.
 pub fn App.complete(mut a: App, generation: u64, heard: str, clean: str, decode_ms: u64)
-    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer }
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
 {
     let audio_ms = a.current.samples / SAMPLES_PER_MS
     a.log(.DictationFinished { generation, audio_ms, characters: heard.len(), decode_ms })
     // Started from the menu and nothing typed yet: the program in front now is where it goes.
-    if a.current.target is .None && !a.current.detached { a.current.app = tinydictate.platform.Typer.front_app() }
-    let kind = tinydictate.flow.kind_of(a.current.app)
-    let text = a.rules.apply_in(clean, kind, a.settings.language)
+    if a.current.target is .None && !a.current.detached { a.look_around() }
+    let kind = a.current.place.kind
+    let text = a.rules.apply_in(clean, if a.current.place.lines { kind } else { .Prompt }, a.settings.language)
     a.current.as_is = a.rules.style_for(kind) == tinydictate.flow.WritingStyle.VeryCasual
     let shown = a.show(text)
     if !text.is_empty() {
@@ -195,13 +197,13 @@ pub fn App.complete(mut a: App, generation: u64, heard: str, clean: str, decode_
 
 /// Revises the text at the caret into `text`. False when it must not or could not be typed.
 pub fn App.show(mut a: App, text: str) -> bool
-    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer }
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
 {
     if !a.busy() || a.current.detached { return false }
     let here = tinydictate.platform.Typer.focus()
     if a.current.target is .None && !text.is_empty() {
         a.current.target = .Some(here)
-        a.current.app = tinydictate.platform.Typer.front_app()
+        a.look_around()
     }
     let moved = if a.current.target is .Some(t) { t != here } else { false }
     let secure = tinydictate.platform.Typer.is_secure()
@@ -210,8 +212,8 @@ pub fn App.show(mut a: App, text: str) -> bool
         a.log(.DictationStopped { generation: a.current.generation, reason: if secure { .SecureField } else { .FocusChanged } })
         return false
     }
-    let edit = a.current.screen.edit_to(a.placed(text))
-    try { type_edit(edit)? } catch {
+    let placed = a.placed(text)
+    try { a.current.screen = a.put_text(a.current.screen.clone(), placed, a.current.place.lines)? } catch {
         e => {
             a.detach()
             a.trouble(.Typing, "Could not type here", e)
@@ -231,9 +233,10 @@ pub fn App.detach(mut a: App) {
     a.revision += 1
 }
 
-priv fn type_edit(edit: tinydictate.core.Edit) needs { tinydictate.platform.Typer } fails { tinydictate.platform.PlatformError } {
-    if edit.backspaces > 0 { tinydictate.platform.Typer.backspace(edit.backspaces)? }
-    if !edit.text.is_empty() { tinydictate.platform.Typer.text(edit.text)? }
+priv fn App.look_around(mut a: App) needs { tinydictate.platform.Typer, tinydictate.platform.Clip } {
+    let (app, place) = place_in_front()
+    a.current.app = app
+    a.current.place = place
 }
 
 /// Loudness for the indicator: 0 at -55 dB, 1 at -10 dB, as in the original.

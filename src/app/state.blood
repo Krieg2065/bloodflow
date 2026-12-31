@@ -11,6 +11,8 @@ pub struct Current {
     revision: u64 = 0
     /// The program the text goes to.
     app: tinydictate.platform.FrontApp = tinydictate.platform.FrontApp {}
+    /// What its text is for.
+    place: tinydictate.flow.Place = tinydictate.flow.Place {}
     screen: tinydictate.core.LiveText = tinydictate.core.LiveText.new(tinydictate.core.EraseUnit.host())
     /// Where the text goes. `.None` until the first words when started from the menu, because the
     /// menu itself had the focus then.
@@ -90,6 +92,8 @@ pub struct App {
     mics: Vec<tinydictate.platform.MicDevice> = []
     /// An older dictation waiting for the user to click where it should go.
     insert: Option<Insert> = .None
+    /// A text with line breaks was just pasted.
+    pasted: Option<Pasted> = .None
     clean: Cleaner = Cleaner {}
     /// What the window asks about models; `clean_turn` empties it.
     clean_wishes: Vec<tinydictate.flow.CleanRequest> = []

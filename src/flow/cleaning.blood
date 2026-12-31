@@ -56,9 +56,14 @@ pub struct Cleaning {
 /// Minutes until an unused model leaves the memory.
 pub const IDLE_CHOICES: [i64; 4] = [1, 5, 15, 60]
 
+pub fn mode_named(name: str) -> Option<CleanMode> {
+    for m in CLEAN_MODES { if m.name() == name { return .Some(m) } }
+    .None
+}
+
 pub fn clean_mode() -> CleanMode needs { sql.Db } fails { sql.Error } {
     let name = setting("clean.mode")?
-    for m in CLEAN_MODES { if m.name() == name { return m } }
+    if mode_named(name) is .Some(m) { return m }
     // Before there were models, there was one switch. Whoever switched it off meant it.
     if setting("cleanup.enabled")? == "0" { .Off } else { .Local }
 }

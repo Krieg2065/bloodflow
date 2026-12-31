@@ -1,7 +1,7 @@
 /// Decides whether a model's version of a dictation may be used. The model may only leave words out, and only for a
 /// reason that is visible in the text: a filler, something said twice, or something the speaker took back. Capitals,
 /// punctuation, line breaks, the marks of a list and the way numbers are written are free. Everything else is refused,
-/// whatever the model. For the level Medium see `reword.blood`.
+/// whatever the model.
 namespace tinydictate.clean
 
 @derive(Copy, Eq, Show)

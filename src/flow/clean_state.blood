@@ -37,11 +37,14 @@ pub struct CleanStatus {
     /// Why there is no model, or why it does not work.
     problem: str = ""
     router_key: bool = false
+    /// How long the last text waited for the model, in ms; 0 when none did yet.
+    took_ms: u64 = 0
     /// Of this computer, in bytes; 0 when unknown.
     memory: u64 = 0
 }
 
 pub enum CleanMsg {
+    Level(Level)
     Mode(CleanMode)
     Idle(i64)
     GetBuiltin
@@ -91,6 +94,17 @@ pub fn enter_clean(mut s: Flow) needs { sql.Db } fails { sql.Error } {
 
 pub fn on_clean(mut s: Flow, move msg: CleanMsg, mut cmds: ui.Cmds<Msg>) needs { sql.Db } fails { sql.Error } {
     match move msg {
+        .Level(level) => {
+            if level == .None {
+                if s.cleaning.mode != .Off { put_setting("clean.before", s.cleaning.mode.name())? }
+                put_setting("clean.mode", CleanMode.Off.name())?
+            } else {
+                put_setting("clean.level", level.name())?
+                if s.cleaning.mode == .Off { put_setting("clean.mode", (mode_named(setting("clean.before")?) ?? .Local).name())? }
+            }
+            s.clean.outcome = ""
+            s.reload_cleaning()?
+        }
         .Mode(mode) => {
             put_setting("clean.mode", mode.name())?
             s.clean.outcome = ""
@@ -225,6 +239,21 @@ test "a link is looked up, its file fetched, and a wrong one explained" {
         assert !s.clean.looking && s.clean.repo is .Some(_)
         s.on(.Clean(.Get(0)), mut cmds)
         assert s.requests.len() == 2 && s.requests[1] is .Clean(.Fetch(w)) && w.sha256 == digest && !s.clean.adding
+    }
+}
+
+test "None switches everything off, and back on it is as it was" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow.load()?
+        let cmds = ui.Cmds.new<Msg>()
+        assert s.rules.level == .Light && s.cleaning.mode == .Local
+        s.on(.Clean(.Mode(.Rules)), mut cmds)
+        s.on(.Clean(.Level(.Medium)), mut cmds)
+        assert s.rules.level == .Medium && s.cleaning.mode == .Rules
+        s.on(.Clean(.Level(.None)), mut cmds)
+        assert s.rules.level == .None && s.cleaning.mode == .Off && !s.rules.cleanup
+        s.on(.Clean(.Level(.Light)), mut cmds)
+        assert s.rules.level == .Light && s.cleaning.mode == .Rules && s.rules.cleanup
     }
 }
 

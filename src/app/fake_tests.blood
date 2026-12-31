@@ -19,6 +19,9 @@ pub struct FakeState {
     /// Of the program in front.
     process: u64 = 1
     front: tinydictate.platform.FrontApp = tinydictate.platform.FrontApp {}
+    title: str = "Notes"
+    /// The web page in front, where the system tells.
+    page: str = ""
     secure: bool = false
     hud: tinydictate.platform.HudState = tinydictate.platform.HudState.Hidden
     label: str = ""
@@ -128,7 +131,8 @@ pub layer FakeSound: tinydictate.platform.SystemAudio needs { Fake } {
 pub layer FakeTyper: tinydictate.platform.Typer needs { Fake } {
     fn focus() -> tinydictate.platform.FocusId { tinydictate.platform.FocusId { window: Fake.peek().window, control: 1, process: Fake.peek().process } }
     fn is_secure() -> bool { Fake.peek().secure }
-    fn window_title() -> str { "Notes" }
+    fn window_title() -> str { Fake.peek().title.clone() }
+    fn web_page() -> str { Fake.peek().page.clone() }
     fn front_app() -> tinydictate.platform.FrontApp { Fake.peek().front.clone() }
     fn backspace(count: u64) {
         let s = Fake.peek()

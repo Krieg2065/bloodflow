@@ -18,7 +18,7 @@ const STYLE_CARDS: [(WritingStyle, str, str); 3] = [
     (.Casual, "Casual", "Capitals, no full stop at the end"),
     (.VeryCasual, "Very casual", "No capitals, no full stop at the end"),
 ]
-const UNTIDY: str = "Um, so the the plan is ready for Tuesday, uh, no wait, Thursday."
+const UNTIDY: str = "Hi Anna, um, the the plan is ready. In order to start we need three things: first the key, second a van, and third a free day. Can we meet at ten thirty? Best regards, Tom."
 
 /// Called when the page opens: read what it shows. The styles are already in `Flow.rules`.
 pub fn enter_style(mut s: Flow) needs { sql.Db } fails { sql.Error } { enter_clean(mut s)? }
@@ -49,10 +49,10 @@ priv fn StyleTab.kind(t: StyleTab) -> AppKind {
 
 priv fn StyleTab.where(t: StyleTab) -> str {
     match t {
-        .Personal => "Used in chat programs such as Messages, WhatsApp, Telegram, Signal and Discord."
-        .Work => "Used in Slack, Microsoft Teams, Zoom, Webex, Mattermost and Linear."
-        .Email => "Used in mail programs such as Mail, Outlook, Thunderbird, Spark and Superhuman."
-        _ => "Used everywhere else, and in every web browser: BloodFlow does not look at which site is open."
+        .Personal => "Used in chats such as Messages, WhatsApp, Telegram, Signal and Discord, as programs and in your browser."
+        .Work => "Used in Slack, Microsoft Teams, Zoom, Webex, Mattermost and Linear, as programs and in your browser."
+        .Email => "Used in Gmail, Outlook and other mail sites in your browser, and in mail programs such as Mail, Outlook, Thunderbird and Spark."
+        _ => "Used everywhere else. In a browser BloodFlow looks at the open site’s name to choose. That stays on this computer and is not saved."
     }
 }
 
@@ -73,7 +73,7 @@ pub fn draw_style(s: Flow, mut v: ui.View<Msg>, p: Palette) {
             style_tab(s, mut v, p, "work", "Work messages", .Work)
             style_tab(s, mut v, p, "email", "Email", .Email)
             style_tab(s, mut v, p, "other", "Other", .Other)
-            style_tab(s, mut v, p, "cleanup", "Auto cleanup", .Cleanup)
+            style_tab(s, mut v, p, "cleanup", "Smart formatting", .Cleanup)
         }
         if s.style.tab == .Cleanup { draw_cleanup(s, mut v, p) } else { draw_styles(s, mut v, p) }
     }
@@ -123,27 +123,21 @@ priv fn draw_cleanup(s: Flow, mut v: ui.View<Msg>, p: Palette) {
     card(mut v, p, "cleanup", 20.0, 16.0) { mut v =>
         v.row("example", ui.Box { gap: 14.0 }) { mut v =>
             half(mut v, p, "said", "You say", UNTIDY)
-            half(mut v, p, "typed", "BloodFlow types", clean_sample(s.cleaning.mode))
+            half(mut v, p, "typed", "BloodFlow types in an email", clean_sample(s.rules.level))
         }
         rule(mut v, p, "rule")
         draw_clean(s, mut v, p)
     }
 }
 
-/// What becomes of `UNTIDY`; the last part needs a model.
-priv fn clean_sample(mode: CleanMode) -> str {
-    match mode {
-        .Off => UNTIDY
-        .Rules => Rules { cleanup: true }.apply(UNTIDY, .Other)
-        _ => "So the plan is ready for Thursday."
-    }
-}
+/// What becomes of `UNTIDY`.
+priv fn clean_sample(level: Level) -> str { Rules { cleanup: level != .None, level }.apply_in(UNTIDY, .Email, "en") }
 
 priv fn half(mut v: ui.View<Msg>, p: Palette, key: str, title: str, text: str) {
     let st = v.style(ui.Style { bg: .Some(p.well), radius: 12.0, pad: ui.Insets.xy(14.0, 12.0) })
     v.col(key, ui.Box { gap: 5.0, style: st }) { mut v =>
         say(mut v, "title", title, 12.0, FACE_MEDIUM, p.soft)
-        say(mut v, "text", text, 14.0, FACE_TEXT, p.text)
+        wrapped(mut v, "text", text, 14.0, FACE_TEXT, p.text)
     }
 }
 
@@ -158,6 +152,8 @@ test "a chosen style is stored, used at once, and chosen again it is off" {
         s.on(.Style(.Choose(.Formal)), mut cmds)
         assert setting("style.email")? == "off" && s.rules.email == .Off
         s.on(.Clean(.Mode(.Rules)), mut cmds)
-        assert s.rules.cleanup && clean_sample(.Rules).contains("the plan") && !clean_sample(.Rules).contains("the the")
+        assert s.rules.cleanup && clean_sample(.None) == UNTIDY
+        assert clean_sample(.Light) == "Hi Anna,\n\nThe plan is ready. In order to start we need three things:\n1. The key\n2. A van\n3. A free day\n\nCan we meet at 10:30?\n\nBest regards,\nTom"
+        assert clean_sample(.Medium).contains("To start we need")
     }
 }

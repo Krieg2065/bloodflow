@@ -1,0 +1,80 @@
+/// Putting text where the user is. A line break is never typed: that would be the Enter key, which sends a message in a
+/// chat and starts a command in a terminal. Text with line breaks is pasted in one go instead, and the clipboard is
+/// given back as it was. Where that is not possible the text goes in on one line.
+namespace tinydictate.app
+
+/// Our text is on the clipboard, and what was there before is kept.
+@derive(Copy)
+pub struct Pasted { stamp: u64, since_ns: i64 }
+
+/// Line breaks as single spaces.
+pub fn on_one_line(text: str) -> str {
+    let parts: Vec<str> = []
+    for line in text.split("\n") { if !line.trim().is_empty() { parts.push(line.trim().clone()) } }
+    std.text.join(parts, " ")
+}
+
+/// Turns what `screen` says is there into `text`.
+pub fn App.put_text(mut a: App, screen: tinydictate.core.LiveText, text: str, lines: bool) -> tinydictate.core.LiveText
+    needs { std.sys.Clock, tinydictate.platform.Typer, tinydictate.platform.Clip } fails { tinydictate.platform.PlatformError }
+{
+    let after = screen.clone()
+    let edit = after.edit_to(if lines { text } else { on_one_line(text) })
+    if edit.text.contains("\n") && !a.borrow_clip() {
+        after = screen.clone()
+        edit = after.edit_to(on_one_line(text))
+    }
+    if edit.backspaces > 0 { tinydictate.platform.Typer.backspace(edit.backspaces)? }
+    if edit.text.is_empty() { return after }
+    if !edit.text.contains("\n") { tinydictate.platform.Typer.text(edit.text)?; return after }
+    try {
+        tinydictate.platform.Clip.put(edit.text)?
+        a.pasted = .Some(Pasted { stamp: tinydictate.platform.Clip.stamp(), since_ns: std.sys.Clock.wall().ns })
+        tinydictate.platform.Clip.press(.Paste)?
+    } catch { e => {
+        tinydictate.platform.Clip.put_back()
+        a.pasted = .None
+        fail e.clone()
+    } }
+    after
+}
+
+/// Remembers what is on the clipboard. False when it could not be given back later.
+priv fn App.borrow_clip(mut a: App) -> bool needs { tinydictate.platform.Clip } {
+    // Still ours from the last text, so what was there before is kept already.
+    if a.pasted is .Some(p) && p.stamp == tinydictate.platform.Clip.stamp() { return true }
+    a.pasted = .None
+    if a.job is .Some(j) && j.step == .Pasting {
+        if tinydictate.platform.Clip.stamp() == j.stamp { tinydictate.platform.Clip.put_back() }
+        a.job = .None
+    }
+    tinydictate.platform.Clip.keep()
+}
+
+/// Gives the clipboard back now, unless something newer is on it.
+pub fn App.return_clip(mut a: App) needs { tinydictate.platform.Clip } {
+    let .Some(p) = a.pasted else { return }
+    a.pasted = .None
+    if tinydictate.platform.Clip.stamp() == p.stamp { tinydictate.platform.Clip.put_back() }
+}
+
+/// Once a turn: gives it back when the program has had time to fetch the text.
+pub fn App.mind_paste(mut a: App) needs { std.sys.Clock, tinydictate.platform.Clip } {
+    if a.pasted is .Some(p) && std.sys.Clock.wall().ns - p.since_ns >= PASTE_WAIT_NS { a.return_clip() }
+}
+
+/// Before the end.
+pub fn App.finish_paste(mut a: App) needs { std.sys.Clock, tinydictate.platform.Clip } {
+    if a.pasted is .None { return }
+    std.sys.Clock.sleep(std.time.millis(PASTE_WAIT_NS / 1_000_000))
+    a.return_clip()
+}
+
+/// The program in front, and what its text is for. The address and the title of a web page are not kept.
+pub fn place_in_front() -> (tinydictate.platform.FrontApp, tinydictate.flow.Place) needs { tinydictate.platform.Typer } {
+    let app = tinydictate.platform.Typer.front_app()
+    if !tinydictate.flow.is_browser(app) { return (app.clone(), tinydictate.flow.place_of(app, "", "")) }
+    let page = tinydictate.platform.Typer.web_page()
+    let title = if page == "" { tinydictate.platform.Typer.window_title() } else { "" }
+    (app.clone(), tinydictate.flow.place_of(app, page, title))
+}

@@ -89,6 +89,7 @@ priv fn serve(resources: str, program: str, dir: str)
         }
     }
     a.deliver()
+    a.finish_paste()
     a.sleep_helper()
     if a.busy() { a.log(.DictationStopped { generation: r.generation(), reason: .Shutdown }) }
     a.abandon(mut r, .Cancel)

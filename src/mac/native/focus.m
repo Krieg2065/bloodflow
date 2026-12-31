@@ -150,6 +150,58 @@ uint64_t td_mac_window_title(uint8_t *out, size_t cap) {
     }
 }
 
+// Owned text of an attribute that holds an address, as text or as a URL, or nil.
+static NSString *address_of(AXUIElementRef element, CFStringRef name) {
+    CFTypeRef value = NULL;
+    if (copy_value(element, name, &value) != kAXErrorSuccess || value == NULL) return nil;
+    NSString *text = nil;
+    if (CFGetTypeID(value) == CFStringGetTypeID()) text = [(__bridge NSString *)value copy];
+    if (CFGetTypeID(value) == CFURLGetTypeID()) text = [((__bridge NSURL *)value).absoluteString copy];
+    CFRelease(value);
+    return text;
+}
+
+// Of the outermost page around the focused field: a page can hold others.
+static NSString *page_around_focus(AXUIElementRef app) {
+    enum { STEPS = 60 };
+    NSString *found = nil;
+    AXUIElementRef at = copy_element(app, kAXFocusedUIElementAttribute);
+    for (int i = 0; at != NULL && i < STEPS; i++) {
+        CFTypeRef role = NULL;
+        if (copy_value(at, kAXRoleAttribute, &role) == kAXErrorSuccess && role != NULL && CFEqual(role, CFSTR("AXWebArea"))) {
+            NSString *address = address_of(at, CFSTR("AXURL"));
+            if (address != nil) found = address;
+        }
+        if (role != NULL) CFRelease(role);
+        AXUIElementRef above = copy_element(at, kAXParentAttribute);
+        CFRelease(at);
+        at = above;
+    }
+    if (at != NULL) CFRelease(at);
+    return found;
+}
+
+uint64_t td_mac_web_page(uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        pid_t pid = front_pid();
+        AXUIElementRef app = pid == getpid() ? NULL : copy_app(pid);
+        if (app == NULL) return 0;
+        NSString *address = nil;
+        AXUIElementRef window = copy_element(app, kAXFocusedWindowAttribute);
+        if (window != NULL) {
+            address = address_of(window, kAXDocumentAttribute);
+            CFRelease(window);
+        }
+        if (address == nil) address = page_around_focus(app);
+        CFRelease(app);
+        NSURLComponents *url = address != nil ? [NSURLComponents componentsWithString:address] : nil;
+        if (url.host.length == 0 || ![url.scheme hasPrefix:@"http"]) return 0;
+        NSArray<NSString *> *path = [url.path componentsSeparatedByString:@"/"];
+        NSString *page = path.count > 1 && path[1].length > 0 ? [NSString stringWithFormat:@"%@/%@", url.host, path[1]] : url.host;
+        return td_copy_out((__bridge CFStringRef)page, out, cap);
+    }
+}
+
 void td_mac_front_app(uint8_t *id, size_t id_cap, uint64_t *id_len, uint8_t *name, size_t name_cap, uint64_t *name_len) {
     @autoreleasepool {
         NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;

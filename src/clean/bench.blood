@@ -1,7 +1,7 @@
 /// Measures a model on `tests/clean/cases.tsv`, with the app's own rules and guard. Build `tinydictate.mac.clean_bench.main`
 /// or `tinydictate.win.clean_bench.main` with `-o build/clean-bench`, then:
 ///     clean-bench tests/clean/cases.tsv rules
-///     clean-bench tests/clean/cases.tsv HELPER MODEL cleanup1|chat
+///     clean-bench tests/clean/cases.tsv HELPER MODEL cleanup1|chat [light|medium] [cpu]
 /// "Meaning changed" must be 0.
 namespace tinydictate.clean.bench
 
@@ -53,7 +53,10 @@ pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs
     let speech: tinydictate.clean.Speech = if (args.get(3) ?? "") == "chat" { .Chat } else { .Cleanup1 }
     if args.len() >= 3 {
         helper = tinydictate.platform.Helper.start(args[1]) catch { e => { std.sys.Stdio.eprintln(e.what); return 2 } }
-        let _ = tinydictate.platform.Helper.send(helper, tinydictate.clean.serve_order(args[2], speech, 60, (args.get(4) ?? "") == "medium"))
+        let order = tinydictate.clean.serve_order(args[2], speech, 60)
+        // Without the graphics card, like most Windows computers.
+        if args.contains("cpu") { order = "${order[..(order.len() - 1)]},\"cpu\":true}" }
+        let _ = tinydictate.platform.Helper.send(helper, order)
         match wait(helper) {
             .Ready { ms } => std.sys.Stdio.eprintln("ready after $ms ms")
             .Failed(why) => { std.sys.Stdio.eprintln(tinydictate.clean.trouble_text(why)); return 2 }

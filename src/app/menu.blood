@@ -153,7 +153,7 @@ priv fn App.push_languages(mut a: App, mut out: Vec<tinydictate.platform.MenuIte
 }
 
 pub fn App.choose(mut a: App, mut r: tinydictate.core.Recognizer, id: u32)
-    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.Shell, tinydictate.platform.Typer }
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
 {
     match id {
         TOGGLE => if a.phase == Phase.Recording { a.finish(mut r) } else { a.begin(mut r, true) },
@@ -214,7 +214,7 @@ pub fn App.listen(a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platfor
     }
 }
 
-priv fn App.copy_last(a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer } {
+priv fn App.copy_last(a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip } {
     if a.last_transcript.is_empty() { return }
     try { tinydictate.platform.Typer.copy(a.last_transcript)? } catch { e => a.trouble(.Typing, "Could not copy", e) }
 }

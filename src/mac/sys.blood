@@ -31,6 +31,7 @@ pub extern service MacSys {
     fn focus(mut window: u64, mut control: u64, mut process: u64) = "td_mac_focus"
     fn is_secure() -> bool = "td_mac_is_secure"
     fn window_title(mut out: [u8]) -> u64 = "td_mac_window_title"
+    fn web_page(mut out: [u8]) -> u64 = "td_mac_web_page"
     fn front_app(mut id: [u8], mut id_len: u64, mut name: [u8], mut name_len: u64) = "td_mac_front_app"
     fn copy(text: [u8]) -> bool = "td_mac_copy"
 

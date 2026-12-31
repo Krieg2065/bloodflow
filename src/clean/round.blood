@@ -15,26 +15,16 @@ pub struct Round {
     /// Phrases the rules still have to find after the model: snippets and replacements.
     phrases: Vec<str>
     pieces: Vec<Piece>
-    /// Other words are allowed too.
-    reword: bool = false
-    /// The text may have several lines.
-    lines: bool = true
     refused: u64 = 0
 }
 
 /// `text` is what the rules made of the dictation.
 pub fn Round.new(text: str, lang: str, terms: [str]) -> Round { Round.keeping(text, lang, terms, []) }
 
-pub fn Round.keeping(text: str, lang: str, terms: [str], phrases: [str]) -> Round { Round.at_level(text, lang, terms, phrases, false) }
-
-/// A shorter text needs no other words.
-const REWORD_WORDS: u64 = 8
-
-pub fn Round.at_level(text: str, lang: str, terms: [str], phrases: [str], reword: bool) -> Round {
-    let r = Round { lang: lang.clone(), terms: terms.to_vec(), phrases: phrases.to_vec(), pieces: [], reword }
+pub fn Round.keeping(text: str, lang: str, terms: [str], phrases: [str]) -> Round {
+    let r = Round { lang: lang.clone(), terms: terms.to_vec(), phrases: phrases.to_vec(), pieces: [] }
     for p in pieces(text, lang) {
-        let n = plain_words(p).len()
-        r.pieces.push(Piece { said: std.text.trim(p).clone(), result: p.clone(), waiting: needs_model(p, lang) || reword && n >= REWORD_WORDS && n <= MOST_WORDS })
+        r.pieces.push(Piece { said: std.text.trim(p).clone(), result: p.clone(), waiting: needs_model(p, lang) })
     }
     r
 }
@@ -56,9 +46,7 @@ pub fn Round.take(mut r: Round, i: u64, answer: str) {
     if i >= r.pieces.len() || !r.pieces[i].waiting { return }
     r.pieces[i].waiting = false
     let text = bare_answer(answer)
-    if !r.lines || r.reword { text = std.text.join(std.text.split_whitespace(text), " ") }
-    let verdict = if r.reword { judge_reworded(r.pieces[i].said, text, r.lang, r.terms) } else { judge(r.pieces[i].said, text, r.lang, r.terms) }
-    if verdict == .Refused || r.loses_phrase(r.pieces[i].said, text) { r.refused += 1; return }
+    if judge(r.pieces[i].said, text, r.lang, r.terms) == .Refused || r.loses_phrase(r.pieces[i].said, text) { r.refused += 1; return }
     let p = r.pieces[i].result.clone()
     let start = p.find(r.pieces[i].said) ?? 0
     r.pieces[i].result = "${p[..start]}$text${p[(start + r.pieces[i].said.len())..]}"

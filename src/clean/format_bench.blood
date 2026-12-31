@@ -1,6 +1,6 @@
 /// Measures the whole formatting of `tests/format/*.tsv`: rules, model, guard and layout, as the app does it.
 ///     clean-bench tests/format/tuned.tsv rules
-///     clean-bench tests/format/tuned.tsv HELPER MODEL cleanup1|chat [medium]
+///     clean-bench tests/format/tuned.tsv HELPER MODEL cleanup1|chat [light|medium] [cpu]
 /// A case is right when its lines, words, capitals and stops are one of the wanted versions; commas and the stop at the end
 /// of a line are free. "Not explained" lists every text whose words are not the wanted ones and not the spoken ones
 /// without what may go; read those.
@@ -63,7 +63,7 @@ pub fn run_layout(file: str, helper: u64, speech: tinydictate.clean.Speech, leve
     let times: Vec<u64> = []
     let rules = tinydictate.flow.Rules { cleanup: true, level }
     for c in layouts_in(file) {
-        let round = tinydictate.clean.Round.at_level(rules.tidied(c.said, c.lang), c.lang, [], [], level == .Medium && speech == .Chat)
+        let round = tinydictate.clean.Round.new(rules.tidied(c.said, c.lang), c.lang, [])
         let raw = ""
         if helper != 0 && c.kind != .Prompt {
             let before = std.perf.now_ns()

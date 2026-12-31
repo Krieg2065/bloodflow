@@ -67,6 +67,8 @@ priv fn needs_join_space(previous: u32, first: u32, lang: str) -> bool {
 /// Looks past closing quotes and brackets.
 priv fn ends_sentence(text: str, lang: str) -> bool {
     let s = text.trim()
+    // A new line begins like a new sentence.
+    if text[((text.find(s) ?? 0) + s.len())..].contains("\n") { return true }
     let end = s.len()
     while end > 0 {
         let at = std.text.prev_grapheme(s, end)

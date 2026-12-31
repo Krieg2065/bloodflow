@@ -105,6 +105,8 @@ void td_mac_sound_close(void);
 void td_mac_focus(uint64_t *window, uint64_t *control, uint64_t *process);
 bool td_mac_is_secure(void);
 uint64_t td_mac_window_title(uint8_t *out, size_t cap);
+// Host and first part of the path of the web page in front, such as "mail.google.com/mail"; 0 when it is not known.
+uint64_t td_mac_web_page(uint8_t *out, size_t cap);
 // The front app's bundle id and name; a length of 0 means unknown.
 void td_mac_front_app(uint8_t *id, size_t id_cap, uint64_t *id_len, uint8_t *name, size_t name_cap, uint64_t *name_len);
 bool td_mac_copy(const uint8_t *text, size_t len);

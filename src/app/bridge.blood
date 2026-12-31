@@ -68,7 +68,7 @@ pub fn App.follow(mut a: App, flow: tinydictate.flow.Flow) {
 }
 
 priv fn App.grant(mut a: App, request: tinydictate.flow.Request, mut flow: tinydictate.flow.Flow)
-    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Dialogs, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Downloads }
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip, tinydictate.platform.Dialogs, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Downloads }
 {
     match request {
         .Settings(next) => {

@@ -1,5 +1,5 @@
-/// Which kind of writing a program is for. Known by its id alone; a browser, which could show anything, and every
-/// program not listed here is `Other`.
+/// Which kind of writing a program is for, known by its id alone. A program not listed here is `Other`; for browsers see
+/// `sites.blood`.
 namespace tinydictate.flow
 
 pub fn kind_of(app: tinydictate.platform.FrontApp) -> AppKind {
@@ -26,11 +26,33 @@ pub fn kind_of(app: tinydictate.platform.FrontApp) -> AppKind {
     }
 }
 
+/// Terminals, programs with a terminal in them, and tables. See `Place.lines`.
+pub fn takes_lines(app: tinydictate.platform.FrontApp) -> bool {
+    let id = std.text.ascii_lower_str(app.id)
+    if id.starts_with("com.jetbrains.") || id.starts_with("dev.warp.") { return false }
+    match id {
+        "com.apple.terminal" | "com.googlecode.iterm2" | "com.mitchellh.ghostty" | "net.kovidgoyal.kitty" | "com.github.wez.wezterm" | "org.alacritty" | "io.alacritty" | "co.zeit.hyper" | "org.tabby" => false
+        "com.microsoft.vscode" | "com.microsoft.vscodeinsiders" | "com.vscodium" | "com.todesktop.230313mzl4w4u92" | "com.exafunction.windsurf" | "dev.zed.zed" | "com.apple.dt.xcode" => false
+        "com.microsoft.excel" | "com.apple.iwork.numbers" => false
+        "windowsterminal.exe" | "wt.exe" | "openconsole.exe" | "conhost.exe" | "cmd.exe" | "powershell.exe" | "pwsh.exe" | "powershell_ise.exe" | "mintty.exe" | "putty.exe" | "kitty.exe" | "wezterm-gui.exe" | "alacritty.exe"
+            | "hyper.exe" | "tabby.exe" | "warp.exe" | "wsl.exe" | "bash.exe" | "mobaxterm.exe" => false
+        "code.exe" | "code - insiders.exe" | "vscodium.exe" | "cursor.exe" | "windsurf.exe" | "zed.exe" | "devenv.exe" | "idea64.exe" | "pycharm64.exe" | "webstorm64.exe" | "rider64.exe" | "goland64.exe" | "clion64.exe"
+            | "phpstorm64.exe" | "studio64.exe" => false
+        "excel.exe" => false
+        _ => true
+    }
+}
+
 priv fn kind(id: str) -> AppKind { kind_of(tinydictate.platform.FrontApp { name: "Mail", id: id.clone() }) }
 
-test "programs are sorted by id, and browsers stay other" {
+test "programs are sorted by id, and a browser alone says nothing" {
     assert kind("com.apple.MobileSMS") == .Personal && kind("Telegram.exe") == .Personal
     assert kind("com.tinyspeck.slackmacgap") == .Work && kind("com.apple.mail") == .Email
     assert kind("claude.exe") == .Prompt && kind("com.microsoft.Word") == .Document
     for id in ["com.apple.Safari", "com.google.Chrome", "chrome.exe", "msedge.exe", "firefox.exe", ""] { assert kind(id) == .Other }
+}
+
+test "terminals and tables never get a line break" {
+    for id in ["com.apple.Terminal", "WindowsTerminal.exe", "cmd.exe", "com.microsoft.VSCode", "Cursor.exe", "EXCEL.EXE", "com.jetbrains.intellij"] { assert !takes_lines(tinydictate.platform.FrontApp { id: id.clone() }) }
+    for id in ["com.apple.mail", "slack.exe", "notepad.exe", "claude.exe", ""] { assert takes_lines(tinydictate.platform.FrontApp { id: id.clone() }) }
 }

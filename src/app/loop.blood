@@ -2,7 +2,7 @@
 namespace tinydictate.app
 
 pub fn App.tick(mut a: App, mut r: tinydictate.core.Recognizer)
-    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.Shell, tinydictate.platform.Typer }
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
 {
     match tinydictate.platform.Shell.poll(a.wait_ms()) {
         .Some(.Quit) => { a.quit = true }
@@ -22,6 +22,7 @@ pub fn App.tick(mut a: App, mut r: tinydictate.core.Recognizer)
     if a.phase == Phase.Recording { a.pump_audio(mut r) }
     while r.poll() is .Some(event) { a.on_update(event) }
     a.try_insert()
+    a.mind_paste()
 }
 
 /// Shows the window. During a recording it shows the recording, so that Stop is always one click away.
@@ -33,7 +34,7 @@ pub fn App.open_window(mut a: App) needs { tinydictate.platform.Shell } {
 }
 
 pub fn App.on_key(mut a: App, mut r: tinydictate.core.Recognizer, key: tinydictate.platform.KeyEvent)
-    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic, tinydictate.platform.Shell, tinydictate.platform.Typer }
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
 {
     match key {
         .Pressed => a.begin(mut r, false),

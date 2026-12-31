@@ -1,5 +1,5 @@
-/// The level Medium without a model: roundabout phrases that always have a shorter one, English only. A model that can
-/// reword does more; this much is certain and instant.
+/// The level Medium: roundabout phrases that always have a shorter one, English only. Nothing is reworded by a model, see
+/// docs/formatting.md for why.
 namespace tinydictate.flow
 
 /// "" leaves the words out.

@@ -70,7 +70,7 @@ pub service Mic {
 @derive(Copy, Eq)
 pub struct FocusId { window: u64, control: u64, process: u64 }
 
-/// The program in front. Never its windows' titles or contents.
+/// The program in front.
 pub struct FrontApp {
     /// For people, "" if unknown.
     name: str = ""
@@ -84,6 +84,9 @@ pub service Typer {
     /// True for password fields and other places that must never be typed into.
     fn is_secure() -> bool
     fn window_title() -> str
+    /// Host and first part of the path of the web page in front, such as "mail.google.com/mail". "" when it is not known.
+    /// Only to be asked while a browser is in front, and never to be kept.
+    fn web_page() -> str
     fn front_app() -> FrontApp
     fn backspace(count: u64) fails { PlatformError }
     fn text(s: str) fails { PlatformError }

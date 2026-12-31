@@ -82,6 +82,9 @@ pub fn text_from_memory(bytes: [u8]) -> str {
     std.utf16.utf16_to_utf8_lossy(units)
 }
 
+/// Older programs only know CR LF as a line break.
+pub fn windows_lines(s: str) -> str { s.replace("\r\n", "\n").replace("\n", "\r\n") }
+
 pub fn memory_of_text(s: str) -> Vec<u8> {
     let out: Vec<u8> = []
     for unit in wide(s) {
@@ -141,7 +144,7 @@ pub layer WinClip: tinydictate.platform.Clip needs { Kernel, HookSys, FocusSys, 
         let done = with_clipboard<bool>({ =>
             let _ = ClipSys.empty()
             for mark in PRIVATE_MARKS { let _ = write_format(ClipMore.register(wide(mark)), [0, 0, 0, 0]) }
-            write_format(CF_UNICODETEXT, memory_of_text(text))
+            write_format(CF_UNICODETEXT, memory_of_text(windows_lines(text)))
         }) ?? false
         if !done { fail tinydictate.platform.PlatformError { what: "The clipboard is in use by another program.", code: 0 } }
     }

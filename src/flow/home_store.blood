@@ -6,7 +6,7 @@ pub const DAY_MS: i64 = 86_400_000
 pub const HOME_PAGE: i64 = 100
 
 @derive(sql.Row)
-pub struct Dictation { id: i64, at_ms: i64, text: str }
+pub struct Dictation { id: i64, at_ms: i64, text: str, heard: str }
 
 @derive(Copy)
 pub struct Totals { words: i64 = 0, notes: i64 = 0, streak: i64 = 0 }
@@ -31,11 +31,11 @@ pub fn dictations(query: str, page: i64) -> (Vec<Dictation>, bool) needs { sql.D
     let skip = page * HOME_PAGE
     let most = HOME_PAGE + 1
     let rows = if q.is_empty() {
-        sql"SELECT id, at_ms, text FROM dictations ORDER BY at_ms DESC, id DESC LIMIT $most OFFSET $skip".query_as<Dictation>()?
+        sql"SELECT id, at_ms, text, heard FROM dictations ORDER BY at_ms DESC, id DESC LIMIT $most OFFSET $skip".query_as<Dictation>()?
     } else {
         let low = std.text.lower(q)
         let (a, b, c, d) = (like(q), like(low), like(capital_first(low)), like(std.text.upper(q)))
-        sql"SELECT id, at_ms, text FROM dictations WHERE text LIKE $a ESCAPE '\\' OR text LIKE $b ESCAPE '\\' OR text LIKE $c ESCAPE '\\' OR text LIKE $d ESCAPE '\\' ORDER BY at_ms DESC, id DESC LIMIT $most OFFSET $skip".query_as<Dictation>()?
+        sql"SELECT id, at_ms, text, heard FROM dictations WHERE text LIKE $a ESCAPE '\\' OR text LIKE $b ESCAPE '\\' OR text LIKE $c ESCAPE '\\' OR text LIKE $d ESCAPE '\\' ORDER BY at_ms DESC, id DESC LIMIT $most OFFSET $skip".query_as<Dictation>()?
     }
     let more = rows.len() > HOME_PAGE.to_u64()
     if more { rows.truncate(HOME_PAGE.to_u64()) }

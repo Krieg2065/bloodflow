@@ -10,9 +10,11 @@ pub struct HomeState {
     older: bool = false
     /// The dictation about to be deleted; 0 for none.
     asking: i64 = 0
+    /// The dictation whose words are shown as they were recognised; 0 for none.
+    original: i64 = 0
 }
 
-pub enum HomeMsg { Search(str), Page(i64), Copy(i64), Insert(i64), Ask(i64), Delete(i64) }
+pub enum HomeMsg { Search(str), Page(i64), Copy(i64), Insert(i64), Ask(i64), Delete(i64), Original(i64), CopyOriginal(i64), InsertOriginal(i64), Formatting }
 
 /// Called when the page opens: read what it shows.
 pub fn enter_home(mut s: Flow) needs { sql.Db } fails { sql.Error } {
@@ -31,6 +33,14 @@ priv fn HomeState.read(mut h: HomeState) needs { sql.Db } fails { sql.Error } {
     h.older = older
 }
 
+/// Whether formatting has changed it.
+priv fn Dictation.was_changed(d: Dictation) -> bool { d.heard.trim() != "" && d.heard.trim() != d.text.trim() }
+
+priv fn HomeState.heard_of(h: HomeState, id: i64) -> str {
+    for d in h.items { if d.id == id { return d.heard.clone() } }
+    ""
+}
+
 priv fn HomeState.text_of(h: HomeState, id: i64) -> str {
     for d in h.items { if d.id == id { return d.text.clone() } }
     ""
@@ -47,6 +57,19 @@ pub fn on_home(mut s: Flow, move msg: HomeMsg, mut cmds: ui.Cmds<Msg>) needs { s
         .Insert(id) => {
             s.requests.push(.Insert(s.home.text_of(id)))
             s.say("Now click where the text should go", mut cmds)
+        }
+        .Original(id) => { s.home.original = if s.home.original == id { 0 } else { id } }
+        .CopyOriginal(id) => {
+            s.requests.push(.Copy(s.home.heard_of(id)))
+            s.say("Original copied", mut cmds)
+        }
+        .InsertOriginal(id) => {
+            s.requests.push(.Insert(s.home.heard_of(id)))
+            s.say("Now click where the original should go", mut cmds)
+        }
+        .Formatting => {
+            s.open(.Style)?
+            s.style.tab = .Cleanup
         }
         .Ask(id) => { s.home.asking = id }
         .Delete(id) => {
@@ -67,6 +90,13 @@ pub fn draw_home(s: Flow, mut v: ui.View<Msg>, p: Palette) {
             access_card(s, mut v, p)
             greeting(s, mut v, p)
             if s.status.problem != "" { trouble(s.status.problem, mut v, p) }
+            let notice = clean_notice(s)
+            if notice != "" {
+                v.row("formatting", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                    hint_line(mut v, p, "notice", if s.status.clean.busy is .Some(_) { ICON_DOWNLOAD } else { ICON_ALERT }, notice, p.text)
+                    button(mut v, p, "open", "Open", .Outline, .Home(.Formatting))
+                }
+            }
             if wide {
                 v.row("body", ui.Box { gap: 28.0 }) { mut v =>
                     v.col("list", ui.Box { gap: 14.0 }) { mut v => history(s, mut v, p) }
@@ -153,15 +183,32 @@ priv fn dictation_row(s: Flow, d: Dictation, mut v: ui.View<Msg>, p: Palette) {
         let time = v.style(ui.Style { font: font(13.0, FACE_TEXT), color: .Some(p.faint), pad: ui.Insets.xy(0.0, 7.0) })
         v.text_box("time", clock_time(d.at_ms, s.offset_ms), .Fixed(44.0), .Hug, time)
         let text = v.style(ui.Style { font: font(14.0, FACE_TEXT), color: .Some(p.text), pad: ui.Insets.xy(0.0, 6.0) })
-        v.text_box("text", d.text, .Fill, .Hug, text)
+        v.col("texts", ui.Box { gap: 4.0 }) { mut v =>
+            v.text_box("text", d.text, .Fill, .Hug, text)
+            if s.home.original == d.id { original_words(d, mut v, p) }
+        }
         if s.home.asking == d.id {
             confirm_delete(mut v, p, .Home(.Delete(d.id)), .Home(.Ask(0)))
         } else {
             v.row("tools", ui.Box { w: .Hug }) { mut v =>
+                if d.was_changed() { icon_button(mut v, p, "original", ICON_UNDO, "Show the original", .Home(.Original(d.id))) }
                 icon_button(mut v, p, "copy", ICON_COPY, "Copy", .Home(.Copy(d.id)))
                 icon_button(mut v, p, "insert", ICON_INSERT, "Insert again", .Home(.Insert(d.id)))
                 icon_button(mut v, p, "delete", ICON_DELETE, "Delete", .Home(.Ask(d.id)))
             }
+        }
+    }
+}
+
+/// The words before formatting, to go back to.
+priv fn original_words(d: Dictation, mut v: ui.View<Msg>, p: Palette) {
+    let st = v.style(ui.Style { bg: .Some(p.well), radius: 10.0, pad: ui.Insets.all(12.0) })
+    v.col("original", ui.Box { gap: 8.0, style: st }) { mut v =>
+        say(mut v, "title", "As it was recognised", 12.0, FACE_MEDIUM, p.soft)
+        wrapped(mut v, "words", d.heard, 13.5, FACE_TEXT, p.text)
+        v.row("do", ui.Box { gap: 8.0 }) { mut v =>
+            button(mut v, p, "copy", "Copy original", .Outline, .Home(.CopyOriginal(d.id)))
+            button(mut v, p, "insert", "Insert original", .Outline, .Home(.InsertOriginal(d.id)))
         }
     }
 }

@@ -1,10 +1,31 @@
-/// Drawing how dictations are cleaned up, for the Style and the Settings page.
+/// Drawing how dictations are formatted, for the Style and the Settings page.
 namespace tinydictate.flow
+
+priv fn level_words(level: Level) -> (str, str) {
+    match level {
+        .None => ("None", "Your words exactly as they were recognised. Only spoken marks such as “new line” or “comma” are written.")
+        .Light => ("Light", "Leaves out “um”, stutters and what you take back. Sets out emails, lists, paragraphs, times and amounts.")
+        .Medium => ("Medium", "Also shortens roundabout phrases: “in order to” becomes “to”. English only.")
+    }
+}
+
+/// What is missing for the model on this computer to help; "" when nothing is.
+pub fn clean_notice(s: Flow) -> str {
+    if s.cleaning.mode != .Local || !knows_some_language(s.prefs) && s.cleaning.models.len() == 0 { return "" }
+    let now = s.status.clean
+    if now.busy is .Some(b) {
+        let how = if b.step == .Loading && b.total > 0 { "${b.bytes * 100 / b.total}% of ${tinydictate.clean.size_text(b.total)} is here" } else { "it is being prepared" }
+        return "The formatting model is still on its way: $how. Until then, simple rules set out your text."
+    }
+    if now.problem != "" { return "${now.problem} Until this is solved, simple rules set out your text." }
+    if s.cleaning.models.len() == 0 { return "The formatting model is not on this computer, so only simple rules set out your text." }
+    ""
+}
 
 priv fn mode_words(s: Flow, mode: CleanMode) -> (str, str) {
     match mode {
         .Off => ("Off", "Your words are typed exactly as they were recognised.")
-        .Rules => ("Simple rules", "Leaves out sounds like “um”, stutters and sentences said twice. Instant.")
+        .Rules => ("Simple rules", "Leaves out sounds like “um”, stutters and sentences said twice. Instant, without a model.")
         .Local => ("On this computer", "A tiny model also applies your corrections, like “no, I mean…”. Nothing is sent anywhere.")
         .OpenRouter => ("OpenRouter", "Hundreds of models, with your own key. Dictated text is sent there.")
         .Provider => ("My AI provider", if s.tools.ai.provider == .Off { "The service your transforms use. None is set up yet." } else { "${s.tools.ai.provider.title()}, as for your transforms. ${if s.tools.ai.stays_here() { "It runs on this computer." } else { "Dictated text is sent there." }}" })
@@ -13,9 +34,19 @@ priv fn mode_words(s: Flow, mode: CleanMode) -> (str, str) {
 
 pub fn draw_clean(s: Flow, mut v: ui.View<Msg>, p: Palette) {
     v.col("modes", ui.Box { gap: 2.0 }) { mut v =>
+        for level in LEVELS {
+            let (name, about) = level_words(level)
+            told_row(mut v, p, "l-${level.name()}", name, about, s.rules.level == level, .Clean(.Level(level)))
+        }
+    }
+    if s.rules.level == .None { return }
+    rule(mut v, p, "r-how")
+    say(mut v, "how", "Who finds slips and what you take back", 15.0, FACE_STRONG, p.text)
+    v.col("how-modes", ui.Box { gap: 2.0 }) { mut v =>
         for mode in CLEAN_MODES {
+            if mode == .Off { continue }
             let (name, about) = mode_words(s, mode)
-            mode_row(mut v, p, mode, name, about, s.cleaning.mode == mode)
+            told_row(mut v, p, mode.name(), name, about, s.cleaning.mode == mode, .Clean(.Mode(mode)))
         }
     }
     match s.cleaning.mode {
@@ -32,14 +63,14 @@ pub fn draw_clean(s: Flow, mut v: ui.View<Msg>, p: Palette) {
 
 const LATE: str = "If the answer is late or changes what you said, the simple rules are used instead."
 
-priv fn mode_row(mut v: ui.View<Msg>, p: Palette, mode: CleanMode, name: str, about: str, on: bool) {
+priv fn told_row(mut v: ui.View<Msg>, p: Palette, key: str, name: str, about: str, on: bool, move msg: Msg) {
     let st = v.style(ui.Style { bg: if on { .Some(p.accent_wash) } else { .None }, hover_bg: .Some(if on { p.accent_wash } else { p.well }), radius: 10.0, pad: ui.Insets.xy(12.0, 9.0) })
-    v.row(mode.name(), ui.Box { align: .Center, gap: 12.0, style: st }) { mut v =>
-        v.on_click(.Clean(.Mode(mode)))
+    v.row(key, ui.Box { align: .Center, gap: 12.0, style: st }) { mut v =>
+        v.on_click(move msg)
         v.describe_label("$name. $about${if on { " Chosen" } else { "" }}")
         v.col("text", ui.Box { gap: 2.0 }) { mut v =>
             say(mut v, "name", name, 14.5, FACE_MEDIUM, p.text)
-            say(mut v, "about", about, 13.0, FACE_TEXT, p.soft)
+            wrapped(mut v, "about", about, 13.0, FACE_TEXT, p.soft)
         }
         v.col("mark", ui.Box { w: .Fixed(20.0) }) { mut v => if on { icon(mut v, "on", ICON_CHECK, 16.0, p.accent) } }
     }
@@ -56,7 +87,10 @@ pub fn knows_some_language(s: tinydictate.core.Settings) -> bool {
 priv fn draw_local(s: Flow, mut v: ui.View<Msg>, p: Palette) {
     let now = s.status.clean
     if now.busy is .Some(b) { draw_busy(mut v, p, b) }
-    if now.problem != "" { say(mut v, "problem", now.problem, 13.0, FACE_MEDIUM, p.danger) }
+    if now.problem != "" { wrapped(mut v, "problem", now.problem, 13.0, FACE_MEDIUM, p.danger) }
+    if now.busy is .None && now.problem == "" && s.cleaning.models.len() > 0 {
+        say(mut v, "state", if now.took_ms == 0 { "Ready. It starts by itself when you dictate." } else { "Ready. The last text waited ${now.took_ms} ms for it." }, 13.0, FACE_MEDIUM, p.good)
+    }
     let builtin_only = if s.cleaning.in_use() is .Some(m) { m.is_cleanup1() } else { true }
     let strange: Vec<str> = []
     for code in spoken(s.prefs) { if !tinydictate.clean.is_known_language(code) { strange.push(tinydictate.lang.english_name(code)) } }

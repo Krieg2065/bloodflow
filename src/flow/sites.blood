@@ -1,0 +1,161 @@
+/// Which kind of writing a web page is for, from its address or, where the system does not give that, from the title of
+/// the browser's window. Both are looked at when a dictation begins and are gone afterwards; only the kind stays.
+namespace tinydictate.flow
+
+/// Where a text is about to go.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    kind: AppKind = AppKind.Other
+    /// Whether it may have line breaks. Pasted into a terminal they could start a command, and into a table they would
+    /// fill the cells below.
+    lines: bool = true
+}
+
+/// Endings of host names, with the first part of the path where that decides. The first that fits counts.
+const SITES: [(str, AppKind); 58] = [
+    ("mail.google.com", .Email), ("outlook.live.com", .Email), ("outlook.office.com", .Email), ("outlook.office365.com", .Email), ("outlook.cloud.microsoft", .Email),
+    ("mail.yahoo.com", .Email), ("mail.proton.me", .Email), ("app.fastmail.com", .Email), ("mail.zoho.com", .Email), ("mail.zoho.eu", .Email), ("icloud.com/mail", .Email),
+    ("mail.aol.com", .Email), ("mail.superhuman.com", .Email), ("app.hey.com", .Email), ("mail.yandex.com", .Email), ("mail.yandex.ru", .Email), ("navigator.gmx.net", .Email), ("navigator.web.de", .Email),
+    ("web.whatsapp.com", .Personal), ("web.telegram.org", .Personal), ("messenger.com", .Personal), ("facebook.com/messages", .Personal), ("discord.com", .Personal),
+    ("instagram.com/direct", .Personal), ("messages.google.com", .Personal), ("x.com/messages", .Personal), ("x.com/i", .Personal),
+    ("app.slack.com", .Work), ("teams.microsoft.com", .Work), ("teams.live.com", .Work), ("teams.cloud.microsoft", .Work), ("chat.google.com", .Work),
+    ("linkedin.com/messaging", .Work), ("linear.app", .Work), ("app.zoom.us", .Work), ("web.webex.com", .Work),
+    ("chatgpt.com", .Prompt), ("chat.openai.com", .Prompt), ("claude.ai", .Prompt), ("gemini.google.com", .Prompt), ("aistudio.google.com", .Prompt), ("perplexity.ai", .Prompt),
+    ("copilot.microsoft.com", .Prompt), ("chat.deepseek.com", .Prompt), ("grok.com", .Prompt), ("chat.mistral.ai", .Prompt), ("t3.chat", .Prompt), ("poe.com", .Prompt), ("notebooklm.google.com", .Prompt),
+    ("docs.google.com/document", .Document), ("notion.so", .Document), ("notion.com", .Document), ("word.cloud.microsoft", .Document), ("coda.io", .Document),
+    ("docs.google.com/presentation", .Document), ("keep.google.com", .Document), ("evernote.com", .Document), ("onenote.cloud.microsoft", .Document),
+]
+const TABLE_SITES: [str; 3] = ["docs.google.com/spreadsheets", "excel.cloud.microsoft", "airtable.com"]
+
+/// What a page calls itself in its title, in small letters.
+const TITLES: [(str, AppKind); 39] = [
+    ("gmail", .Email), ("outlook", .Email), ("yahoo mail", .Email), ("proton mail", .Email), ("fastmail", .Email), ("zoho mail", .Email), ("icloud mail", .Email), ("aol mail", .Email), ("superhuman", .Email),
+    ("whatsapp", .Personal), ("whatsapp web", .Personal), ("telegram", .Personal), ("telegram web", .Personal), ("messenger", .Personal), ("discord", .Personal), ("google messages for web", .Personal), ("google messages", .Personal),
+    ("slack", .Work), ("microsoft teams", .Work), ("google chat", .Work), ("linear", .Work),
+    ("chatgpt", .Prompt), ("claude", .Prompt), ("gemini", .Prompt), ("google gemini", .Prompt), ("perplexity", .Prompt), ("microsoft copilot", .Prompt), ("deepseek", .Prompt), ("grok", .Prompt), ("le chat", .Prompt),
+    ("google ai studio", .Prompt), ("notebooklm", .Prompt), ("t3 chat", .Prompt), ("poe", .Prompt),
+    ("google docs", .Document), ("google slides", .Document), ("google keep", .Document), ("notion", .Document), ("evernote", .Document),
+]
+const TABLE_TITLES: [str; 3] = ["google sheets", "microsoft excel online", "airtable"]
+const BROWSER_NAMES: [str; 14] = [
+    "google chrome", "chrome", "chromium", "microsoft edge", "mozilla firefox", "firefox", "brave", "opera", "vivaldi", "zen browser", "arc", "safari", "comet", "duckduckgo",
+]
+
+pub fn is_browser(app: tinydictate.platform.FrontApp) -> bool {
+    let id = std.text.ascii_lower_str(app.id)
+    if id.starts_with("com.google.chrome") || id.starts_with("com.microsoft.edgemac") || id.starts_with("com.brave.browser") || id.starts_with("org.mozilla.firefox") { return true }
+    match id {
+        "com.apple.safari" | "com.apple.safaritechnologypreview" | "company.thebrowser.browser" | "company.thebrowser.dia" | "org.chromium.chromium" | "com.vivaldi.vivaldi" | "com.operasoftware.opera"
+            | "app.zen-browser.zen" | "com.kagi.kagimacos" | "com.duckduckgo.macos.browser" | "ai.perplexity.comet" => true
+        "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "opera.exe" | "vivaldi.exe" | "zen.exe" | "arc.exe" | "chromium.exe" | "comet.exe" | "duckduckgo.exe" => true
+        _ => false
+    }
+}
+
+/// `page` is the host and the first part of the path, or "" where the system does not tell.
+pub fn place_of(app: tinydictate.platform.FrontApp, page: str, title: str) -> Place {
+    if !is_browser(app) { return Place { kind: kind_of(app), lines: takes_lines(app) } }
+    if page != "" { site_at(page) } else { site_named(title) }
+}
+
+priv fn site_at(page: str) -> Place {
+    let p = std.text.ascii_lower_str(page)
+    for t in TABLE_SITES { if is_at(p, t) { return Place { lines: false } } }
+    for (site, kind) in SITES { if is_at(p, site) { return Place { kind } } }
+    Place {}
+}
+
+/// "web.example.com/a" is at "example.com" and at "example.com/a", but "myexample.com" is not.
+priv fn is_at(page: str, site: str) -> bool {
+    let at = page.find(site) ?? return false
+    if at > 0 && page.byte(at - 1) != '.' { return false }
+    // Not somewhere in the path.
+    if page[..at].contains("/") { return false }
+    let end = at + site.len()
+    end == page.len() || page.byte(end) == '/' || page.byte(end) == ':'
+}
+
+priv fn site_named(title: str) -> Place {
+    let parts = title_parts(title)
+    if parts.len() == 0 { return Place {} }
+    let last = parts[parts.len() - 1].clone()
+    if is_among(last, TABLE_TITLES) { return Place { lines: false } }
+    for (name, kind) in TITLES { if name == last { return Place { kind } } }
+    // "Inbox - anna@firm.example - Firm Mail"
+    if parts.len() > 1 && last.ends_with(" mail") && parts[parts.len() - 2].contains("@") { return Place { kind: .Email } }
+    // "Discord | #general | Friends" begins with it.
+    if parts[0] == "discord" { return Place { kind: .Personal } }
+    Place {}
+}
+
+/// The parts of a window's title in small letters, up to the browser's own name.
+priv fn title_parts(title: str) -> Vec<str> {
+    let t = std.text.lower(title.replace("\u{200B}", "").replace("\u{200E}", "").replace("\u{A0}", " "))
+    for mark in [" – ", " — ", " | ", " · "] { t = t.replace(mark, " - ") }
+    let parts: Vec<str> = []
+    for p in t.split(" - ") { parts.push(without_count(p.trim())) }
+    let edge = false
+    for i in 0..parts.len() {
+        // The last one, should a page have it in its own title.
+        let at = parts.len() - 1 - i
+        if !is_among(parts[at], BROWSER_NAMES) || at == 0 { continue }
+        edge = parts[at] == "microsoft edge"
+        parts.truncate(at)
+        break
+    }
+    // Edge puts the profile between: "Gmail and 2 more pages - Personal - Microsoft Edge".
+    if edge {
+        for i in 0..parts.len() {
+            if (try parts[i].find(" more page")).ok() is .None { continue }
+            parts[i] = parts[i][..(parts[i].find(" and ") ?? parts[i].len())].clone()
+            parts.truncate(i + 1)
+            return parts
+        }
+        if parts.len() > 1 && !is_known_title(parts[parts.len() - 1]) { let _ = (try parts.remove(parts.len() - 1)).ok() }
+    }
+    parts
+}
+
+priv fn is_known_title(part: str) -> bool {
+    for (name, _) in TITLES { if name == part { return true } }
+    is_among(part, TABLE_TITLES)
+}
+
+priv fn is_among(part: str, names: [str]) -> bool {
+    for n in names { if n == part { return true } }
+    false
+}
+
+/// "(3) whatsapp" is "whatsapp".
+priv fn without_count(part: str) -> str {
+    let p = part.clone()
+    for mark in ["• ", "● ", "* "] { if p.starts_with(mark) { p = p[mark.len()..].clone() } }
+    if !p.starts_with("(") { return p }
+    let end = p.find(") ") ?? return p
+    for i in 1..end { if (p.byte(i) < '0' || p.byte(i) > '9') && p.byte(i) != '+' { return p } }
+    p[(end + 2)..].clone()
+}
+
+priv fn seen(title: str) -> AppKind { place_of(tinydictate.platform.FrontApp { name: "Chrome", id: "chrome.exe" }, "", title).kind }
+priv fn at(page: str) -> Place { place_of(tinydictate.platform.FrontApp { name: "Safari", id: "com.apple.Safari" }, page, "Slack") }
+
+test "the address decides what a web page is for" {
+    assert at("mail.google.com/mail").kind == .Email && at("outlook.office.com").kind == .Email && at("www.icloud.com/mail").kind == .Email
+    assert at("web.whatsapp.com").kind == .Personal && at("app.slack.com/client").kind == .Work && at("chatgpt.com/c").kind == .Prompt
+    assert at("docs.google.com/document").kind == .Document && at("docs.google.com/document").lines && !at("docs.google.com/spreadsheets").lines
+    // Known, so the title does not count.
+    for other in ["example.com", "www.google.com/search", "notgmail.com", "example.com/claude.ai", "mail.google.com.example.com", "www.icloud.com/photos", "localhost:3000"] { assert at(other) == Place {} }
+}
+
+test "without the address the window's title decides" {
+    for t in ["Inbox (3) - anna@example.com - Gmail - Google Chrome", "Gmail - Google Chrome", "Posteingang – anna@example.com – Gmail — Mozilla Firefox", "Mail - Anna Berg - Outlook - Google Chrome",
+        "Compose Mail - anna@example.com - Gmail - Google Chrome - Anna (Private)", "Inbox (1) - anna@firm.example - Firm Mail - Brave",
+        "Inbox - anna@example.com - Gmail and 3 more pages - Personal - Microsoft\u{200B} Edge", "Inbox - anna@example.com - Gmail - Personal - Microsoft\u{200B} Edge", "Inbox - anna@example.com - Gmail - Microsoft Edge"] {
+        assert seen(t) == .Email
+    }
+    assert seen("(2) WhatsApp - Google Chrome") == .Personal && seen("(1) Discord | #general | Friends - Google Chrome") == .Personal
+    assert seen("general (Channel) - Acme - Slack - Google Chrome") == .Work && seen("Chat | Anna | Microsoft Teams - Google Chrome") == .Work
+    assert seen("ChatGPT - Google Chrome") == .Prompt && seen("Trip ideas - Claude - Google Chrome") == .Prompt && seen("Plan - Google Docs - Google Chrome") == .Document
+    for t in ["Gmail - Wikipedia - Google Chrome", "How to leave Slack | A Blog - Google Chrome", "Claude Monet - Google Search - Google Chrome", "New Tab - Google Chrome", "", "Junk Mail - Google Chrome", "Google Chrome"] { assert seen(t) == .Other }
+    assert !place_of(tinydictate.platform.FrontApp { name: "", id: "msedge.exe" }, "", "Costs - Google Sheets - Microsoft Edge").lines
+}

@@ -16,7 +16,7 @@ priv fn listening(dir: str, mode: str) -> (App, tinydictate.flow.Flow) needs { s
 }
 
 /// The recogniser's final text arrives.
-priv fn heard(mut a: App, text: str) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer } {
+priv fn heard(mut a: App, text: str) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip } {
     a.phase = Phase.Finalizing
     a.current = Current { generation: 1, revision: a.revision, target: .Some(tinydictate.platform.Typer.focus()) }
     a.on_update(tinydictate.core.Event { generation: 1, update: .Final { text: text.clone(), decode_ms: 9 } })

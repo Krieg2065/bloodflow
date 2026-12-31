@@ -92,6 +92,8 @@ priv fn fill_lists() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     for (minutes, text) in said {
         tinydictate.flow.save_dictation(tinydictate.flow.Finished { at_ms: now - minutes * 60_000, text: text.clone(), heard: text.clone(), lang: "en", audio_ms: 4000 })?
     }
+    let mail = "Hi Anna,\n\nThank you for the drawings. Can we meet at 10:30?\n\nBest regards,\nTom"
+    tinydictate.flow.save_dictation(tinydictate.flow.Finished { at_ms: now - 60_000, text: mail, heard: "Hi Anna, um, thank you for the the drawings. Can we meet at ten thirty? Best regards, Tom.", lang: "en", audio_ms: 4000 })?
     let words: [(str, str); 5] = [("Caliper", ""), ("btw", "by the way"), ("Їжак", ""), ("asap", "as soon as possible"), ("Grünwald", "")]
     let at = now - 100_000
     for (phrase, body) in words {

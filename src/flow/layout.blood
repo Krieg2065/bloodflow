@@ -22,7 +22,11 @@ priv fn joined_words(words: [Word]) -> str {
 
 /// The ways to count that people use aloud. The items of one list all use the same.
 @derive(Copy, Eq)
-priv enum Counting { Ordinal, Numbered, Bare, Bullet }
+priv enum Counting {
+    Ordinal, Numbered, Bare, Bullet
+    /// Ordinals without a pause after them: "three things: first the key, second a van, third a day".
+    Loose
+}
 
 /// The announcement of an item: "second", "number two", "two" or "bullet point".
 priv struct Opener { at: u64, len: u64, counting: Counting }
@@ -55,6 +59,12 @@ priv fn opener_at(words: [Word], t: [tinydictate.clean.Tok], at: u64, n: u64, co
             if w != a && w != b { return .None }
             // "First I went home" may begin a story; "second" without a pause is an adjective.
             if after || w != a { .Some(Opener { at, len: 1, counting }) } else { .None }
+        }
+        .Loose => {
+            let list = ordinals(lang)
+            if n > list.len() || !paused { return .None }
+            let (a, b) = list[n - 1]
+            if w == a || w == b { .Some(Opener { at, len: 1, counting }) } else { .None }
         }
         .Numbered => {
             if lang != "" && lang != "en" || w != "number" && w != "step" && w != "point" || at + 1 >= words.len() || after || !says_number(t[at + 1].w, n) { return .None }
@@ -119,6 +129,8 @@ priv fn find_openers(words: [Word], t: [tinydictate.clean.Tok], counting: Counti
         i += 1
     }
     if best.len() < 2 { return [] }
+    // In a story "first" and "second" say when; only what was announced is a list.
+    if counting == .Loose && (best.len() < 3 || best[0].at == 0 || !announces(t[last_sentence(t, best[0].at)..best[0].at])) { return [] }
     for x in 0..best.len() {
         let from = best[x].at + best[x].len
         let to = if x + 1 < best.len() { best[x + 1].at } else { words.len() }
@@ -156,7 +168,7 @@ priv fn with_list(line: str, lang: str) -> str {
     let words = split_words(line)
     if words.len() < 5 { return line.clone() }
     let t = clean_words(words)
-    for counting in [Counting.Bullet, Counting.Ordinal, Counting.Numbered, Counting.Bare] {
+    for counting in [Counting.Bullet, Counting.Ordinal, Counting.Loose, Counting.Numbered, Counting.Bare] {
         let found = find_openers(words, t, counting, lang)
         if found.len() == 0 { continue }
         let out = ""
@@ -327,6 +339,12 @@ priv fn laid(text: str, kind: AppKind) -> str {
     let d = Draft { text: text.clone(), slots: [], lang: "en" }
     lay_out(mut d, kind, .Off)
     filled(d)
+}
+
+test "announced ordinals make a list without commas, a story does not" {
+    assert laid("We need three things: first the key, second a van, and third a free day.", .Other) == "We need three things:\n1. The key\n2. A van\n3. A free day"
+    let story = "We went out, first to the lake, second to the park, third to a bar."
+    assert laid(story, .Other) == story
 }
 
 test "spoken lists are set out" {

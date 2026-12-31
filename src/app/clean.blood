@@ -11,6 +11,8 @@ const CLEAN_MOST_NS: u64 = 8_000_000_000
 /// After so many failures in a row the model rests until the user changes something or BloodFlow starts again.
 const CLEAN_TROUBLES: u64 = 3
 
+const TOO_SLOW: str = "The formatting model was too slow several times, so your text went in without it."
+
 /// A finished dictation that is waiting for a model.
 pub struct Held {
     generation: u64
@@ -47,6 +49,7 @@ pub struct Cleaner {
     /// A test of OpenRouter under way, and when it began.
     probe: u64 = 0
     probe_ns: u64 = 0
+    took_ms: u64 = 0
     memory: u64 = 0
     fetch: Option<ModelJob> = .None
     /// The usual model is not tried again before this time.
@@ -84,6 +87,8 @@ priv fn App.clean_service(a: App) -> Option<tinydictate.ai.Config> {
 
 /// Keeps the text back when a model should look at it. False: it can go in at once.
 pub fn App.hold(mut a: App, generation: u64, heard: str, decode_ms: u64) -> bool {
+    // Who writes to an AI or in a terminal wants the words as they were said.
+    if a.current.place.kind == .Prompt || !a.current.place.lines { return false }
     let ai = a.clean_service()
     if ai is .None && a.local_model() is .None { return false }
     let terms: Vec<str> = []
@@ -98,9 +103,10 @@ pub fn App.hold(mut a: App, generation: u64, heard: str, decode_ms: u64) -> bool
 }
 
 /// Types the waiting text as it is now.
-pub fn App.deliver(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer } {
+pub fn App.deliver(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip } {
     let .Some(h) = std.mem.replace(mut a.clean.held, .None) else { return }
     let late = !h.round.is_done()
+    if !late { a.clean.took_ms = (std.perf.now_ns() - h.since_ns) / 1_000_000 }
     if late && h.ai is .None { a.clean.cancel = a.clean.job }
     if late && h.ai is .Some(_) { for (id, _) in h.jobs { a.clean.unwanted.push(id) } }
     a.log(.Cleaned { generation: h.generation, pieces: h.round.pieces.len(), refused: h.round.refused, late, ms: (std.perf.now_ns() - h.since_ns) / 1_000_000 })
@@ -110,7 +116,7 @@ pub fn App.deliver(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.pl
 /// Once a turn, after the window's news.
 pub fn App.clean_turn(mut a: App, mut flow: tinydictate.flow.Flow)
     needs {
-        sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Hotkey, tinydictate.platform.Dialogs,
+        sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip, tinydictate.platform.Hotkey, tinydictate.platform.Dialogs,
         tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Helper, tinydictate.platform.Downloads,
     }
 {
@@ -122,7 +128,7 @@ pub fn App.clean_turn(mut a: App, mut flow: tinydictate.flow.Flow)
     else if a.phase == Phase.Recording && a.clean.helper == 0 && a.local_model() is .Some(m) { a.wake_helper(m) }
     a.models_turn(mut flow)
     a.poll_router_test(mut flow)
-    flow.status.clean = tinydictate.flow.CleanStatus { busy: a.model_progress(), problem: a.clean.problem.clone(), router_key: a.clean.router_key, memory: a.clean.memory }
+    flow.status.clean = tinydictate.flow.CleanStatus { busy: a.model_progress(), problem: a.clean.problem.clone(), router_key: a.clean.router_key, took_ms: a.clean.took_ms, memory: a.clean.memory }
 }
 
 /// Takes over changed settings. The model in memory may be another one now.
@@ -172,7 +178,7 @@ priv fn App.wake_helper(mut a: App, m: tinydictate.flow.CleanModel) needs { std.
     } }
     a.clean.helper = id
     a.clean.ready = false
-    let order = tinydictate.clean.serve_order(a.model_path(m), speech_named(m.speech), a.clean.now.idle_min.to_u64() * 60, false)
+    let order = tinydictate.clean.serve_order(a.model_path(m), speech_named(m.speech), a.clean.now.idle_min.to_u64() * 60)
     let _ = tinydictate.platform.Helper.send(id, order)
 }
 
@@ -199,6 +205,7 @@ priv fn App.mind_helper(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydicta
             .Answer { id, text, ended } => {
                 a.clean.troubles = 0
                 a.clean.late = 0
+                if a.clean.problem == TOO_SLOW { a.clean.problem = "" }
                 a.take_answer(id, if ended { text } else { "" })
             }
             .NoAnswer { id } => a.take_answer(id, "")
@@ -230,7 +237,7 @@ priv fn App.take_answer(mut a: App, id: u64, text: str) {
 }
 
 priv fn App.mind_held(mut a: App)
-    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Helper }
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Helper }
 {
     let .Some(h) = a.clean.held.clone() else { return }
     if std.perf.now_ns() >= h.until_ns {
@@ -240,6 +247,7 @@ priv fn App.mind_held(mut a: App)
             a.sleep_helper()
             a.clean.late = 0
             a.clean.troubles += 1
+            a.clean.problem = TOO_SLOW
         }
         a.deliver()
         return
@@ -253,7 +261,7 @@ priv fn App.mind_held(mut a: App)
 
 /// False when there is nobody to ask.
 priv fn App.ask_model(mut a: App, old: Held) -> bool
-    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Typer, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Helper }
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Typer, tinydictate.platform.Clip, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Helper }
 {
     let h = old.clone()
     h.asked = true
