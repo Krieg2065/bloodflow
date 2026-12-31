@@ -22,6 +22,7 @@ CASES = [
     ("email, plain text", "mail.aol.com", "Inbox - tom@example.com - Gmail", "plain", MAIL, MAIL_LINES, "Email"),
     ("email typed while speaking, rich text", "mail.aol.com", "Inbox - tom@example.com - Gmail", "rich", MAIL, MAIL_LINES, "Email"),
     ("email typed while speaking, plain text", "mail.aol.com", "Inbox - tom@example.com - Gmail", "plain", MAIL, MAIL_LINES, "Email"),
+    ("slow email typed while speaking, rich text", "mail.aol.com", "Inbox - tom@example.com - Gmail", "rich", MAIL, MAIL_LINES, "Email"),
     ("chat, spoken line break", "web.webex.com", "general - Acme - Slack", "rich", CHAT, ["Two things.", "Bring the key."], "Work"),
     ("chat, one line", "web.webex.com", "general - Acme - Slack", "rich", "Hi Anna, thank you for the plan. See you at noon.", ["Hi Anna, thank you for the plan. See you at noon"], "Work"),
 ]
@@ -31,7 +32,12 @@ const f = document.getElementById('f'); let enters = 0, before = 0;
 function lines() { return [...f.childNodes].map(n => n.textContent).join('\\n'); }
 f.addEventListener('keydown', e => { if (e.key === 'Enter') enters++; });
 f.addEventListener('beforeinput', e => { if (e.inputType === 'insertParagraph' || e.inputType === 'insertLineBreak') before++; });
-function tell() { fetch('/told', { method: 'POST', body: JSON.stringify({ text: f.value ?? lines(), enters: enters + before, focus: document.hasFocus() && document.activeElement === f }) }); }
+function tell() { fetch('/told', { method: 'POST', body: JSON.stringify({ text: f.value ?? lines(), enters: enters + before, pastes, focus: document.hasFocus() && document.activeElement === f }) }); }
+// A real mail program does a lot of work at every key.
+if (%s) f.addEventListener('beforeinput', () => { const end = performance.now() + 20; while (performance.now() < end); });
+let first = 0, pastes = [];
+f.addEventListener('beforeinput', e => { if (e.inputType === 'deleteContentBackward' && !first) first = performance.now(); });
+f.addEventListener('paste', e => pastes.push([Math.round(performance.now() - first), e.clipboardData.getData('text/plain').length]));
 f.addEventListener('input', tell); setInterval(() => { f.focus(); tell(); }, 200);
 </script>"""
 
@@ -75,7 +81,7 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     bad = 0
     for name, host, title, field, said, wanted, kind in CASES:
-        page = (PAGE % (title, FIELDS[field])).encode()
+        page = (PAGE % (title, FIELDS[field], str(name.startswith("slow")).lower())).encode()
         told.clear()
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
             shown = subprocess.Popen([browser, f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions", "--use-mock-keychain",
@@ -90,12 +96,14 @@ def main():
                     bad += 1
                     continue
                 time.sleep(1.5)
-                run = subprocess.run([probe, said] + (["live"] if "while speaking" in name else []), capture_output=True, text=True, encoding="utf-8", timeout=60)
+                run = subprocess.run([probe, said] + (["slow" if name.startswith("slow") else "live"] if "while speaking" in name else []), capture_output=True, text=True, encoding="utf-8", timeout=60)
                 time.sleep(0.8)
+                if name.startswith("slow"):
+                    wait(lambda: lines_of(told.get("text", "")) == wanted, 10)
                 news = json.loads(run.stderr.strip().splitlines()[-1]) if run.stderr.strip().endswith("}") else {"problem": run.stderr}
                 got = lines_of(told.get("text", ""))
                 good = got == wanted and told["enters"] == 0 and news.get("clipboard_same") and news.get("kind", "").endswith(kind)
-                print(f"{'ok ' if good else 'BAD'} {name}: {got}, Enter pressed {told['enters']} times, {news}", flush=True)
+                print(f"{'ok ' if good else 'BAD'} {name}: {got}, Enter pressed {told['enters']} times, pastes [ms since the first Backspace, characters] {told.get('pastes')}, {news}", flush=True)
                 bad += not good
             finally:
                 shown.terminate()

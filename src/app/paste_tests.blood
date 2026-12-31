@@ -51,6 +51,25 @@ test "an email in Gmail is pasted with its lines, and the clipboard comes back" 
     }
 }
 
+test "the clipboard waits longer when much had to be erased first" {
+    assert fetch_time(0) == FETCH_NS && fetch_time(200) == 7_500_000_000 && fetch_time(5000) == FETCH_MOST_NS
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-paste")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = clean_app(dir.path())
+        in_front("com.apple.mail", "", "")
+        let screen = a.put_text(tinydictate.core.LiveText.new(tinydictate.core.EraseUnit.host()), MAIL, true)?
+        let _ = a.put_text(screen, MAIL_SET, true)?
+        let .Some(p) = a.pasted else { assert false; return }
+        assert p.wait_ns == fetch_time(MAIL.len())
+        a.pasted = .Some(Pasted { stamp: p.stamp, since_ns: std.sys.Clock.wall().ns - FETCH_NS, wait_ns: p.wait_ns })
+        a.mind_paste()
+        assert Fake.peek().clipboard == MAIL_SET
+        a.return_clip()
+        assert Fake.peek().clipboard == "the user's own"
+    }
+}
+
 test "a newer copy of the user's is never replaced" {
     provide { std.sys.Host, Desktop } {
         let dir = std.test.TempDir.with_prefix("td-paste")?

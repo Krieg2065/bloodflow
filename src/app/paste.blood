@@ -3,9 +3,17 @@
 /// given back as it was. Where that is not possible the text goes in on one line.
 namespace tinydictate.app
 
+/// How long a program gets to fetch the text. It first works through every Backspace sent before, which takes a mail page
+/// seconds on a slow computer; a clipboard given back too early means that nothing is pasted and the words are gone.
+const FETCH_NS: i64 = 1_500_000_000
+const FETCH_KEY_NS: i64 = 30_000_000
+const FETCH_MOST_NS: i64 = 12_000_000_000
+
+priv fn fetch_time(backspaces: u64) -> i64 { std.num.min(FETCH_NS + backspaces.to_i64() * FETCH_KEY_NS, FETCH_MOST_NS) }
+
 /// Our text is on the clipboard, and what was there before is kept.
 @derive(Copy)
-pub struct Pasted { stamp: u64, since_ns: i64 }
+pub struct Pasted { stamp: u64, since_ns: i64, wait_ns: i64 = FETCH_NS }
 
 /// Line breaks as single spaces.
 pub fn on_one_line(text: str) -> str {
@@ -29,7 +37,7 @@ pub fn App.put_text(mut a: App, screen: tinydictate.core.LiveText, text: str, li
     if !edit.text.contains("\n") { tinydictate.platform.Typer.text(edit.text)?; return after }
     try {
         tinydictate.platform.Clip.put(edit.text)?
-        a.pasted = .Some(Pasted { stamp: tinydictate.platform.Clip.stamp(), since_ns: std.sys.Clock.wall().ns })
+        a.pasted = .Some(Pasted { stamp: tinydictate.platform.Clip.stamp(), since_ns: std.sys.Clock.wall().ns, wait_ns: fetch_time(edit.backspaces) })
         tinydictate.platform.Clip.press(.Paste)?
     } catch { e => {
         tinydictate.platform.Clip.put_back()
@@ -60,13 +68,14 @@ pub fn App.return_clip(mut a: App) needs { tinydictate.platform.Clip } {
 
 /// Once a turn: gives it back when the program has had time to fetch the text.
 pub fn App.mind_paste(mut a: App) needs { std.sys.Clock, tinydictate.platform.Clip } {
-    if a.pasted is .Some(p) && std.sys.Clock.wall().ns - p.since_ns >= PASTE_WAIT_NS { a.return_clip() }
+    if a.pasted is .Some(p) && std.sys.Clock.wall().ns - p.since_ns >= p.wait_ns { a.return_clip() }
 }
 
 /// Before the end.
 pub fn App.finish_paste(mut a: App) needs { std.sys.Clock, tinydictate.platform.Clip } {
-    if a.pasted is .None { return }
-    std.sys.Clock.sleep(std.time.millis(PASTE_WAIT_NS / 1_000_000))
+    let .Some(p) = a.pasted else { return }
+    let left = p.wait_ns - (std.sys.Clock.wall().ns - p.since_ns)
+    if left > 0 { std.sys.Clock.sleep(std.time.millis(std.num.min(left, p.wait_ns) / 1_000_000)) }
     a.return_clip()
 }
 

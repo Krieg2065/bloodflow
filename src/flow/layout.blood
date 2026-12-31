@@ -59,6 +59,8 @@ priv fn opener_at(words: [Word], t: [tinydictate.clean.Tok], at: u64, n: u64, co
             if n > list.len() || !paused && !(n == 1 && after) { return .None }
             let (a, b) = list[n - 1]
             if w != a && w != b { return .None }
+            // "Second of all, ..."
+            if (lang == "" || lang == "en") && at + 3 < words.len() && t[at + 1].w == "of" && t[at + 2].w == "all" && !after { return .Some(Opener { at, len: 3, counting }) }
             // "First I went home" may begin a story; "second" without a pause is an adjective.
             if after || w != a { .Some(Opener { at, len: 1, counting }) } else { .None }
         }
@@ -142,6 +144,7 @@ priv fn find_openers(words: [Word], t: [tinydictate.clean.Tok], counting: Counti
         if best.len() > 1 { break }
         i += 1
     }
+    if best.len() < 2 && counting == .Ordinal { best = without_first(words, t, lang) }
     if best.len() < 2 { return [] }
     // In a story "first" and "second" say when; only what was announced is a list.
     if counting == .Loose && (best.len() < 3 || best[0].at == 0 || !announces(t[last_sentence(t, best[0].at)..best[0].at])) { return [] }
@@ -160,6 +163,26 @@ priv fn find_openers(words: [Word], t: [tinydictate.clean.Tok], counting: Counti
         for x in 1..best.len() { if best[x].at == best[x - 1].at + 1 { return [] } }
     }
     best
+}
+
+/// "We need a key. Second, a van. Third, a free day.": the sentence before "second" is the first item. Only with a "third",
+/// since "second" alone may be anything.
+priv fn without_first(words: [Word], t: [tinydictate.clean.Tok], lang: str) -> Vec<Opener> {
+    for i in 1..words.len() {
+        if t[i].gap != tinydictate.clean.STOP || opener_at(words, t, i, 2, .Ordinal, lang) is .None { continue }
+        let from = last_sentence(t, i)
+        if i - from < 4 || words[i - 1].tail.contains("?") { return [] }
+        let found: Vec<Opener> = [Opener { at: from, len: 0, counting: .Ordinal }]
+        let k = i
+        while k < words.len() {
+            if t[k].gap == tinydictate.clean.STOP && opener_at(words, t, k, found.len() + 1, .Ordinal, lang) is .Some(o) {
+                k += o.len
+                found.push(o)
+            } else { k += 1 }
+        }
+        return if found.len() > 2 { found } else { [] }
+    }
+    []
 }
 
 /// The text of one item: a capital at the front, no comma or full stop at the end.

@@ -99,6 +99,15 @@ priv fn greeting_end(words: [Word], lang: str) -> u64 {
     if names <= 2 && plain && !is_link(phrase_key(words[at - 1].core)) && phrase_key(words[at].core) != "is" && phrase_key(words[at].core) != "was" && phrase_key(words[at].core) != "said" { at } else { 0 }
 }
 
+/// How many words of a very short first sentence stand before the greeting.
+priv fn stray_words(words: [Word], lang: str) -> u64 {
+    if greeting_end(words, lang) > 0 { return 0 }
+    for i in 1..std.num.min(5, words.len()) {
+        if ends_a_sentence(words[i - 1].tail) { return if greeting_end(words[i..], lang) > 0 { i } else { 0 } }
+    }
+    0
+}
+
 /// Where the closing begins and how long it is without the name; `(len, 0)` when there is none.
 priv fn closing_at(words: [Word], from: u64, lang: str) -> (u64, u64) {
     let last = words.len()
@@ -146,12 +155,15 @@ priv fn letter_of(mut d: Draft, lang: str, style: WritingStyle) -> Letter {
     let head = ""
     let foot = ""
     let first = split_words(lines[0])
-    let greeted = greeting_end(first, lang)
+    // A stray word or two may come before it: "Here you. Hey Lena!"
+    let stray = stray_words(first, lang)
+    let greeted = greeting_end(first[stray..], lang)
+    if greeted > 0 { greeted += stray }
     if greeted > 0 && (greeted < first.len() || lines.len() > 1) {
         let names: Vec<Word> = []
         for i in 0..greeted {
             let w = first[i].clone()
-            if i + 1 < greeted && w.tail == "," { w.tail = "" }
+            if i >= stray && i + 1 < greeted && w.tail == "," { w.tail = "" }
             names.push(w)
         }
         let after = match style { .VeryCasual => " ", .Casual => "\n", _ => "\n\n" }
@@ -271,6 +283,13 @@ test "letters in other languages, and in the relaxed styles" {
     let c = Draft { text: "Hi Tom, my son is sick. Thanks, Ana.", slots: [], lang: "en" }
     lay_out(mut c, .Email, .Casual)
     assert filled(c) == "Hi Tom,\nMy son is sick.\n\nThanks,\nAna"
+}
+
+test "an email that was partly misheard still gets its lines" {
+    let said = "Here you. Hey Lena! I wanted to tell you that we have to finish the draft. Second of all, we need a printer. Third, we need some kind of check for how it. Omar."
+    assert laid(said, .Email) == "Here you. Hey Lena,\n\n1. I wanted to tell you that we have to finish the draft\n2. We need a printer\n3. We need some kind of check for how it\n\nOmar."
+    assert laid("Hi Tom, first of all, we need a key. Second of all, we need a van.", .Email) == "Hi Tom,\n\n1. We need a key\n2. We need a van"
+    for text in ["He came home late. Second, he forgot the key.", "We won the race. The second place went to Ana. The third went to Tom.", "Is it done yet? Second, we need a van. Third, we need a day.", "I told her. Hello is a short word."] { assert laid(text, .Email) == text }
 }
 
 test "an email said in one breath, wherever it goes" {
