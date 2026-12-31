@@ -1,0 +1,170 @@
+/// The dictionary and the snippets in the database: both are lists of phrases, most with a text to type instead.
+namespace tinydictate.flow
+
+@derive(Copy, Eq, Show)
+pub enum Book { Dictionary, Snippets }
+
+pub struct Entry {
+    /// 0 while it is not saved.
+    id: i64 = 0
+    phrase: str = ""
+    /// What is typed instead; "" for a term.
+    body: str = ""
+    /// A dictionary entry that only tells the recogniser how to spell.
+    term: bool = false
+    created_ms: i64 = 0
+}
+
+@derive(sql.Row)
+priv struct EntryRow { id: i64, phrase: str, body: Option<str>, created_ms: i64 }
+
+const MAX_PHRASE: u64 = 80
+const MAX_REPLACEMENT: u64 = 500
+const MAX_SNIPPET: u64 = 10_000
+
+/// The newest first.
+pub fn entries_of(book: Book) -> Vec<Entry> needs { sql.Db } fails { sql.Error } {
+    let rows = match book {
+        .Dictionary => sql"SELECT id, phrase, replacement AS body, created_ms FROM dictionary ORDER BY created_ms DESC, id DESC".query_as<EntryRow>()?,
+        .Snippets => sql"SELECT id, phrase, body, created_ms FROM snippets ORDER BY created_ms DESC, id DESC".query_as<EntryRow>()?,
+    }
+    let out: Vec<Entry> = []
+    for r in rows { out.push(Entry { id: r.id, phrase: r.phrase.clone(), body: r.body.clone() ?? "", term: r.body is .None, created_ms: r.created_ms }) }
+    out
+}
+
+/// `e` as it would be saved: blanks around and inside the phrase tidied.
+pub fn Entry.tidied(e: Entry, book: Book) -> Entry {
+    let words: Vec<str> = []
+    for run in runs_of(e.phrase) { if !is_blank_run(run) { words.push(run.clone()) } }
+    // Line breaks and indents at a snippet's ends may be wanted.
+    let body = if e.term { "" } else if book == .Snippets { e.body.clone() } else { e.body.trim() }
+    Entry { id: e.id, phrase: std.text.join(words, " "), body, term: e.term && book == .Dictionary, created_ms: e.created_ms }
+}
+
+/// What is wrong with a tidied entry, for the user; "" when it can be saved next to `others`.
+pub fn Entry.problem(e: Entry, book: Book, others: [Entry]) -> str {
+    let wordy = false
+    for c in e.phrase.chars() {
+        let u: u32 = c
+        if u < 0x20 || is_slot(u) { return "This has characters that cannot be spoken." }
+        if std.text.is_alphanumeric(c) { wordy = true }
+    }
+    if e.phrase.is_empty() { return if e.term { "Enter a word or name." } else { "Enter what you say." } }
+    if !wordy { return "Use at least one letter or number." }
+    let longest = if e.term { tinydictate.core.MAX_TERM_CHARS } else { MAX_PHRASE }
+    if std.text.grapheme_count(e.phrase) > longest { return "Too long: up to $longest characters." }
+    if !e.term {
+        if e.body.trim().is_empty() { return "Enter the text to type." }
+        let most = if book == .Snippets { MAX_SNIPPET } else { MAX_REPLACEMENT }
+        if std.text.char_count(e.body) > most { return "The text is too long: up to $most characters." }
+        if e.body == e.phrase { return "Both sides are the same." }
+        if has_slot(e.body) { return "The text has characters that cannot be typed." }
+    }
+    let key = phrase_key(e.phrase)
+    for o in others { if o.id != e.id && phrase_key(o.phrase) == key { return "“${o.phrase}” is already there." } }
+    ""
+}
+
+/// Adds the entry, or saves the changed one. Check it with `problem` first.
+pub fn Entry.save(e: Entry, book: Book) needs { sql.Db } fails { sql.Error } {
+    let text: Option<str> = if e.term { .None } else { .Some(e.body.clone()) }
+    let _ = match (book, e.id == 0) {
+        (.Dictionary, true) => sql"INSERT INTO dictionary(phrase, replacement, created_ms) VALUES(${e.phrase}, $text, ${e.created_ms})".exec()?,
+        (.Dictionary, false) => sql"UPDATE dictionary SET phrase = ${e.phrase}, replacement = $text WHERE id = ${e.id}".exec()?,
+        (.Snippets, true) => sql"INSERT INTO snippets(phrase, body, created_ms) VALUES(${e.phrase}, ${e.body}, ${e.created_ms})".exec()?,
+        (.Snippets, false) => sql"UPDATE snippets SET phrase = ${e.phrase}, body = ${e.body} WHERE id = ${e.id}".exec()?,
+    }
+}
+
+pub fn remove_entry(book: Book, id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = match book {
+        .Dictionary => sql"DELETE FROM dictionary WHERE id = $id".exec()?,
+        .Snippets => sql"DELETE FROM snippets WHERE id = $id".exec()?,
+    }
+}
+
+pub fn export_csv(book: Book) -> str needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<Vec<str>> = [["phrase", if book == .Dictionary { "replacement" } else { "text" }]]
+    for e in entries_of(book)? { rows.push([e.phrase.clone(), e.body.clone()]) }
+    write_csv(rows)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Imported { added: u64 = 0, changed: u64 = 0, skipped: u64 = 0 }
+
+/// For a toast.
+pub fn Imported.message(i: Imported) -> str {
+    if i.added + i.changed + i.skipped == 0 { return "Nothing new in that file." }
+    let out = "${i.added} added, ${i.changed} changed"
+    if i.skipped > 0 { out.push(", ${i.skipped} skipped because they cannot be used") }
+    out
+}
+
+/// Adds the rows of a table, and changes the entries whose phrase is already there. All or nothing if the
+/// database fails; unusable rows are counted and left out.
+pub fn import_csv(book: Book, text: str, now_ms: i64) -> Imported needs { sql.Db } fails { sql.Error } {
+    let done = Imported {}
+    let known: Map<str, Entry> = Map.new()
+    for e in entries_of(book)? { known.insert(phrase_key(e.phrase), e.clone()) }
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let first = true
+            for row in read_csv(text) {
+                let head = first && is_heading(row)
+                first = false
+                if head { continue }
+                let body = if row.len() > 1 { row[1].clone() } else { "" }
+                let term = book == .Dictionary && body.trim().is_empty()
+                let e = Entry { phrase: row[0].clone(), body, term, created_ms: now_ms }.tidied(book)
+                if e.problem(book, []) != "" { done.skipped += 1; continue }
+                let key = phrase_key(e.phrase)
+                if known.lookup(key) is .Some(old) {
+                    if old.phrase == e.phrase && old.body == e.body && old.term == e.term { continue }
+                    e.id = old.id
+                    e.save(book)?
+                    // A row that comes twice counts once.
+                    if old.created_ms != now_ms { done.changed += 1 }
+                } else {
+                    e.save(book)?
+                    e.id = sql"SELECT max(id) FROM ${sql.ident(if book == .Dictionary { "dictionary" } else { "snippets" })}".scalar<i64>()?
+                    done.added += 1
+                }
+                known.insert(key, move e)
+            }
+        }
+    }?
+    done
+}
+
+priv fn is_heading(row: [str]) -> bool {
+    match std.text.ascii_lower_str(row[0].trim()) { "phrase" | "term" | "word" | "snippet" => row.len() > 1, _ => false }
+}
+
+/// Takes over the terms of `vocabulary.json`, once. Whatever is in the dictionary already stays as it is.
+pub fn adopt_terms(terms: [Term]) needs { sql.Db } fails { sql.Error } {
+    if setting("vocabulary.moved")? == "1" { return }
+    let known: Set<str> = Set.new()
+    for e in entries_of(.Dictionary)? { known.insert(phrase_key(e.phrase)) }
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            for t in terms {
+                if known.insert(phrase_key(t.text)) { Entry { phrase: t.text.clone(), term: true, created_ms: t.added_s * 1000 }.save(.Dictionary)? }
+            }
+            put_setting("vocabulary.moved", "1")?
+        }
+    }?
+}
+
+/// A term changed in the tray menu: `from` "" adds, `to` "" deletes.
+pub fn Flow.edit_term(mut s: Flow, from: str, to: str, at_s: i64) needs { sql.Db } fails { sql.Error } {
+    let all = entries_of(.Dictionary)?
+    let old: Option<Entry> = .None
+    for e in all { if e.term && phrase_key(e.phrase) == phrase_key(if from.is_empty() { to } else { from }) { old = .Some(e.clone()) } }
+    let next = Entry { id: if old is .Some(e) { e.id } else { 0 }, phrase: to.clone(), term: true, created_ms: at_s * 1000 }.tidied(.Dictionary)
+    if to.is_empty() {
+        if next.id != 0 { remove_entry(.Dictionary, next.id)? }
+    } else if next.problem(.Dictionary, all) == "" { next.save(.Dictionary)? }
+    s.reload_rules()?
+    if s.page == .Dictionary { s.open(.Dictionary)? }
+}

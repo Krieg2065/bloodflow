@@ -1,0 +1,71 @@
+namespace tinydictate.ai
+
+/// JSON written with ' for ", ~ for an escaped quote and ^ for an escaped line break.
+priv fn json(s: str) -> str { s.replace("'", "\"").replace("~", "\\\"").replace("^", "\\n") }
+
+priv fn header(r: tinydictate.platform.WebRequest, name: str) -> str {
+    for h in r.headers { if h.name == name { return h.value.clone() } }
+    ""
+}
+
+priv fn said(c: Config, status: u32, body: str) -> Answer {
+    match (try read_answer(c, tinydictate.platform.WebReply { status, body: body.clone() })) {
+        .Ok(text) => Answer { text }
+        .Err(e) => Answer { problem: e.why.clone() }
+    }
+}
+
+test "each provider gets its own address, headers and body" {
+    let a = request(Config { provider: .Anthropic }, "k-1", "Fix it", "say \"hi\"\n")
+    assert a.url == "https://api.anthropic.com/v1/messages" && a.method == "POST"
+    assert header(a, "Authorization") == "Bearer k-1" && header(a, "anthropic-version") == "2026-10-21"
+    assert a.body == json("{'model':'claude-haiku-5-5','max_tokens':16000,'system':'Fix it','messages':[{'role':'user','content':'say ~hi~^'}]}")
+    let o = request(Config { provider: .Ollama, model: " llama4 " }, "", "S", "T")
+    assert o.url == "http://localhost:11434/api/chat" && header(o, "Authorization") == ""
+    assert o.body == json("{'model':'llama4','messages':[{'role':'system','content':'S'},{'role':'user','content':'T'}],'stream':false}")
+    let own = request(Config { provider: .OpenAi, base: "https://llm.example.com/v1/" }, "k", "S", "T")
+    assert own.url == "https://llm.example.com/v1/chat/completions"
+    // Only providers with an address of their own follow what was typed.
+    assert request(Config { provider: .OpenRouter, base: "https://other.example" }, "k", "S", "T").url == "https://openrouter.ai/api/v1/chat/completions"
+}
+
+test "plain http works only on this computer, and only there without a key" {
+    assert Config {}.problem() != ""
+    assert Config { provider: .OpenAi, base: "http://llm.example.com/v1" }.problem() != ""
+    let here = Config { provider: .OpenAi, base: "http://127.0.0.1:1234/v1" }
+    assert here.problem() == "" && here.stays_here() && !here.needs_key()
+    assert Config { provider: .OpenAi }.needs_key() && !Config { provider: .OpenAi }.stays_here()
+    assert Config { provider: .Ollama }.stays_here() && !Config { provider: .Ollama, base: "https://big.example" }.stays_here()
+}
+
+test "answers are read, thinking is left out" {
+    let a = Config { provider: .Anthropic }
+    assert said(a, 200, json("{'content':[{'type':'thinking','thinking':'hm'},{'type':'text','text':'Hello'},{'type':'text','text':' you'}],'stop_reason':'end_turn'}")).text == "Hello you"
+    assert said(Config { provider: .Ollama }, 200, json("{'message':{'role':'assistant','content':'Привіт'},'done':true,'done_reason':'stop'}")).text == "Привіт"
+    assert said(Config { provider: .OpenRouter }, 200, json("{'choices':[{'message':{'content':'Yes'},'finish_reason':'stop'}]}")).text == "Yes"
+}
+
+test "a cut, refused, empty or broken answer is an error, never a text" {
+    let a = Config { provider: .Anthropic }
+    let o = Config { provider: .OpenAi }
+    assert said(a, 200, json("{'content':[{'type':'text','text':'Half'}],'stop_reason':'max_tokens'}")).problem.contains("cut off")
+    assert said(a, 200, json("{'content':[{'type':'text','text':'No'}],'stop_reason':'refusal'}")).problem.contains("declined")
+    assert said(o, 200, json("{'choices':[{'message':{'content':'Half'},'finish_reason':'length'}]}")).text == ""
+    assert said(o, 200, json("{'choices':[]}")).problem != "" && said(o, 200, "<html>").problem != "" && said(o, 200, "").problem != ""
+    let late = tinydictate.platform.WebReply { problem: .Timeout }
+    assert (try read_answer(o, late)).is_err()
+}
+
+test "error texts help and never repeat a key" {
+    let o = Config { provider: .OpenAi }
+    assert said(o, 401, json("{'error':{'message':'Incorrect API key provided: sk-abc123'}}")).problem == "OpenAI-compatible does not accept the key. Check it in Settings."
+    let bad = said(o, 400, json("{'error':{'message':'Bad request with sk-abc123 in it'}}")).problem
+    assert bad.contains("Bad request") && !bad.contains("sk-abc123")
+    assert said(Config { provider: .Ollama }, 404, "{}").problem.contains("ollama pull gemma4")
+    assert said(o, 429, "").problem != "" && said(o, 529, "").problem.contains("right now")
+}
+
+test "keys are checked before they are stored" {
+    assert key_problem("sk-abc_123") == ""
+    assert key_problem("") != "" && key_problem("two words") != "" && key_problem("a\nX-Other: b") != "" && key_problem("ключ") != ""
+}

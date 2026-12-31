@@ -1,0 +1,54 @@
+/// A meeting on made-up speech through the Mac's own microphone and sound code, the real recogniser and the real
+/// database. tests/mac/run.sh copies this file beside the app's tests; Core Audio is played by played_audio.m.
+namespace tinydictate.app
+
+shareable extern service Tape {
+    fn play(mic: [u8], far: [u8], rate: f64, speed: f64) = "td_play"
+    fn played() -> bool = "td_played"
+}
+
+layer PlayedDesktop = { FakeLive, FakeHotkey, tinydictate.mac.MicLive, tinydictate.mac.SoundLive, FakeTyper, FakeShell, DesktopSystem }
+
+priv fn count_of(lines: [tinydictate.flow.Line], speaker: str) -> u64 {
+    let n: u64 = 0
+    for l in lines { if l.speaker == speaker { n += 1 } }
+    n
+}
+
+priv fn attend_tape(mic: str, far: str, rate: f64, speed: f64) needs { Tape, tinydictate.asr.Engine, sql.Db, std.sys.Threads, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Dialogs, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Clip, tinydictate.platform.Chords, tinydictate.platform.Downloads, std.test.Asserts } fails { std.sys.IoError, sql.Error } {
+    let dir = std.test.TempDir.with_prefix("td-app")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let r = open_engine()?
+    defer tinydictate.core.Recognizer.close(move r)
+    let a = App.load(dir.path())
+    let flow = tinydictate.flow.Flow.load()?
+    assert meet_until(mut a, mut r, mut flow, Phase.Idle)
+    Tape.play(std.bytes.of_str(mic), std.bytes.of_str(far), rate, speed)
+    flow.requests.push(.StartMeeting { title: "Tape" })
+    let start = std.perf.now_ns()
+    let first: u64 = 0
+    while !Tape.played() || a.phase != Phase.Meeting {
+        meet(mut a, mut r, mut flow)
+        if first == 0 && a.meeting is .Some(m) && tinydictate.flow.load_lines(m.id)?.len() > 0 { first = (std.perf.now_ns() - start) / 1_000_000 }
+    }
+    let id = tinydictate.flow.list_meetings("", 0)?[0].id
+    let during = tinydictate.flow.load_lines(id)?.len()
+    flow.requests.push(.StopMeeting)
+    assert meet_until(mut a, mut r, mut flow, Phase.Idle)
+    meet(mut a, mut r, mut flow)
+    let lines = tinydictate.flow.load_lines(id)?
+    std.sys.Stdio.eprintln("rate $rate speed $speed: first line after $first ms, $during lines while recording, ${lines.len()} after Stop: me ${count_of(lines, tinydictate.flow.SPEAKER_ME)}, others ${count_of(lines, tinydictate.flow.SPEAKER_OTHERS)}")
+    for l in lines { std.sys.Stdio.eprintln("  ${l.speaker}: ${l.text}") }
+    assert first > 0 && during > 0
+    assert !mic.is_empty() == others_said(lines, tinydictate.flow.SPEAKER_ME).contains("budget")
+    assert !mic.is_empty() == others_said(lines, tinydictate.flow.SPEAKER_ME).contains("thursday")
+    assert !far.is_empty() == others_said(lines, tinydictate.flow.SPEAKER_OTHERS).contains("harbor")
+    assert !far.is_empty() == others_said(lines, tinydictate.flow.SPEAKER_OTHERS).contains("lanterns")
+ }
+
+@timeout(ms: 120000)
+test "tape: the microphone alone, in real time" { provide { Tape, tinydictate.mac.MacSys, tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, PlayedDesktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } { attend_tape("tests/audio/me.wav", "", 48000.0, 1.0)? } }
+@timeout(ms: 120000)
+test "tape: the computer's sound alone, 48 kHz stereo" { provide { Tape, tinydictate.mac.MacSys, tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, PlayedDesktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } { attend_tape("", "tests/audio/others.wav", 48000.0, 3.0)? } }
+@timeout(ms: 120000)
+test "tape: both at once, 44.1 kHz stereo" { provide { Tape, tinydictate.mac.MacSys, tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, PlayedDesktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } { attend_tape("tests/audio/me.wav", "tests/audio/others.wav", 44100.0, 3.0)? } }

@@ -1,0 +1,56 @@
+/// The app icon at any size: the red tile of assets/AppIcon.svg with the mark on it.
+namespace tinydictate.win.shell
+
+priv const TILE_TOP: Ink = Ink { r: 0.745, g: 0.149, b: 0.173 }
+priv const TILE_BOTTOM: Ink = Ink { r: 0.471, g: 0.078, b: 0.094 }
+/// Without the margin the Mac icon has: Windows icons fill their box.
+priv const TILE_SIZE: f32 = 824.0
+
+/// One corner of the tile, as the cubic segments of the SVG path from (394, 100) going left.
+priv const CORNER: [Point; 7] = [
+    Point { x: 294.0, y: 0.0 }
+    Point { x: 182.0, y: 0.0 }
+    Point { x: 126.0, y: 0.0 }
+    Point { x: 79.0, y: 39.0 }
+    Point { x: 32.0, y: 78.0 }
+    Point { x: 0.0, y: 118.0 }
+    Point { x: 0.0, y: 294.0 }
+]
+
+priv fn flip(p: Point, mirror_x: bool, mirror_y: bool) -> Point {
+    Point { x: if mirror_x { TILE_SIZE - p.x } else { p.x }, y: if mirror_y { TILE_SIZE - p.y } else { p.y } }
+}
+
+/// The corner's outline, in drawing order or reversed so the four corners join up.
+priv fn corner(mirror_x: bool, mirror_y: bool, reversed: bool) -> Vec<Point> {
+    let out: Vec<Point> = [CORNER[0]]
+    push_cubic(mut out, CORNER[1], CORNER[2], CORNER[3])
+    push_cubic(mut out, CORNER[4], CORNER[5], CORNER[6])
+    let placed: Vec<Point> = []
+    for p in out { placed.push(flip(p, mirror_x, mirror_y)) }
+    if reversed { placed.reverse() }
+    placed
+}
+
+/// The tile outline scaled to `size` pixels, inset by `inset` pixels.
+pub fn tile_outline(size: f32, inset: f32) -> Vec<Point> {
+    let all: Vec<Point> = []
+    all.append_move(corner(false, false, false))
+    all.append_move(corner(false, true, true))
+    all.append_move(corner(true, true, false))
+    all.append_move(corner(true, false, true))
+    let scale = (size - 2.0 * inset) / TILE_SIZE
+    let out: Vec<Point> = []
+    for p in all { out.push(Point { x: inset + p.x * scale, y: inset + p.y * scale }) }
+    out
+}
+
+pub fn draw_app_icon(size: u64) -> Canvas {
+    let c = Canvas.new(size, size)
+    let px = size.to_f32()
+    let rim = Ink { r: 0.52, g: 0.09, b: 0.11 }
+    c.polygon(tile_outline(px, 0.0), rim, rim)
+    c.polygon(tile_outline(px, std.f32.max(px / 256.0, 0.5)), TILE_TOP, TILE_BOTTOM)
+    draw_mark(mut c, px * 0.62, { _ => Ink { r: 1.0, g: 1.0, b: 1.0 } })
+    c
+}

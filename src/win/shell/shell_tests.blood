@@ -1,0 +1,255 @@
+/// Tests against real Windows, without touching anything of the user's: the shell runs in quiet
+/// mode (no focus, dialogs off screen) and the registry test has a key of its own.
+namespace tinydictate.win.shell
+
+priv const TEST_KEY: str = "Software\\BloodFlowShellTest"
+priv const WM_SETTEXT: u32 = 0xC
+priv const WM_KEYDOWN: u32 = 0x100
+priv const WM_COMMAND_ID: u32 = 0x111
+priv const VK_RETURN: u64 = 0x0D
+priv const VK_DOWN: u64 = 0x28
+priv const VK_RIGHT: u64 = 0x27
+priv const NIN_SELECT_LPARAM: i64 = 0x0001_0400
+priv const DIALOG_CLASS: str = "#32770"
+priv const MENU_CLASS: str = "#32768"
+
+priv fn items() -> Vec<tinydictate.platform.MenuItem> {
+    [
+        tinydictate.platform.MenuItem { id: 7, label: "First" }
+        tinydictate.platform.MenuItem { id: 0, label: "", separator: true }
+        tinydictate.platform.MenuItem { id: 0, label: "More" }
+        tinydictate.platform.MenuItem { id: 8, label: "Inner & checked", checked: true, depth: 1 }
+        tinydictate.platform.MenuItem { id: 0, label: "Deeper", depth: 1 }
+        tinydictate.platform.MenuItem { id: 9, label: "Deepest", depth: 2 }
+        tinydictate.platform.MenuItem { id: 10, label: "Off", enabled: false }
+    ]
+}
+
+priv fn label_at(menu: u64, at: u32) -> str needs { User } {
+    let units: Vec<u16> = Vec.filled<u16>(100, 0)
+    let got = User.menu_text(menu, at, mut units, 100, 0x400)
+    units.truncate(got.to_u64())
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+test "menu items nest by depth" {
+    provide { Os } {
+        let (menu, used) = build_menu(items(), 0, 0)
+        assert used == 7 && User.menu_count(menu) == 4
+        assert User.menu_state(menu, 1, 0x400) & 0x800 != 0
+        assert User.menu_state(menu, 3, 0x400) & 1 != 0
+        let more = User.sub_menu(menu, 2)
+        assert User.menu_count(more) == 2
+        assert label_at(more, 0) == "Inner && checked"
+        assert User.menu_state(more, 0, 0x400) & 8 != 0
+        assert User.menu_count(User.sub_menu(more, 1)) == 1
+        assert User.destroy_menu(menu) != 0
+    }
+}
+
+test "launch at login writes, reads and removes its value" {
+    provide { Os } {
+        set_run_value(TEST_KEY, "Test", .Some(run_command("C:\\a b\\ü.exe")))?
+        assert run_value(TEST_KEY, "Test") == .Some("\"C:\\a b\\ü.exe\"")
+        set_run_value(TEST_KEY, "Test", .None)?
+        assert run_value(TEST_KEY, "Test").is_none()
+        // Turning it off twice is fine.
+        set_run_value(TEST_KEY, "Test", .None)?
+        assert Sys.reg_delete_key(HKCU, wide(TEST_KEY)) == 0
+        assert exe_path().ends_with(".exe")
+    }
+}
+
+test "launch at login points at this exe, under the app's own name" {
+    provide { Os, std.sys.Threads.Live, Live("BloodFlowAutostartTest") } {
+        defer { let _ = Sys.reg_delete_value(HKCU, wide(RUN_KEY), wide("BloodFlowAutostartTest")) }
+        assert !launches_at_login("BloodFlowAutostartTest")
+        tinydictate.platform.Shell.set_launch_at_login(true)?
+        assert launches_at_login("BloodFlowAutostartTest")
+        tinydictate.platform.Shell.set_launch_at_login(false)?
+        assert !launches_at_login("BloodFlowAutostartTest")
+    }
+}
+
+test "only the first instance gets the lock, and hears about the second" {
+    provide { Os } {
+        let app = "BloodFlowLockTest"
+        let event = second_launch_event(app)
+        let .Some(mutex) = claim_instance(app) else {
+            assert false
+            return
+        }
+        assert Kernel.wait(event, 0) == 258
+        assert claim_instance(app).is_none()
+        assert Kernel.wait(event, 0) == 0
+        let _ = Kernel.close(mutex)
+        let again = claim_instance(app)
+        assert again.is_some()
+        let _ = Kernel.close(again ?? 0)
+        let _ = Kernel.close(event)
+    }
+}
+
+test "all four sounds are embedded WAV files" {
+    provide { Os } {
+        for i in 0..4 {
+            let wav = embedded_cue(i.to_u32())
+            assert wav.len() > 9000
+            assert wav[0] == 'R' && wav[36] == 'd' && wav[39] == 'a'
+        }
+    }
+}
+
+test "reading themes and motion settings works" {
+    provide { Os } {
+        let _ = taskbar_is_light()
+        let _ = apps_are_dark()
+        let _ = motion_is_reduced()
+        assert run_value("Software\\No Such Key 4711", "x").is_none()
+    }
+}
+
+test "Quit arrives although another message loop runs on the thread, as the app's window has" {
+    provide { Os, std.sys.Threads.Live, Live("BloodFlowQueueTest") } {
+        let owner = start_quiet()?
+        let _ = User.post(owner, WM_CLOSE, 0, 0)
+        let m = Msg.new()
+        for _ in 0..10 {
+            while User.peek(mut m, 0, 0, 0, PM_REMOVE) != 0 { let _ = User.dispatch(m) }
+            let _ = User.wait_messages(0, [], 20, 0, 0)
+        }
+        assert next_event() is .Some(.Quit)
+    }
+}
+
+/// Waits for a window of ours to be there and visible.
+priv fn await_window(class: str) -> u64 needs { User, Kernel } {
+    for _ in 0..200 {
+        let hwnd = own_window(class)
+        if hwnd != 0 && User.is_visible(hwnd) != 0 { return hwnd }
+        let _ = User.wait_messages(0, [], 20, 0, 0)
+    }
+    0
+}
+
+/// The next event within about three seconds.
+priv fn next_event() -> Option<tinydictate.platform.ShellEvent> needs { tinydictate.platform.Shell } {
+    for _ in 0..60 {
+        if tinydictate.platform.Shell.poll(50) is .Some(e) { return .Some(e) }
+    }
+    .None
+}
+
+priv fn start_quiet() -> u64 needs { tinydictate.platform.Shell, User, Kernel } fails { tinydictate.platform.PlatformError } {
+    tinydictate.platform.Shell.start()?
+    let owner = own_window("BloodFlowShell")
+    let _ = User.send(owner, UI_QUIET, 0, 0)
+    owner
+}
+
+/// Answers the next dialog from another thread: types `text`, then presses `button`.
+priv fn answer(text: str, button: u32) -> bool needs { User, Kernel } {
+    let dialog = await_window(DIALOG_CLASS)
+    if dialog == 0 { return false }
+    let edit = User.dialog_item(dialog, ID_EDIT.to_i32())
+    if edit != 0 {
+        let memory = wide_memory(wide(text))
+        let _ = User.send(edit, WM_SETTEXT, 0, memory.to_i64())
+        let _ = Kernel.free(memory)
+    }
+    let _ = User.post(dialog, WM_COMMAND_ID, button.to_u64(), 0)
+    true
+}
+
+priv fn answering(text: str, button: u32) -> std.sys.Thread<bool> needs { Os, std.sys.Threads } fails { std.sys.IoError } {
+    match move std.sys.Thread.spawn((text.clone(), button), { move a => answer(a.0, a.1) }) {
+        .Ok(t) => t
+        .Err(e) => fail e.error
+    }
+}
+
+@timeout(ms: 60000)
+test "the shell: tray click, menu by keyboard, HUD, dialogs, stop" {
+    provide { Os, std.sys.Threads.Live, Live("BloodFlowTest") } {
+        let owner = start_quiet()?
+        assert owner != 0 && tray_is_shown(owner)
+        check_menu(owner)
+        check_hud()
+        check_dialogs()?
+        // Explorer restarting is only a broadcast to us.
+        remove_tray_only(owner)
+        assert !tray_is_shown(owner)
+        let _ = User.send(owner, User.register_message(wide("TaskbarCreated")), 0, 0)
+        assert tray_is_shown(owner)
+        let _ = User.post(owner, WM_CLOSE, 0, 0)
+        assert next_event() is .Some(.Quit)
+        tinydictate.platform.Shell.stop()
+        assert !tray_is_shown(owner) && own_window("BloodFlowShell") == 0 && own_window("BloodFlowHud") == 0
+        // After stop, calls do nothing instead of failing, and it can start again.
+        tinydictate.platform.Shell.hud(.Recording, 1.0)
+        assert tinydictate.platform.Shell.prompt("t", "m", "").is_none()
+        tinydictate.platform.Shell.start()?
+        assert own_window("BloodFlowShell") != 0
+    }
+}
+
+priv fn remove_tray_only(owner: u64) needs { Sys } { let _ = Sys.notify_icon(2, NotifyIcon { hwnd: owner, id: 1, flags: 0 }) }
+
+priv fn check_menu(owner: u64) needs { Os, tinydictate.platform.Shell, std.test.Asserts } {
+    tinydictate.platform.Shell.set_menu(items())
+    let _ = User.post(owner, UI_TRAY, 0x0190_0190, NIN_SELECT_LPARAM)
+    assert next_event() is .Some(.MenuOpening)
+    tinydictate.platform.Shell.set_menu(items())
+    assert await_window(MENU_CLASS) != 0
+    // Down to First, More, into it: the inner item is chosen without a mouse.
+    for key in [VK_DOWN, VK_DOWN, VK_RIGHT, VK_RETURN] { let _ = User.post(owner, WM_KEYDOWN, key, 0) }
+    let id = if next_event() is .Some(.Menu { id }) { id } else { 0 }
+    assert id == 8
+    // Without an answer the menu still opens, with the items it had.
+    let _ = User.post(owner, UI_TRAY, 0x0190_0190, NIN_SELECT_LPARAM)
+    assert next_event() is .Some(.MenuOpening)
+    assert await_window(MENU_CLASS) != 0
+    let _ = User.post(owner, UI_CLOSE_MENU, 0, 0)
+    assert tinydictate.platform.Shell.poll(100).is_none()
+}
+
+priv fn check_hud() needs { Os, tinydictate.platform.Shell, std.test.Asserts } {
+    let hud = own_window("BloodFlowHud")
+    assert User.is_visible(hud) == 0
+    tinydictate.platform.Shell.hud(.Recording, 0.8)
+    assert await_window("BloodFlowHud") == hud
+    assert User.foreground() != hud
+    // LAYERED, TRANSPARENT, TOPMOST, TOOLWINDOW, NOACTIVATE.
+    assert User.get_long(hud, -20) & 0x0808_00A8 == 0x0808_00A8
+    // During a meeting it takes clicks, and one asks for the window.
+    tinydictate.platform.Shell.hud(.Meeting, 0.8)
+    for _ in 0..50 { if User.get_long(hud, -20) & 0x20 != 0 { let _ = User.wait_messages(0, [], 20, 0, 0) } }
+    assert User.get_long(hud, -20) & 0x0808_00A8 == 0x0808_0088
+    let _ = User.post(hud, WM_LBUTTONUP, 0, 0)
+    assert next_event() is .Some(.Reopen)
+    tinydictate.platform.Shell.hud(.Recording, 0.8)
+    for _ in 0..50 { if User.get_long(hud, -20) & 0x20 == 0 { let _ = User.wait_messages(0, [], 20, 0, 0) } }
+    assert User.get_long(hud, -20) & 0x20 == 0x20
+    tinydictate.platform.Shell.hud(.Hidden, 0.0)
+    for _ in 0..50 { if User.is_visible(hud) != 0 { let _ = User.wait_messages(0, [], 20, 0, 0) } }
+    assert User.is_visible(hud) == 0
+}
+
+priv fn check_dialogs() needs { Os, std.sys.Threads, tinydictate.platform.Shell, std.test.Asserts } fails { std.sys.IoError } {
+    let typed = answering("Ünïcode ✓ & more", ID_OK)?
+    assert tinydictate.platform.Shell.prompt("Add Term", "Term:", "old") == .Some("Ünïcode ✓ & more")
+    assert std.sys.Thread.join(move typed)
+    let cancelled = answering("ignored", ID_CANCEL)?
+    assert tinydictate.platform.Shell.prompt("Add Term", "Term:", "old").is_none()
+    assert std.sys.Thread.join(move cancelled)
+    let yes = answering("", ID_OK)?
+    assert tinydictate.platform.Shell.confirm("Delete", "Delete the term?")
+    assert std.sys.Thread.join(move yes)
+    let no = answering("", ID_CANCEL)?
+    assert !tinydictate.platform.Shell.confirm("Delete", "Delete the term?")
+    assert std.sys.Thread.join(move no)
+}
+
+test "the program's folder, with spaces in it" {
+    assert folder_of("C:\\Users\\Ann Lee\\BloodFlow\\BloodFlow.exe") == "C:/Users/Ann Lee/BloodFlow"
+}

@@ -1,0 +1,19 @@
+# kind, what is said, what must be typed (|| between several), what must not
+word	I opened BloodFlow this morning and it works.	BloodFlow	
+word	Please ask Elkermini about the invoice.	Elkermini	
+word	My name is Elkermini, and I live in Lisbon.	Elkermini	
+word	We post the videos with Mustiz every day.	Mustiz	
+word	The new Caliper release is out.	Caliper	
+word	My iPhone is on the table next to the lamp.	iPhone	
+word	The server runs on Node JS and Supabase.	Node.js||Supabase	
+word	Open T3 Code and start a new thread.	T3 Code	
+word	Um, I think, uh, BloodFlow needs a new icon.	BloodFlow	Um||uh,
+word	Send it to Elkermini. No, I mean send it to Mustiz.	Mustiz	
+plain	The blood does not flow in the cold.	blood	BloodFlow
+plain	The clipper left the harbor and the rest is easy.	clipper	Caliper||Mustiz
+plain	The musty eyes of the old statue looked at us.	musty	Mustiz
+replacement	Please send the parcel to my office address before Friday.	12 Harbour Street, Leeds	office address
+replacement	Um, the, the office address has changed, uh, last week.	12 Harbour Street, Leeds	office address
+snippet	Thank you for your help. My sign off.	Best regards, Sam	sign off
+snippet	You can join here, insert meeting link, tomorrow at nine.	https://example.com/Meet	meeting link
+snippet	Um, so, uh, join us with insert meeting link, please.	https://example.com/Meet	meeting link

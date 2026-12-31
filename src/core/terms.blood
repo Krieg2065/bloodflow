@@ -1,0 +1,60 @@
+/// Tidying what the user typed as a term, and the text helpers behind it.
+namespace tinydictate.core
+
+/// The term with its whitespace collapsed, or `Invalid`.
+priv fn clean_term(input: str) -> str fails { VocabularyError } {
+    let text = std.text.join(split_words(input), " ")
+    if text.is_empty() || std.text.grapheme_count(text) > MAX_TERM_CHARS { fail .Invalid }
+    let has_content = false
+    for ch in text.chars() {
+        let c: u32 = ch
+        if is_control(c) { fail .Invalid }
+        if is_letter_or_digit(c) { has_content = true }
+    }
+    if !has_content { fail .Invalid }
+    text
+}
+
+/// Control and invisible formatting characters.
+priv fn is_control(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7F && c <= 0x9F) || c == 0xAD || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF
+}
+
+priv fn split_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.scalar_at(text, at)
+        let next = at + char_bytes(c)
+        if is_space(c) {
+            if at > from { words.push(text[from..at].clone()) }
+            from = next
+        }
+        at = next
+    }
+    if at > from { words.push(text[from..at].clone()) }
+    words
+}
+
+priv fn trim_punctuation(word: str) -> str {
+    let from: u64 = 0
+    let to = word.len()
+    while from < to && is_edge(word.byte(from)) { from += 1 }
+    while to > from && is_edge(word.byte(to - 1)) { to -= 1 }
+    word[from..to].clone()
+}
+
+priv fn is_edge(b: u8) -> bool {
+    match b {
+        '.' | ',' | ':' | ';' | '!' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '"' => true,
+        _ => false,
+    }
+}
+
+priv fn lower_text(s: str) -> str {
+    let b = std.text.Builder.with_capacity(s.len())
+    for c in s.chars() { b.push_char(std.text.lower_char(c)) }
+    b.finish()
+}

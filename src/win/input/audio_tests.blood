@@ -1,0 +1,96 @@
+namespace tinydictate.win.input
+
+priv fn tone(hz: f64, rate: u32, n: u64) -> Vec<f32> {
+    [std.f64.sin(2.0 * 3.141592653589793 * hz * i.to_f64() / rate.to_f64()).to_f32() for i in 0..n]
+}
+
+priv fn convert(rate: u32, input: [f32], chunk: u64) -> Vec<f32> {
+    let r = tinydictate.core.Resampler.new(rate)
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    while at < input.len() {
+        let end = std.num.min(at + chunk, input.len())
+        r.push(input[at..end], mut out)
+        at = end
+    }
+    r.finish(mut out)
+    out
+}
+
+/// RMS over the middle, clear of the edges where the signal starts and stops.
+priv fn level(xs: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    let from = xs.len() / 4
+    let to = xs.len() * 3 / 4
+    for i in from..to { sum += xs[i].to_f64() * xs[i].to_f64() }
+    std.f64.sqrt(sum / (to - from).to_f64())
+}
+
+test "one second in is one second out" {
+    for rate in [48000u32, 44100u32, 32000u32, 16000u32, 8000u32] {
+        let input: Vec<f32> = Vec.filled(rate.to_u64(), 0.5)
+        let n = convert(rate, input, 960).len()
+        assert n >= 15999 && n <= 16001
+    }
+}
+
+test "speech frequencies keep their level" {
+    for rate in [48000u32, 44100u32] {
+        for hz in [100.0f64, 1000.0, 4000.0, 6800.0] {
+            let l = level(convert(rate, tone(hz, rate, rate.to_u64() / 2), 960))
+            assert std.f64.abs(l - 0.70710678) < 0.005
+        }
+    }
+}
+
+test "sound above 8 kHz is removed, not folded into speech" {
+    for rate in [48000u32, 44100u32] {
+        for hz in [8300.0f64, 10000.0, 15000.0, 20000.0] {
+            // 70 dB below the tone that went in.
+            assert level(convert(rate, tone(hz, rate, rate.to_u64() / 2), 960)) < 0.00025
+        }
+    }
+}
+
+test "the converted wave lines up in time with the original" {
+    let out = convert(48000, tone(440.0, 48000, 24000), 960)
+    let want = tone(440.0, 16000, 8000)
+    for i in 200u64..7800 { assert std.f32.abs(out[i] - want[i]) < 0.002 }
+}
+
+test "chunk sizes do not change the result" {
+    let input = tone(700.0, 44100, 9000)
+    let whole = convert(44100, input, 9000)
+    assert convert(44100, input, 1) == whole
+    assert convert(44100, input, 441) == whole
+}
+
+test "a steady level stays steady" {
+    let input: Vec<f32> = Vec.filled(20000, 0.25)
+    let out = convert(44100, input, 882)
+    for i in 500u64..6500 { assert std.f32.abs(out[i] - 0.25) < 0.00001 }
+}
+
+test "stereo becomes mono" {
+    assert to_mono([16384, 0, -32768, -32768, 100], 2) == [0.25, -1.0]
+    assert to_mono([-16384], 1) == [-0.5]
+    assert to_mono([1, 2], 0).len() == 0
+}
+
+test "device names" {
+    assert endpoint_guid("{0.0.1.00000000}.{8f3d-1}") == "{8f3d-1}"
+    assert endpoint_guid("odd") == "odd"
+    assert join_name("Microphone", "Realtek(R) Audio") == "Microphone (Realtek(R) Audio)"
+    assert join_name("@%SystemRoot%\\x.dll,-1", "Realtek") == ""
+    assert join_name("", "Realtek") == ""
+}
+
+test "one switched-off privacy setting is enough" {
+    assert any_denied(["Allow", "Deny", ""])
+    assert !any_denied(["Allow", "Allow", ""])
+    assert !any_denied(["", "", ""])
+}
+
+test "a failure crosses from the sound thread with its code" {
+    for code in [-2_004_287_484i64, -1, 0, 1, 2_147_483_647, -2_147_483_648] { assert code_of(packed(code)) == code }
+}

@@ -1,0 +1,142 @@
+/// Meetings in which the language may change: each voice is cut into turns at its pauses, and for every turn the
+/// detector is asked first. A turn is recognised as a whole, so its text comes when it is over.
+namespace tinydictate.core
+
+/// This much quiet ends a turn.
+const TURN_PAUSE: u64 = 12_800
+/// Quiet kept in front of a turn, so that a soft beginning is not cut off.
+const TURN_LEAD: u64 = 4_800
+/// A longer turn is cut at its quietest place in the last 5 s.
+const TURN_LIMIT: u64 = 400_000
+const CUT_WITHIN: u64 = 80_000
+const CUT_PIECE: u64 = 1_600
+
+struct Turns {
+    voice: Voice
+    /// The language of the last turn.
+    lang: str
+    pack: str
+    /// The turn so far, and how many samples came before it.
+    sound: Vec<f32> = []
+    before: i64 = 0
+    /// Whether anything in it was louder than `QUIET`, and how long it has been quiet since.
+    loud: bool = false
+    quiet: u64 = 0
+}
+
+fn Turns.new(voice: Voice, d: Dictation) -> Turns { Turns { voice, lang: d.lang.clone(), pack: d.pack.clone() } }
+
+/// Adds sound; returns whether a turn is ready for `take_turn`.
+fn Turns.add(mut t: Turns, samples: [f32]) -> bool {
+    for s in samples { if s > QUIET || s < -QUIET { t.quiet = 0; t.loud = true } else { t.quiet += 1 } }
+    t.sound.append_copy(samples.to_vec())
+    if !t.loud {
+        if t.sound.len() > TURN_LEAD { t.skip(t.sound.len() - TURN_LEAD) }
+        return false
+    }
+    t.quiet >= TURN_PAUSE || t.sound.len() >= TURN_LIMIT
+}
+
+/// The sound of the turn that is over.
+fn Turns.take_turn(mut t: Turns) -> Vec<f32> {
+    let end = if t.quiet >= TURN_PAUSE || t.sound.len() < TURN_LIMIT { t.sound.len() } else { quietest(t.sound) }
+    let turn = t.sound.slice(0, end)
+    t.skip(end)
+    t.loud = t.sound.len() > 0
+    turn
+}
+
+fn Turns.skip(mut t: Turns, count: u64) {
+    t.sound = t.sound.slice(count, t.sound.len())
+    t.before += count.to_i64()
+}
+
+/// The middle of the quietest tenth of a second near the end.
+priv fn quietest(sound: [f32]) -> u64 {
+    let at = sound.len() - std.num.min(CUT_WITHIN, sound.len())
+    let best = sound.len()
+    let least: f32 = 1.0e9
+    while at + CUT_PIECE <= sound.len() {
+        let sum: f32 = 0.0
+        for s in sound[at..at + CUT_PIECE] { sum += if s < 0.0 { -s } else { s } }
+        if sum < least {
+            least = sum
+            best = at + CUT_PIECE / 2
+        }
+        at += CUT_PIECE
+    }
+    best
+}
+
+priv fn hear_turns(w: Worker, mut b: Bench, generation: u64, d: Dictation) -> Option<Command> needs { tinydictate.asr.Engine } {
+    let near = Turns.new(.Me, d)
+    let far = Turns.new(.Others, d)
+    loop {
+        let trouble = match move next_meeting_step(w, generation) {
+            .Stop(command) => return move command,
+            .Sound(voice, samples) => {
+                if voice == .Others {
+                    hear_voice(w, mut b, generation, d, mut far, samples)
+                } else {
+                    near.voice = voice
+                    hear_voice(w, mut b, generation, d, mut near, samples)
+                }
+            }
+            .Finish => {
+                let first = take_down(w, mut b, generation, d, mut near)
+                let second = take_down(w, mut b, generation, d, mut far)
+                if first == "" && second == "" { report(w, generation, .MeetingOver) }
+                if first != "" { first } else if second != "" { second } else { return .None }
+            }
+        }
+        if trouble != "" {
+            report(w, generation, .Failed(trouble))
+            return .None
+        }
+    }
+}
+
+/// Returns why recognition is over, or "".
+priv fn hear_voice(w: Worker, mut b: Bench, generation: u64, d: Dictation, mut t: Turns, samples: [f32]) -> str needs { tinydictate.asr.Engine } {
+    let trouble = if t.add(samples) { take_down(w, mut b, generation, d, mut t) } else { "" }
+    report(w, generation, .Taken { voice: t.voice, ms: (t.before + t.sound.len().to_i64()) / PER_MS })
+    trouble
+}
+
+/// Finds the turn's language and reports its lines.
+priv fn take_down(w: Worker, mut b: Bench, generation: u64, d: Dictation, mut t: Turns) -> str needs { tinydictate.asr.Engine } {
+    let before = t.before
+    let loud = t.loud
+    let sound = t.take_turn()
+    if !loud || sound.len() <= MIN_SAMPLES { return "" }
+    if b.detector is .Some(ear) {
+        let speech = ear.speech(sound)
+        if speech.len() == 0 { return "" }
+        let verdict = if speech.len() < FEWEST_SPEECH { Verdict.Unsure } else { judge(ear.weigh(speech, codes_of(d.among)), d.among, t.lang) }
+        if verdict is .Other(i) {
+            t.lang = d.among[i].lang.clone()
+            t.pack = d.among[i].pack.clone()
+        }
+    }
+    match (try take_text(w, mut b, sound, mut t, d.hints)) {
+        .Ok(pieces) => {
+            let lines = meeting_lines(pieces, t.voice, before / PER_MS, t.lang)
+            if lines.len() > 0 { report(w, generation, .Heard(move lines)) }
+            ""
+        }
+        .Err(e) => e.what.clone()
+    }
+}
+
+/// A pack that can't be opened costs its language, not the meeting: the turn is taken down in the first one.
+priv fn take_text(w: Worker, mut b: Bench, sound: [f32], mut t: Turns, hints: tinydictate.asr.Hints) -> Vec<str>
+    needs { tinydictate.asr.Engine } fails { tinydictate.asr.AsrError }
+{
+    if (try b.rack.fetch(w.config, t.pack)) is .Err(e) {
+        report(w, 0, .Refused { pack: t.pack.clone(), why: e.what.clone() })
+        t.pack = ""
+        b.rack.fetch(w.config, "")?
+        t.lang = b.rack.in_use().languages()[0].clone()
+    }
+    b.rack.in_use().transcribe(sound, t.lang, hints)?
+}

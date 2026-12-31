@@ -1,0 +1,43 @@
+/// What the native layer's status codes mean, in words for the user.
+/// The codes are listed in native/td_mac.h.
+namespace tinydictate.mac
+
+pub const OK: i32 = 0
+pub const FAILED: i32 = -1
+pub const NEEDS_PERMISSION: i32 = -2
+pub const MIC_PENDING: i32 = -3
+pub const MIC_DENIED: i32 = -4
+pub const MIC_NO_BUNDLE: i32 = -5
+pub const MIC_STALLED: i32 = -6
+pub const MIC_OVERRUN: i32 = -7
+pub const NOT_OPEN: i32 = -8
+pub const NEEDS_APPROVAL: i32 = -9
+pub const SOUND_NO_BUNDLE: i32 = -10
+/// Not from the native layer: a Mac layer was called on another system.
+pub const WRONG_SYSTEM: i32 = -100
+
+/// `action` completes "could not ..." for failures without a message of their own. `detail` is the
+/// system's error number when there is one; the error then carries it instead of `status`.
+pub fn status_error(status: i32, action: str, detail: i64) -> tinydictate.platform.PlatformError {
+    tinydictate.platform.PlatformError {
+        what: status_text(status, action)
+        code: if detail != 0 { detail } else { status.to_i64() }
+        needs_permission: status == MIC_PENDING || status == MIC_DENIED
+    }
+}
+
+priv fn status_text(status: i32, action: str) -> str {
+    match status {
+        NEEDS_PERMISSION => "Allow BloodFlow in System Settings > Privacy & Security > Accessibility (System & App Protection Override on macOS 27.3 or later). It starts by itself once allowed."
+        MIC_PENDING => "macOS is asking whether BloodFlow may use the microphone. Choose Allow, then try again."
+        MIC_DENIED => "Allow BloodFlow in System Settings > Privacy & Security > Microphone."
+        MIC_NO_BUNDLE => "The microphone needs the packaged app: open BloodFlow.app instead of the bare program."
+        MIC_STALLED => "The microphone stopped sending sound."
+        MIC_OVERRUN => "The recording is too long."
+        SOUND_NO_BUNDLE => "Recording the computer's sound needs the packaged app: open BloodFlow.app instead of the bare program."
+        NOT_OPEN => "The microphone is not open."
+        NEEDS_APPROVAL => "Turn on BloodFlow in System Settings > General > Login Items."
+        WRONG_SYSTEM => "This part of BloodFlow only works on macOS."
+        _ => "BloodFlow could not $action."
+    }
+}

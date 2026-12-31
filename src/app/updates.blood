@@ -1,0 +1,262 @@
+/// New versions of the program: looks for one, loads it, has it checked, and puts it in place when nobody is using
+/// BloodFlow. A step each turn, and nothing here ever waits.
+namespace tinydictate.app
+
+/// Starting comes first.
+const FIRST_NS: u64 = 30_000_000_000
+const EVERY_NS: u64 = 43_200_000_000_000
+const AFTER_TROUBLE_NS: u64 = 3_600_000_000_000
+/// Nobody has touched the computer for so long.
+const AWAY_MS: u64 = 300_000
+/// So often a version is tried without being asked.
+const MOST_TRIES: u32 = 3
+const STATE_FILE: str = "update.json"
+const WEB_PAGE: str = "https://github.com/Krieg2065/bloodflow/releases"
+
+pub struct Updates {
+    step: tinydictate.flow.UpdateStep = tinydictate.flow.UpdateStep.Rest
+    offer: Option<tinydictate.update.Offer> = .None
+    /// The request for the release data, and then the download.
+    web: u64 = 0
+    load: u64 = 0
+    got: u64 = 0
+    /// The user asked, so it does not mind a metered connection, earlier failures or the switch.
+    by_hand: bool = false
+    /// The answer was that there is nothing newer.
+    newest: bool = false
+    problem: str = ""
+    /// When to look next; 0 before the first turn.
+    next_ns: u64 = 0
+    /// What the window and the menu ask for.
+    look: bool = false
+    restart: bool = false
+    /// The version tried last, and how often.
+    tried: str = ""
+    tries: u32 = 0
+}
+
+@derive(std.Json)
+struct TriedFile { version: str, tries: u32 }
+
+priv fn App.updates_dir(a: App) -> str { std.path.join(a.dir, "updates") }
+
+priv fn App.update_path(a: App, o: tinydictate.update.Offer) -> str {
+    std.path.join(a.updates_dir(), "${o.sha256[..16]}.${if std.os.target() is .Windows { "exe" } else { "zip" }}")
+}
+
+/// At the start: true when this is the new version's first time.
+pub fn App.after_update(mut a: App) -> bool needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell } {
+    let path = std.path.join(a.dir, STATE_FILE)
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? return false
+    let tried = (try std.json.decode<TriedFile>(text)).ok() ?? TriedFile { version: "", tries: 0 }
+    a.updates.tried = tried.version.clone()
+    a.updates.tries = tried.tries
+    let stand = tinydictate.update.compare(tried.version, tinydictate.update.VERSION)
+    // Still ahead: it did not work, or not yet.
+    if stand == .Some(.Newer) { return false }
+    a.updates.tried = ""
+    a.updates.tries = 0
+    a.remove_file(path)
+    if stand != .Some(.Same) { return false }
+    tinydictate.platform.Shell.notify("BloodFlow is up to date", "This is now version ${tinydictate.update.VERSION}.")
+    true
+}
+
+/// Written before each try, so that a version that never works is not tried for ever.
+priv fn App.count_try(mut a: App, version: str) needs { std.sys.Fs, std.sys.Clock } {
+    a.updates.tries = if a.updates.tried == version { a.updates.tries + 1 } else { 1 }
+    a.updates.tried = version.clone()
+    let text = std.json.encode(TriedFile { version: version.clone(), tries: a.updates.tries })
+    if (try std.sys.Fs.write(std.path.join(a.dir, STATE_FILE), std.bytes.of_str(text))).is_err() { a.log(.SystemError { area: .Update, code: 0 }) }
+}
+
+pub fn App.update_status(a: App) -> tinydictate.flow.UpdateStatus {
+    let u = a.updates
+    let (next, total) = if u.offer is .Some(o) { (o.version.clone(), o.bytes) } else { ("", 0u64) }
+    tinydictate.flow.UpdateStatus { version: tinydictate.update.VERSION.clone(), step: u.step, next, got: u.got, total, newest: u.newest, problem: u.problem.clone() }
+}
+
+/// Changes when there is something new to draw.
+priv fn App.update_mark(a: App) -> str { "${a.updates.step} ${a.updates.got / 1_000_000} ${a.updates.newest} ${a.updates.problem}" }
+
+/// Something is going on that a restart would cut off.
+pub fn App.is_engaged(a: App) -> bool {
+    a.busy() || a.phase == Phase.Meeting || a.meeting is .Some(_) || a.meeting_wish is .Some(_) || a.job is .Some(_)
+        || a.insert is .Some(_) || a.undo is .Some(_) || a.summing is .Some(_) || a.ai_test != 0 || a.clean.fetch is .Some(_)
+        || a.library.stock.is_busy() || !(a.finished.is_empty() && a.term_edits.is_empty() && a.meeting_news.is_empty() && a.fetches.is_empty())
+}
+
+pub fn App.update_turn(mut a: App, mut flow: tinydictate.flow.Flow)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Web, tinydictate.platform.Downloads, tinydictate.platform.Updater }
+{
+    let before = a.update_mark()
+    let now = std.perf.now_ns()
+    if a.updates.next_ns == 0 { a.updates.next_ns = now + FIRST_NS }
+    let look = std.mem.replace(mut a.updates.look, false)
+    let restart = std.mem.replace(mut a.updates.restart, false)
+    if look { a.updates.by_hand = true }
+    if !a.settings.check_updates && !a.updates.by_hand && a.updates.step != .Ready { a.stop_updating() }
+    match a.updates.step {
+        .Rest => if look || (a.settings.check_updates && now >= a.updates.next_ns && a.phase != Phase.Loading && !a.busy()) { a.ask_for_update() }
+        .Asking => a.watch_asking()
+        .Loading => a.watch_loading()
+        .Checking => a.watch_checking()
+        .Ready => {
+            if restart && a.is_engaged() {
+                flow.tell("Finish the dictation or recording first.")
+            } else if restart || a.may_replace_now() { a.install_update(true) }
+        }
+    }
+    if a.update_mark() != before { flow.stale = true }
+}
+
+/// Nobody is there, and nothing is going on.
+priv fn App.may_replace_now(a: App) -> bool needs { tinydictate.platform.Updater } {
+    a.settings.check_updates && !a.quit && !a.window && a.phase != Phase.Loading && !a.is_engaged() && tinydictate.platform.Updater.idle_ms() >= AWAY_MS
+}
+
+priv fn App.stop_updating(mut a: App) needs { tinydictate.platform.Web, tinydictate.platform.Downloads } {
+    match a.updates.step {
+        .Asking => tinydictate.platform.Web.cancel(a.updates.web)
+        // What has arrived stays, in case they come back.
+        .Loading => tinydictate.platform.Downloads.cancel(a.updates.load)
+        // It ends by itself.
+        _ => return
+    }
+    a.rest("", AFTER_TROUBLE_NS)
+}
+
+/// Nothing more to do for now. `why` is what went wrong, or "".
+priv fn App.rest(mut a: App, why: str, wait_ns: u64) {
+    a.updates.step = .Rest
+    a.updates.offer = .None
+    a.updates.got = 0
+    a.updates.by_hand = false
+    a.updates.problem = why.clone()
+    a.updates.next_ns = std.perf.now_ns() + wait_ns
+}
+
+priv fn App.ask_for_update(mut a: App) needs { tinydictate.platform.Web } {
+    a.updates.problem = ""
+    a.updates.newest = false
+    a.updates.web = tinydictate.platform.Web.start(tinydictate.platform.WebRequest {
+        url: tinydictate.update.FEED.clone(), method: "GET", timeout_ms: 30_000, max_bytes: tinydictate.update.MAX_FEED_BYTES,
+    })
+    a.updates.step = .Asking
+}
+
+priv fn App.watch_asking(mut a: App)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Web, tinydictate.platform.Downloads, tinydictate.platform.Updater }
+{
+    let .Some(reply) = tinydictate.platform.Web.poll(a.updates.web) else { return }
+    if reply.problem != .None || reply.status != 200 {
+        let why = if reply.problem != .None { tinydictate.platform.web_problem_text(reply.problem) }
+            else if reply.status == 404 { "No release data is out there yet." }
+            else { "The server answered with error ${reply.status}." }
+        a.rest("BloodFlow could not look for updates. $why", AFTER_TROUBLE_NS)
+        return
+    }
+    let here = tinydictate.update.Here { version: tinydictate.update.VERSION.clone(), platform: tinydictate.platform.Updater.platform(), system: tinydictate.platform.Updater.system() }
+    match tinydictate.update.read_feed(reply.body, here, { text, signature => is_signed(text, signature) }) {
+        .Newest => {
+            a.tidy_updates("")
+            a.rest("", EVERY_NS)
+            a.updates.newest = true
+        }
+        .TooNew { version, needs } => a.rest("BloodFlow $version is out, but it needs ${system_name()} $needs or newer.", EVERY_NS)
+        .Refused(why) => {
+            a.log(.SystemError { area: .Update, code: 1 })
+            a.rest(why, AFTER_TROUBLE_NS)
+        }
+        .Offer(offer) => a.load_update(offer)
+    }
+}
+
+priv fn system_name() -> str { if std.os.target() is .Windows { "Windows" } else { "macOS" } }
+
+/// By one of the keys this program was built with.
+priv fn is_signed(text: str, signature: [u8]) -> bool needs { tinydictate.platform.Updater } {
+    for key in tinydictate.update.KEYS {
+        let .Some(bytes) = (try std.enc.base64_decode_vec(std.bytes.of_str(key), .Standard)).ok() else { continue }
+        if tinydictate.platform.Updater.signed(text, signature, bytes) { return true }
+    }
+    false
+}
+
+priv fn App.load_update(mut a: App, offer: tinydictate.update.Offer)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Downloads, tinydictate.platform.Updater }
+{
+    let hindrance = tinydictate.platform.Updater.hindrance()
+    if hindrance != "" { a.rest("BloodFlow ${offer.version} is out. $hindrance", EVERY_NS); return }
+    if a.updates.by_hand { a.updates.tries = 0 }
+    if a.updates.tried == offer.version && a.updates.tries >= MOST_TRIES {
+        a.rest("BloodFlow ${offer.version} is out, but could not be installed. You can get it from $WEB_PAGE.", EVERY_NS)
+        return
+    }
+    if (try std.sys.Fs.make_dir_all(a.updates_dir())).is_err() { a.rest("The folder for updates could not be made.", AFTER_TROUBLE_NS); return }
+    let path = a.update_path(offer)
+    a.tidy_updates(path)
+    // The packed file, and it again unpacked.
+    let free = tinydictate.platform.Downloads.free_space(a.updates_dir())
+    let needs = offer.bytes * 4
+    if free != 0 && free < needs { a.rest("There is not enough free space for the update: ${tinydictate.clean.size_text(needs)} are needed.", AFTER_TROUBLE_NS); return }
+    a.updates.offer = .Some(offer.clone())
+    // Complete from an earlier try.
+    if file_bytes(path) == offer.bytes { a.check_update(offer); return }
+    a.updates.load = tinydictate.platform.Downloads.resume(offer.url, path, offer.bytes, !a.updates.by_hand)
+    a.updates.step = .Loading
+}
+
+/// Removes the files of other versions.
+priv fn App.tidy_updates(a: App, keep: str) needs { std.sys.Fs, std.sys.Clock } {
+    for f in (try std.sys.Fs.list(a.updates_dir())).ok() ?? [] {
+        let path = std.path.join(a.updates_dir(), f.name)
+        if path != keep && (f.name.ends_with(".zip") || f.name.ends_with(".exe")) { a.remove_file(path) }
+    }
+}
+
+priv fn App.watch_loading(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Downloads, tinydictate.platform.Updater } {
+    let .Some(offer) = a.updates.offer.clone() else { a.rest("", AFTER_TROUBLE_NS); return }
+    let now = tinydictate.platform.Downloads.poll(a.updates.load) ?? tinydictate.platform.Download { done: true, problem: .Failed }
+    a.updates.got = now.got
+    if !now.done { return }
+    if now.problem == .None && now.got == offer.bytes { a.check_update(offer); return }
+    if now.problem == .TooLarge { a.remove_file(a.update_path(offer)) }
+    let quiet = now.problem == .Offline && !a.updates.by_hand
+    a.rest(if quiet { "" } else { "The update could not be downloaded. BloodFlow tries again later." }, AFTER_TROUBLE_NS)
+}
+
+priv fn App.check_update(mut a: App, offer: tinydictate.update.Offer) needs { tinydictate.platform.Updater } {
+    tinydictate.platform.Updater.prepare(tinydictate.platform.NewProgram {
+        file: a.update_path(offer), bytes: offer.bytes, sha256: offer.sha256.clone(), version: offer.version.clone(), new_signer: offer.new_signer,
+    })
+    a.updates.step = .Checking
+}
+
+priv fn App.watch_checking(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Updater } {
+    let .Some(why) = tinydictate.platform.Updater.prepared() else { return }
+    let .Some(offer) = a.updates.offer.clone() else { a.rest("", AFTER_TROUBLE_NS); return }
+    if why == "" { a.updates.step = .Ready; return }
+    a.log(.SystemError { area: .Update, code: 2 })
+    a.count_try(offer.version)
+    a.remove_file(a.update_path(offer))
+    a.rest("The update was not installed. $why", AFTER_TROUBLE_NS)
+}
+
+/// The new program takes this one's place, and this one ends.
+priv fn App.install_update(mut a: App, start: bool) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Updater } {
+    let .Some(offer) = a.updates.offer.clone() else { return }
+    a.count_try(offer.version)
+    if tinydictate.platform.Updater.install(start, a.window) {
+        a.updates.step = .Rest
+        a.quit = true
+    } else if start {
+        a.log(.SystemError { area: .Update, code: 3 })
+        a.rest("The update could not be put in place. BloodFlow tries again later.", AFTER_TROUBLE_NS)
+    }
+}
+
+/// The user quits: a good moment, where the system allows it without starting anything.
+pub fn App.update_on_quit(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Updater } {
+    if a.updates.step == .Ready && std.os.target() is .MacOs { a.install_update(false) }
+}

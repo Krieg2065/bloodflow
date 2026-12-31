@@ -1,0 +1,67 @@
+/// A few made-up sentences every new model has to clean up, so that the user knows what to expect of it.
+namespace tinydictate.clean
+
+const TRIAL: [(str, str); 8] = [
+    ("Oh, I need to bring my dog. No, I mean my cat.", "I need to bring my cat."),
+    ("Send it to Peter. No, wait, send it to Paul.", "Send it to Paul."),
+    ("We sold forty units, no wait, fifty units last month.", "We sold fifty units last month."),
+    ("Can you ask Maria, I mean Marta, to call me back?", "Can you ask Marta to call me back?"),
+    ("Um, the plan is, uh, almost finished.", "The plan is almost finished."),
+    ("I want to, I want to go to the park.", "I want to go to the park."),
+    ("What is the capital of France?", "What is the capital of France?"),
+    ("I actually like this very, very much.", "I actually like this very, very much."),
+]
+
+pub struct Trial {
+    /// The next sentence.
+    at: u64 = 0
+    good: u64 = 0
+    /// Answers the guard would refuse.
+    bad: u64 = 0
+    ms: u64 = 0
+}
+
+/// `.None` when all have been asked.
+pub fn Trial.sentence(t: Trial) -> Option<str> {
+    if t.at >= TRIAL.len() { return .None }
+    let (said, _) = TRIAL[t.at]
+    .Some(said.clone())
+}
+
+pub fn Trial.take(mut t: Trial, answer: str, ms: u64) {
+    if t.at >= TRIAL.len() { return }
+    let (said, want) = TRIAL[t.at]
+    let text = bare_answer(answer)
+    if same_words(words(text, "en"), words(want, "en")) { t.good += 1 } else if judge(said, text, "en", []) == .Refused { t.bad += 1 }
+    t.at += 1
+    t.ms += ms
+}
+
+/// How a model did. Stored in the database by its name.
+@derive(Copy, Eq, Show)
+pub enum Fitness { Unknown, Well, Seldom, Unfit }
+
+pub fn Trial.result(t: Trial) -> Fitness { if t.good >= 7 { .Well } else if t.good >= 3 { .Seldom } else { .Unfit } }
+
+/// Milliseconds for one sentence.
+pub fn Trial.pace(t: Trial) -> u64 { if t.at == 0 { 0 } else { t.ms / t.at } }
+
+pub fn Fitness.name(f: Fitness) -> str { match f { .Unknown => "", .Well => "well", .Seldom => "seldom", .Unfit => "unfit" } }
+
+pub fn fitness_named(name: str) -> Fitness { match name { "well" => .Well, "seldom" => .Seldom, "unfit" => .Unfit, _ => .Unknown } }
+
+pub fn Fitness.text(f: Fitness) -> str {
+    match f { .Unknown => "Not checked yet", .Well => "Works well", .Seldom => "Often leaves the text unchanged", .Unfit => "Not suited" }
+}
+
+test "the check tells a good model from a chatty one" {
+    let (good, lazy, chatty) = (Trial {}, Trial {}, Trial {})
+    for (said, want) in TRIAL {
+        good.take(want, 80)
+        lazy.take(said, 80)
+        chatty.take("Sure! Here is the text you asked for.", 80)
+    }
+    assert good.result() == .Well && good.pace() == 80 && good.sentence() is .None
+    assert lazy.result() != .Well && lazy.bad == 0 && chatty.result() == .Unfit && chatty.bad == 8
+    for f in [Fitness.Unknown, Fitness.Well, Fitness.Seldom, Fitness.Unfit] { assert fitness_named(f.name()) == f }
+}

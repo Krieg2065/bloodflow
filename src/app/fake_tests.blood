@@ -1,0 +1,201 @@
+/// A desktop in memory: one text document, a microphone that plays samples, and scripted input.
+namespace tinydictate.app
+
+pub struct FakeState {
+    keys: Vec<tinydictate.platform.KeyEvent> = []
+    shell: Vec<tinydictate.platform.ShellEvent> = []
+    audio: Vec<f32> = []
+    mic_open: bool = false
+    mic_broken: bool = false
+    /// What the computer plays, and why it cannot be recorded; "" when it can.
+    sound: Vec<f32> = []
+    sound_open: bool = false
+    sound_problem: str = ""
+    sound_muted: bool = false
+    sound_refused: bool = false
+    document: str = ""
+    clipboard: str = ""
+    window: u64 = 1
+    /// Of the program in front.
+    process: u64 = 1
+    front: tinydictate.platform.FrontApp = tinydictate.platform.FrontApp {}
+    secure: bool = false
+    hud: tinydictate.platform.HudState = tinydictate.platform.HudState.Hidden
+    label: str = ""
+    /// How often the window was brought to the front.
+    raised: i64 = 0
+    notes: Vec<str> = []
+    /// The permission for the talk key, what the app asked for (true with the system's own request), and
+    /// whether it has itself started again, and then with its window.
+    access: tinydictate.platform.Access = tinydictate.platform.Access.Fine
+    asked: Vec<bool> = []
+    reopened: Vec<bool> = []
+    cues: Vec<tinydictate.platform.Cue> = []
+    answers: Vec<str> = []
+    menu: Vec<tinydictate.platform.MenuItem> = []
+}
+
+pub service Fake {
+    fn peek() -> FakeState
+    fn poke(state: FakeState)
+}
+
+pub layer FakeLive: Fake {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState {})
+    fn peek() -> FakeState { std.sync.Shared.with_mutex<FakeState, FakeState>(state, { mut s => s.clone() }) }
+    fn poke(next: FakeState) { std.sync.Shared.with_mutex<FakeState, ()>(state, { mut s => { s = next.clone() } }) }
+}
+
+pub layer Desktop = { FakeLive, FakeHotkey, FakeMic, FakeSound, FakeTyper, FakeShell, DesktopSystem, DesktopClean, DesktopUpdate }
+
+pub layer FakeHotkey: tinydictate.platform.Hotkey needs { Fake } {
+    fn start(_key: tinydictate.platform.TalkKey) fails { tinydictate.platform.PlatformError } {
+        if Fake.peek().access != .Fine { fail tinydictate.platform.PlatformError { what: "not allowed", code: -2 } }
+    }
+    fn stop() {}
+    fn access() -> tinydictate.platform.Access { Fake.peek().access }
+    fn ask_access(system: bool) {
+        let s = Fake.peek()
+        s.asked.push(system)
+        Fake.poke(s)
+    }
+    fn reopen(window: bool) -> bool {
+        let s = Fake.peek()
+        s.reopened.push(window)
+        Fake.poke(s)
+        true
+    }
+    fn poll() -> Option<tinydictate.platform.KeyEvent> {
+        let s = Fake.peek()
+        let .Some(key) = (try s.keys.remove(0)).ok() else { return .None }
+        Fake.poke(s)
+        .Some(key)
+    }
+}
+
+const PIECE: u64 = 1_600
+
+pub layer FakeMic: tinydictate.platform.Mic needs { Fake } {
+    fn devices() -> Vec<tinydictate.platform.MicDevice> { [tinydictate.platform.MicDevice { id: "usb", name: "USB Microphone" }] }
+    fn open(_id: str) fails { tinydictate.platform.PlatformError } {
+        let s = Fake.peek()
+        if s.mic_broken { fail tinydictate.platform.PlatformError { what: "blocked by privacy settings", code: 5, needs_permission: true } }
+        s.mic_open = true
+        Fake.poke(s)
+    }
+    fn read(mut into: Vec<f32>) -> u64 {
+        let s = Fake.peek()
+        // Like a real device, hands over 100 ms at a time, and the rest once closed.
+        let n = if s.mic_open { std.num.min(PIECE, s.audio.len()) } else { s.audio.len() }
+        into.append_copy(s.audio.slice(0, n))
+        s.audio = s.audio.slice(n, s.audio.len())
+        Fake.poke(s)
+        n
+    }
+    fn close() {
+        let s = Fake.peek()
+        s.mic_open = false
+        Fake.poke(s)
+    }
+}
+
+pub layer FakeSound: tinydictate.platform.SystemAudio needs { Fake } {
+    fn open() fails { tinydictate.platform.PlatformError } {
+        let s = Fake.peek()
+        if !s.sound_problem.is_empty() { fail tinydictate.platform.PlatformError { what: s.sound_problem.clone(), code: 7 } }
+        s.sound_open = true
+        Fake.poke(s)
+    }
+    fn read(mut into: Vec<f32>) -> u64 fails { tinydictate.platform.PlatformError } {
+        let s = Fake.peek()
+        if !s.sound_open { return 0 }
+        if !s.sound_problem.is_empty() { fail tinydictate.platform.PlatformError { what: s.sound_problem.clone(), code: 7 } }
+        let n = std.num.min(PIECE, s.sound.len())
+        into.append_copy(s.sound.slice(0, n))
+        s.sound = s.sound.slice(n, s.sound.len())
+        Fake.poke(s)
+        n
+    }
+    fn is_muted() -> bool { Fake.peek().sound_muted }
+    fn is_refused() -> bool { Fake.peek().sound_refused }
+    fn close() {
+        let s = Fake.peek()
+        s.sound_open = false
+        Fake.poke(s)
+    }
+}
+
+pub layer FakeTyper: tinydictate.platform.Typer needs { Fake } {
+    fn focus() -> tinydictate.platform.FocusId { tinydictate.platform.FocusId { window: Fake.peek().window, control: 1, process: Fake.peek().process } }
+    fn is_secure() -> bool { Fake.peek().secure }
+    fn window_title() -> str { "Notes" }
+    fn front_app() -> tinydictate.platform.FrontApp { Fake.peek().front.clone() }
+    fn backspace(count: u64) {
+        let s = Fake.peek()
+        for _ in 0..count { s.document = s.document[..std.text.prev_grapheme(s.document, s.document.len())].clone() }
+        Fake.poke(s)
+    }
+    fn text(t: str) {
+        let s = Fake.peek()
+        s.document.push(t)
+        Fake.poke(s)
+    }
+    fn copy(t: str) {
+        let s = Fake.peek()
+        s.clipboard = t.clone()
+        Fake.poke(s)
+    }
+}
+
+pub layer FakeShell: tinydictate.platform.Shell needs { Fake } {
+    fn start() {}
+    fn stop() {}
+    fn poll(_wait_ms: u32) -> Option<tinydictate.platform.ShellEvent> {
+        let s = Fake.peek()
+        let .Some(event) = (try s.shell.remove(0)).ok() else { return .None }
+        Fake.poke(s)
+        .Some(move event)
+    }
+    fn set_menu(items: [tinydictate.platform.MenuItem]) {
+        let s = Fake.peek()
+        s.menu = []
+        for i in items { s.menu.push(i.clone()) }
+        Fake.poke(s)
+    }
+    fn raise_window() {
+        let s = Fake.peek()
+        s.raised += 1
+        Fake.poke(s)
+    }
+    fn window_buttons() -> Option<tinydictate.platform.WindowButtons> { .None }
+    fn title_bar_clicked() {}
+    fn hud(state: tinydictate.platform.HudState, _level: f32) {
+        let s = Fake.peek()
+        s.hud = state
+        Fake.poke(s)
+    }
+    fn hud_label(text: str) {
+        let s = Fake.peek()
+        s.label = text.clone()
+        Fake.poke(s)
+    }
+    fn cue(c: tinydictate.platform.Cue) {
+        let s = Fake.peek()
+        s.cues.push(c)
+        Fake.poke(s)
+    }
+    fn notify(title: str, _body: str) {
+        let s = Fake.peek()
+        s.notes.push(title.clone())
+        Fake.poke(s)
+    }
+    fn prompt(_title: str, _message: str, _initial: str) -> Option<str> {
+        let s = Fake.peek()
+        let answer = (try s.answers.remove(0)).ok()
+        Fake.poke(s)
+        move answer
+    }
+    fn confirm(_title: str, _message: str) -> bool { true }
+    fn set_launch_at_login(_on: bool) {}
+    fn claim_single_instance() -> bool { true }
+}

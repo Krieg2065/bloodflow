@@ -1,0 +1,196 @@
+/// The numbers behind the Insights page. Every one is counted from saved dictations and meetings.
+namespace tinydictate.flow
+
+/// One day of the calendar.
+@derive(Copy, Eq, Show)
+pub struct DayCount { day: i64, words: i64 = 0, dictations: i64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub struct WeekCount { monday: i64, meetings: i64 = 0, ms: i64 = 0 }
+
+@derive(sql.Row, Eq, Show)
+pub struct KindCount { kind: str, words: i64 }
+
+@derive(Eq, Show)
+pub struct WordUse { word: str, uses: i64 }
+
+pub struct Insights {
+    /// Whole weeks from a Monday up to today, thirteen of them and the current one.
+    days: Vec<DayCount> = []
+    streak: i64 = 0
+    longest: i64 = 0
+    dictations: i64 = 0
+    words: i64 = 0
+    words_week: i64 = 0
+    /// The last thirty days, for the speed.
+    recent_words: i64 = 0
+    recent_ms: i64 = 0
+    kinds: Vec<KindCount> = []
+    common: Vec<WordUse> = []
+    meetings: i64 = 0
+    meeting_ms: i64 = 0
+    weeks: Vec<WeekCount> = []
+}
+
+const CALENDAR_WEEKS: i64 = 13
+const MEETING_WEEKS: i64 = 12
+const QUARTER_MS: i64 = 900_000
+/// Below this much speech a speed would be a guess.
+const SPEED_NEEDS_MS: i64 = 60_000
+const COMMON_WORDS: u64 = 8
+/// Words are counted in the newest dictations only, so that opening the page stays quick after years of use.
+const COMMON_READS: i64 = 4000
+
+pub fn Insights.load(now_ms: i64, z: Zone) -> Insights needs { sql.Db } fails { sql.Error } {
+    let today = z.day(now_ms)
+    let s = Insights { days: calendar(today), weeks: empty_weeks(today) }
+    s.read_days(z, today)?
+    s.read_speed(now_ms)?
+    s.kinds = sql"SELECT app_kind AS kind, SUM(words) AS words FROM dictations GROUP BY app_kind ORDER BY words DESC, kind".query_as<KindCount>()?
+    s.common = common_words(z.moment(s.days[0].day, 0))?
+    s.read_meetings(z)?
+    s
+}
+
+pub fn Insights.is_empty(s: Insights) -> bool { s.dictations == 0 && s.meetings == 0 }
+
+/// Words per minute of speech, or nothing when too little was said.
+pub fn Insights.speed(s: Insights) -> Option<i64> {
+    if s.recent_ms < SPEED_NEEDS_MS { .None } else { .Some((s.recent_words * MINUTE_MS + s.recent_ms / 2) / s.recent_ms) }
+}
+
+/// 0 on Mondays, 6 on Sundays, for days from 1970 on.
+pub fn weekday_of(day: i64) -> i64 { (day + 3) % 7 }
+
+priv fn calendar(today: i64) -> Vec<DayCount> {
+    let first = today - weekday_of(today) - CALENDAR_WEEKS * 7
+    [DayCount { day } for day in first..today + 1]
+}
+
+priv fn empty_weeks(today: i64) -> Vec<WeekCount> {
+    let monday = today - weekday_of(today)
+    [WeekCount { monday: monday - 7 * (MEETING_WEEKS - 1 - i) } for i in 0..MEETING_WEEKS]
+}
+
+/// Dictations in one quarter of an hour. Every zone is a whole number of quarters from UTC, so a quarter never
+/// holds two local days.
+@derive(sql.Row, Copy)
+priv struct Quarter { quarter: i64, words: i64, dictations: i64 }
+
+priv fn Insights.read_days(mut s: Insights, z: Zone, today: i64) needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT at_ms / $QUARTER_MS AS quarter, SUM(words) AS words, COUNT(*) AS dictations FROM dictations GROUP BY quarter ORDER BY quarter".query_as<Quarter>()?
+    let first = s.days[0].day
+    let run: i64 = 0
+    let last: i64 = -1
+    for q in rows {
+        let day = z.day(q.quarter * QUARTER_MS)
+        s.words += q.words
+        s.dictations += q.dictations
+        if day > today - 7 { s.words_week += q.words }
+        if day >= first && day <= today {
+            let i = (day - first).to_u64()
+            s.days[i].words += q.words
+            s.days[i].dictations += q.dictations
+        }
+        if day != last {
+            run = if day == last + 1 { run + 1 } else { 1 }
+            last = day
+            s.longest = std.num.max(s.longest, run)
+        }
+    }
+    // Today still counts as open: a streak ends only when a whole day went by.
+    s.streak = if last >= today - 1 { run } else { 0 }
+}
+
+@derive(sql.Row, Copy)
+priv struct Spoken { words: i64, ms: i64 }
+
+priv fn Insights.read_speed(mut s: Insights, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let from = now_ms - 30 * DAY_MS
+    let r = sql"SELECT COALESCE(SUM(words), 0) AS words, COALESCE(SUM(audio_ms), 0) AS ms FROM dictations WHERE at_ms >= $from AND audio_ms > 0".query_as<Spoken>()?
+    s.recent_words = r[0].words
+    s.recent_ms = r[0].ms
+}
+
+@derive(sql.Row, Copy)
+priv struct Span { started_ms: i64, ms: i64 }
+
+/// Recorded meetings that have ended. Imported ones took no time here.
+priv fn Insights.read_meetings(mut s: Insights, z: Zone) needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT started_ms, ended_ms - started_ms AS ms FROM meetings WHERE source = $MEETING_RECORDED AND ended_ms > started_ms".query_as<Span>()?
+    let first = s.weeks[0].monday
+    for r in rows {
+        s.meetings += 1
+        s.meeting_ms += r.ms
+        let day = z.day(r.started_ms)
+        if day < first { continue }
+        let i = ((day - first) / 7).to_u64()
+        if i < s.weeks.len() {
+            s.weeks[i].meetings += 1
+            s.weeks[i].ms += r.ms
+        }
+    }
+}
+
+/// `meetings.source`
+pub const MEETING_RECORDED: str = "recorded"
+pub const MEETING_IMPORTED: str = "imported"
+
+@derive(sql.Row)
+priv struct Said { text: str }
+
+priv fn common_words(from_ms: i64) -> Vec<WordUse> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT text FROM dictations WHERE at_ms >= $from_ms ORDER BY at_ms DESC LIMIT $COMMON_READS".query_as<Said>()?
+    let texts: Vec<str> = [r.text.clone() for r in rows]
+    top_words(texts)
+}
+
+/// The words used most, at least twice, without the little words every sentence needs.
+pub fn top_words(texts: [str]) -> Vec<WordUse> {
+    let skip: std.Map<str, bool> = std.Map.new()
+    for list in STOP_WORDS { for w in std.text.words_views(list) { let _ = skip.ensure_str(w, true) } }
+    // `counts[i]` belongs to the i-th word that turned up.
+    let seen: std.Map<str, bool> = std.Map.new()
+    let counts: Vec<i64> = []
+    for text in texts {
+        for w in words_of(std.text.lower(text)) {
+            if skip.contains_str(w) { continue }
+            let i = seen.ensure_str(w, true)
+            if i == counts.len() { counts.push(0) }
+            counts[i] += 1
+        }
+    }
+    let names = seen.keys()
+    let all: Vec<WordUse> = [WordUse { word: names[i].clone(), uses: counts[i] } for i in 0..names.len()]
+    all.retain { w => w.uses > 1 }
+    all.sort_by { a, b => if a.uses != b.uses { b.uses.cmp(a.uses) } else { a.word.cmp(b.word) } }
+    all.truncate(COMMON_WORDS)
+    all
+}
+
+/// Words of three letters or more, with their apostrophes: "don't" is one word. Numbers are not words.
+priv fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let letters: u64 = 0
+    for c in text.chars() {
+        if std.text.is_alphabetic(c) {
+            word.push(std.text.from_scalar(c))
+            letters += 1
+        } else if (c == '\'' || c == '’') && letters > 0 {
+            word.push("'")
+        } else {
+            if letters >= 3 { out.push(without_quotes(word)) }
+            word = ""
+            letters = 0
+        }
+    }
+    if letters >= 3 { out.push(without_quotes(word)) }
+    out
+}
+
+priv fn without_quotes(word: str) -> str {
+    let end = word.len()
+    while end > 0 && word[..end].ends_with("'") { end -= 1 }
+    word[..end].clone()
+}

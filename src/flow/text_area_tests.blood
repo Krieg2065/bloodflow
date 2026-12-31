@@ -1,0 +1,100 @@
+namespace tinydictate.flow
+
+priv fn send(mut a: Area, move event: AreaEvent) -> AreaReply { a.on(AreaInput { event: move event, scroll: 0.0 }) }
+priv fn key(mut a: Area, key: ui.EditKey) -> AreaReply { send(mut a, .Key(key)) }
+
+test "typing goes in at the caret and replaces the selection" {
+    let a = Area.of("Hello world")
+    assert send(mut a, .Place { at: 5, extend: false }) == AreaReply.Nothing
+    assert send(mut a, .Type(",")) == AreaReply.Changed
+    assert a.text == "Hello, world"
+    let _ = send(mut a, .Select { from: 7, to: 12 })
+    assert a.selected() == "world"
+    let _ = send(mut a, .Type("there\r\nyou"))
+    assert a.text == "Hello, there\nyou"
+    assert a.caret == a.text.len()
+}
+
+test "keys move and delete by letter, word and line, and never cut a letter in two" {
+    let a = Area.of("one two\nпривет 👍🏽")
+    let _ = key(mut a, .Delete { unit: .Grapheme, right: false })
+    assert a.text == "one two\nпривет "
+    let _ = key(mut a, .Delete { unit: .Word, right: false })
+    assert a.text == "one two\n"
+    let _ = key(mut a, .Move { unit: .Grapheme, right: false, extend: false })
+    let _ = key(mut a, .Delete { unit: .Line, right: false })
+    assert a.text == "\n"
+    assert key(mut a, .Delete { unit: .Grapheme, right: false }) == AreaReply.Nothing
+}
+
+test "an arrow key leaves a selection at its edge" {
+    let a = Area.of("abcdef")
+    let _ = send(mut a, .Select { from: 1, to: 4 })
+    let _ = key(mut a, .Move { unit: .Grapheme, right: false, extend: false })
+    assert a.caret == 1 && a.anchor == 1
+}
+
+test "undo goes back a word at a time, and redo forward" {
+    let a = Area.of("")
+    for c in ["o", "n", "e", " ", "t", "w", "o"] { let _ = send(mut a, .Type(c.clone())) }
+    let _ = key(mut a, .Undo)
+    assert a.text == "one"
+    let _ = key(mut a, .Undo)
+    assert a.text == ""
+    assert key(mut a, .Undo) == AreaReply.Nothing
+    let _ = key(mut a, .Redo)
+    let _ = key(mut a, .Redo)
+    assert a.text == "one two"
+}
+
+test "copy and cut hand over the selection, paste asks for text" {
+    let a = Area.of("keep drop")
+    assert key(mut a, .Copy) == AreaReply.Nothing
+    let _ = send(mut a, .Select { from: 4, to: 9 })
+    assert key(mut a, .Copy) == AreaReply.Copy(" drop")
+    assert key(mut a, .Cut) == AreaReply.Cut(" drop")
+    assert a.text == "keep"
+    assert key(mut a, .Paste) == AreaReply.Paste
+}
+
+test "composing text shows without changing the text, and losing the focus drops it" {
+    let a = Area.of("ab")
+    let _ = send(mut a, .Compose("ㅎ"))
+    assert a.text == "ab" && a.composing == "ㅎ"
+    let _ = send(mut a, .Focus(false))
+    assert a.composing == ""
+}
+
+/// Every letter is 10 wide.
+priv fn tens() -> Widths { Widths { ascii: [10.0; 128] } }
+
+test "lines wrap after spaces, break at newlines, and split a word that is too long" {
+    let text = "aaa bbb ccc\n\nabcdefghijkl"
+    let lines = wrap(text, 80.0, tens())
+    let got: Vec<str> = [text[l.from..l.to].clone() for l in lines]
+    assert std.text.join(got, "|") == "aaa bbb |ccc||abcdefgh|ijkl"
+    assert wrap("", 80.0, tens()).len() == 1
+    assert wrap("a\n", 80.0, tens()).len() == 2
+}
+
+test "places on wrapped lines" {
+    let text = "aaa bbb ccc\nd"
+    let lines = wrap(text, 80.0, tens())
+    assert line_at(lines, 0) == 0
+    assert line_at(lines, 8) == 1
+    assert line_at(lines, 11) == 1
+    assert line_at(lines, 12) == 2
+    assert offset_at(text, lines[0], tens(), 44.0) == 4
+    assert offset_at(text, lines[0], tens(), 46.0) == 5
+    // Past the end of a wrapped line the caret stays on that line.
+    assert offset_at(text, lines[0], tens(), 900.0) == 7
+    assert offset_at(text, lines[1], tens(), 900.0) == 11
+}
+
+test "the caret stays in sight and scrolling stops at the ends" {
+    assert scroll_for(0.0, 30, 10, 20.0, 200.0, true) == 20.0
+    assert scroll_for(100.0, 30, 2, 20.0, 200.0, true) == 40.0
+    assert scroll_for(100.0, 30, 2, 20.0, 200.0, false) == 100.0
+    assert scroll_for(9000.0, 30, 2, 20.0, 200.0, false) == 400.0
+    assert scroll_for(50.0, 3, 2, 20.0, 200.0, false) == 0.0
+}

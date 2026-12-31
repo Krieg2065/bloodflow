@@ -1,0 +1,24 @@
+/// `vocabulary.json` of earlier versions. The dictionary in the database took its place; it is only read.
+namespace tinydictate.core
+
+const VOCABULARY_FILE: str = "vocabulary.json"
+
+pub fn vocabulary_path(dir: str) -> str { std.path.join(dir, VOCABULARY_FILE) }
+
+/// `skipped` counts entries that were damaged or over the limit.
+pub struct LoadedVocabulary { vocabulary: Vocabulary, status: LoadStatus, skipped: u64 }
+
+/// Never fails: a missing or damaged file means an empty vocabulary, a damaged entry is skipped.
+pub fn Vocabulary.load(dir: str) -> LoadedVocabulary needs { std.sys.Fs } {
+    let stored = read_object(dir, VOCABULARY_FILE)
+    let vocabulary = Vocabulary.new()
+    let skipped: u64 = 0
+    if stored.value.get_view("terms") is .Some(terms) {
+        for i in 0..terms.len() {
+            let .Some(term) = terms.at_view(i) else { continue }
+            let added = if term.get_view("added") is .Some(t) { t.as_i64() ?? 0 } else { 0 }
+            if (try vocabulary.add(text_field(term, "text"), added)).is_err() { skipped += 1 }
+        }
+    }
+    LoadedVocabulary { vocabulary, status: stored.status, skipped }
+}

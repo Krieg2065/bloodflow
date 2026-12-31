@@ -1,0 +1,159 @@
+/// A small anti-aliased rasteriser. The tray icon, the HUD and the app icon are drawn from their
+/// geometry at the exact pixel size needed, so nothing is ever scaled and every DPI is sharp.
+///
+/// Every shape is a set of horizontal spans. Each pixel row is sampled by `SUBROWS` scanlines
+/// whose span ends have exact horizontal coverage.
+namespace tinydictate.win.shell
+
+priv const SUBROWS: u64 = 8
+
+/// Premultiplied BGRA pixels, top row first: the layout `UpdateLayeredWindow` reads.
+pub struct Canvas {
+    pub width: u64
+    pub height: u64
+    pub px: Vec<u32>
+}
+
+/// Straight-alpha colour, every channel in [0, 1].
+@derive(Copy)
+pub struct Ink { pub r: f32, pub g: f32, pub b: f32, pub a: f32 = 1.0 }
+
+@derive(Copy)
+pub struct Rect4 { pub left: f32, pub top: f32, pub right: f32, pub bottom: f32 }
+
+@derive(Copy)
+pub struct Point { pub x: f32, pub y: f32 }
+
+pub fn Canvas.new(width: u64, height: u64) -> Canvas {
+    Canvas { width, height, px: Vec.filled<u32>(width * height, 0) }
+}
+
+pub fn Canvas.clear(mut c: Canvas) {
+    for p in mut c.px { p = 0 }
+}
+
+priv fn to_index(v: f32, limit: u64) -> u64 { std.num.min(std.f32.max(v, 0.0).to_u64(), limit) }
+
+/// Adds the part of [x0, x1) that covers each pixel of the row.
+priv fn add_span(mut cover: Vec<f32>, x0: f32, x1: f32) {
+    let last = cover.len()
+    let first = to_index(std.f32.floor(x0), last)
+    let end = to_index(std.f32.ceil(x1), last)
+    for i in first..end {
+        let left = i.to_f32()
+        let width = std.f32.min(x1, left + 1.0) - std.f32.max(x0, left)
+        if width > 0.0 { cover[i] += width / SUBROWS.to_f32() }
+    }
+}
+
+priv fn channel(under: u32, shift: u32, ink: f32, alpha: f32) -> u32 {
+    let old = ((under >> shift) & 255).to_f32()
+    let mixed = ink * alpha * 255.0 + old * (1.0 - alpha)
+    std.f32.clamp(mixed + 0.5, 0.0, 255.0).to_u32() << shift
+}
+
+/// `ink` over the premultiplied pixel `under`, at `cover` of its strength.
+priv fn blend(under: u32, ink: Ink, cover: f32) -> u32 {
+    let alpha = std.f32.min(cover, 1.0) * ink.a
+    channel(under, 0, ink.b, alpha) | channel(under, 8, ink.g, alpha) | channel(under, 16, ink.r, alpha) | channel(under, 24, 1.0, alpha)
+}
+
+/// Fills the shape whose spans on scanline `y` are added by `spans`. `ink_at` gives each row's colour.
+priv fn fill(mut c: Canvas, bounds: Rect4, ink_at: f32 -> Ink, spans: (f32, mut Vec<f32>) -> ()) {
+    let first = to_index(std.f32.floor(bounds.top), c.height)
+    let end = to_index(std.f32.ceil(bounds.bottom), c.height)
+    let cover: Vec<f32> = Vec.filled<f32>(c.width, 0.0)
+    let left = to_index(std.f32.floor(bounds.left), c.width)
+    let right = to_index(std.f32.ceil(bounds.right), c.width)
+    for row in first..end {
+        for x in left..right { cover[x] = 0.0 }
+        for s in 0..SUBROWS {
+            spans(row.to_f32() + (s.to_f32() + 0.5) / SUBROWS.to_f32(), mut cover)
+        }
+        let ink = ink_at(row.to_f32() + 0.5)
+        for x in left..right {
+            if cover[x] > 0.0 {
+                let at = row * c.width + x
+                c.px[at] = blend(c.px[at], ink, cover[x])
+            }
+        }
+    }
+}
+
+pub fn Canvas.disc(mut c: Canvas, center: Point, radius: f32, ink: Ink) {
+    let bounds = Rect4 { left: center.x - radius, top: center.y - radius, right: center.x + radius, bottom: center.y + radius }
+    fill(mut c, bounds, { _ => ink }, { y, mut cover =>
+        let dy = y - center.y
+        let half2 = radius * radius - dy * dy
+        if half2 > 0.0 {
+            let half = std.f32.sqrt(half2)
+            add_span(mut cover, center.x - half, center.x + half)
+        }
+    })
+}
+
+/// How far a rounded corner pulls the edge in on scanline `y`; negative outside the box.
+priv fn corner_inset(box: Rect4, radius: f32, y: f32) -> f32 {
+    let into = std.f32.min(y - box.top, box.bottom - y)
+    if into < 0.0 { return -1.0 }
+    if into >= radius { return 0.0 }
+    let dy = radius - into
+    radius - std.f32.sqrt(radius * radius - dy * dy)
+}
+
+pub fn Canvas.round_rect(mut c: Canvas, box: Rect4, radius: f32, ink: Ink) {
+    fill(mut c, box, { _ => ink }, { y, mut cover =>
+        let inset = corner_inset(box, radius, y)
+        if inset >= 0.0 { add_span(mut cover, box.left + inset, box.right - inset) }
+    })
+}
+
+priv fn bounds_of(points: [Point]) -> Rect4 {
+    let b = Rect4 { left: 1.0e9, top: 1.0e9, right: -1.0e9, bottom: -1.0e9 }
+    for p in points {
+        b = Rect4 {
+            left: std.f32.min(b.left, p.x)
+            top: std.f32.min(b.top, p.y)
+            right: std.f32.max(b.right, p.x)
+            bottom: std.f32.max(b.bottom, p.y)
+        }
+    }
+    b
+}
+
+/// Where the closed outline crosses scanline `y`, left to right.
+priv fn crossings(points: [Point], y: f32) -> Vec<f32> {
+    let xs: Vec<f32> = []
+    for i in 0..points.len() {
+        let a = points[i]
+        let b = points[(i + 1) % points.len()]
+        if (a.y <= y) != (b.y <= y) { xs.push(a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x)) }
+    }
+    xs.sort_by { p, q => if p < q { .Less } else if p > q { .Greater } else { .Equal } }
+    xs
+}
+
+/// Fills a closed outline (even-odd), with a vertical gradient from `top` to `bottom`.
+pub fn Canvas.polygon(mut c: Canvas, points: [Point], top: Ink, bottom: Ink) {
+    let bounds = bounds_of(points)
+    let height = std.f32.max(bounds.bottom - bounds.top, 1.0)
+    fill(mut c, bounds, { y => mix(top, bottom, std.f32.clamp((y - bounds.top) / height, 0.0, 1.0)) }, { y, mut cover =>
+        let xs = crossings(points, y)
+        for i in 0..xs.len() / 2 { add_span(mut cover, xs[i * 2], xs[i * 2 + 1]) }
+    })
+}
+
+priv fn mix(a: Ink, b: Ink, t: f32) -> Ink {
+    Ink { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+}
+
+priv fn undo_alpha(p: u32, shift: u32, a: u32) -> u32 {
+    std.num.min((((p >> shift) & 255) * 255 + a / 2) / a, 255) << shift
+}
+
+/// The straight-alpha BGRA value of a premultiplied pixel, as icons and PNG files store it.
+pub fn unpremultiply(p: u32) -> u32 {
+    let a = p >> 24
+    if a == 0 { return 0 }
+    undo_alpha(p, 0, a) | undo_alpha(p, 8, a) | undo_alpha(p, 16, a) | (a << 24)
+}

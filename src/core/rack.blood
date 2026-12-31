@@ -1,0 +1,58 @@
+/// The language packs in memory: the one in use and at most one more, so that changing between two languages is
+/// immediate and a third pushes out the one that was not used for longest.
+namespace tinydictate.core
+
+/// A pack takes 60 to 130 MB in use.
+const MOST_PACKS: u64 = 2
+
+/// A language and the file of its pack, "" for the pack that comes with the app.
+@derive(Eq, Show)
+pub struct Tongue { lang: str, pack: str = "" }
+
+linear struct Loaded { path: str, model: tinydictate.asr.Model }
+
+/// The last one was used last.
+linear struct Rack { loaded: Vec<Loaded> }
+
+fn Rack.new() -> Rack { Rack { loaded: Vec.new<Loaded>() } }
+
+fn Rack.place(r: Rack, path: str) -> Option<u64> { r.loaded.find_index({ l => l.path == path }) }
+
+/// Loads the pack unless it is there, and makes it the one `in_use` gives. No session may be open on any pack:
+/// the one that has to go is freed.
+fn Rack.fetch(mut r: Rack, config: tinydictate.asr.ModelConfig, path: str) needs { tinydictate.asr.Engine } fails { tinydictate.asr.AsrError } {
+    if r.place(path) is .Some(i) {
+        if move r.loaded.try_remove(i) is .Some(l) { r.loaded.push(move l) }
+        return
+    }
+    while r.loaded.len() >= MOST_PACKS { r.drop_at(0) }
+    let file = if path == "" { config.asr_path.clone() } else { path.clone() }
+    r.loaded.push(Loaded { path: path.clone(), model: tinydictate.asr.Model.load(tinydictate.asr.ModelConfig { asr_path: file, ..config.clone() })? })
+}
+
+/// Frees every pack but these.
+fn Rack.keep_only(mut r: Rack, paths: [str]) needs { tinydictate.asr.Engine } {
+    let i: u64 = 0
+    while i < r.loaded.len() {
+        let wanted = false
+        for p in paths { wanted = wanted || p == r.loaded[i].path }
+        if wanted { i += 1 } else { r.drop_at(i) }
+    }
+}
+
+fn Rack.drop_at(mut r: Rack, i: u64) needs { tinydictate.asr.Engine } {
+    if move r.loaded.try_remove(i) is .Some(l) { free_loaded(move l) }
+}
+
+priv fn free_loaded(move l: Loaded) needs { tinydictate.asr.Engine } {
+    let Loaded { model, .. } = move l
+    model.close()
+}
+
+/// The pack `fetch` was last asked for. There is one after a `fetch` that worked.
+fn Rack.in_use(r: Rack) -> view tinydictate.asr.Model from { r } { r.loaded[r.loaded.len() - 1].model }
+
+fn Rack.close(move r: Rack) needs { tinydictate.asr.Engine } {
+    let Rack { loaded } = move r
+    loaded.drain_with({ move l => free_loaded(move l) })
+}

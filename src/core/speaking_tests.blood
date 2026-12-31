@@ -1,0 +1,33 @@
+namespace tinydictate.core
+
+test "ticks, the language in use and listening for it" {
+    let s = Settings { language: "uk" }
+    s.tidy(["en", "ru", "uk"])
+    assert s.languages == ["uk"] && s.language == "uk" && !s.detect
+    s.tick("uk", false)
+    assert s.languages == ["uk"]
+    s.tick("en", true)
+    assert s.detect && s.languages == ["uk", "en"] && s.language == "uk"
+    s.speak("en")
+    assert !s.detect && s.language == "en" && s.languages.len() == 2
+    // The user chose one language: a third tick does not change that.
+    s.tick("ru", true)
+    assert !s.detect && s.languages.len() == 3
+    s.detect = true
+    s.tick("en", false)
+    assert s.language == "uk" && s.detect
+    s.tick("ru", false)
+    assert !s.detect && s.languages == ["uk"]
+}
+
+test "a removed pack takes its languages out of the choice" {
+    let s = Settings { language: "de", languages: ["de", "fr", "en", "de"], detect: true }
+    s.tidy(["en", "ru", "uk"])
+    assert s.language == "en" && s.languages == ["en"] && !s.detect
+    let all_gone = Settings { language: "de", languages: ["de"] }
+    all_gone.tidy(["en", "ru", "uk"])
+    assert all_gone.language == "en" && all_gone.languages == ["en"]
+    let nothing_known = Settings { language: "de" }
+    nothing_known.tidy([])
+    assert nothing_known.language == "de"
+}

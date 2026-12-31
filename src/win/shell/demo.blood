@@ -1,0 +1,185 @@
+/// Shows everything the shell has for a few seconds, prints what happens, then exits by itself.
+/// It never takes the focus. Pass a folder to save pictures of its own windows there.
+namespace tinydictate.win.shell.demo
+
+priv const APP: str = "BloodFlowDemo"
+priv const FRAME_MS: u32 = 15
+priv const NANOS_PER_MS: u64 = 1_000_000
+
+/// What a stretch of the main loop did.
+@derive(Copy)
+priv struct Stretch { priv ticks: u64 = 0, priv focus_changes: u64 = 0, priv ours: u64 = 0 }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let args = std.os.args()
+    let folder: Option<str> = if args.is_empty() { .None } else { .Some(args[0].clone()) }
+    provide { tinydictate.win.shell.Os, std.sys.Threads.Live, tinydictate.win.shell.Live(APP.clone()) } {
+        try {
+            run(folder)?
+            0
+        } catch {
+            tinydictate.platform.PlatformError { what, code } => { std.sys.Stdio.eprintln("demo: $what ($code)"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("demo: $path: $kind"); 1 }
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn sample_menu() -> Vec<tinydictate.platform.MenuItem> {
+    [
+        tinydictate.platform.MenuItem { id: 0, label: "Hold Right Ctrl and speak", enabled: false }
+        tinydictate.platform.MenuItem { id: 1, label: "Copy Last Transcript" }
+        tinydictate.platform.MenuItem { id: 0, label: "", separator: true }
+        tinydictate.platform.MenuItem { id: 0, label: "Microphone" }
+        tinydictate.platform.MenuItem { id: 2, label: "Automatic", checked: true, depth: 1 }
+        tinydictate.platform.MenuItem { id: 3, label: "Mic & Line", depth: 1 }
+        tinydictate.platform.MenuItem { id: 4, label: "Stream While Speaking", checked: true }
+        tinydictate.platform.MenuItem { id: 0, label: "", separator: true }
+        tinydictate.platform.MenuItem { id: 5, label: "Quit Tiny Dictate" }
+    ]
+}
+
+/// Something like speech: syllables with short gaps.
+priv fn fake_level(ms: u64) -> f32 {
+    let t = ms.to_f32() / 1000.0
+    let syllable = std.f32.abs(std.f32.cos(t * 9.0))
+    0.1 + 0.8 * syllable * std.f32.abs(std.f32.cos(t * 2.3))
+}
+
+priv fn is_ours(hwnd: u64) -> bool needs { tinydictate.win.shell.Os } {
+    let process: u32 = 0
+    let _ = tinydictate.win.shell.User.window_process(hwnd, mut process)
+    process == tinydictate.win.shell.Kernel.process_id()
+}
+
+/// Runs the main loop as the app would, feeding the HUD, for `ms`.
+priv fn stretch(ms: u64, state: Option<tinydictate.platform.HudState>, wait_ms: u32) -> Stretch needs { tinydictate.platform.Shell, tinydictate.win.shell.Os, std.sys.Stdio } fails { std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let focus = tinydictate.win.shell.User.foreground()
+    let out = Stretch {}
+    loop {
+        let passed = (std.perf.now_ns() - start) / NANOS_PER_MS
+        if passed >= ms { return out }
+        if state is .Some(s) { tinydictate.platform.Shell.hud(s, fake_level(passed)) }
+        if tinydictate.platform.Shell.poll(wait_ms) is .Some(e) { report(e)? }
+        let now = tinydictate.win.shell.User.foreground()
+        if now != focus {
+            out.focus_changes += 1
+            if is_ours(now) { out.ours += 1 }
+            focus = now
+        }
+        out.ticks += 1
+    }
+}
+
+priv fn report(e: tinydictate.platform.ShellEvent) needs { tinydictate.platform.Shell, std.sys.Stdio } fails { std.sys.IoError } {
+    match e {
+        .Menu { id } => say("event: menu item $id")?
+        .MenuOpening => {
+            say("event: menu opening")?
+            tinydictate.platform.Shell.set_menu(sample_menu())
+        }
+        .Reopen => say("event: started again")?
+        .Quit => say("event: quit")?
+    }
+}
+
+priv fn save(folder: Option<str>, name: str, hwnd: u64) needs { tinydictate.win.shell.Os, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    save_picture(folder, name, tinydictate.win.shell.capture_window(hwnd, true))?
+}
+
+priv fn save_picture(folder: Option<str>, name: str, taken: Option<tinydictate.win.shell.Canvas>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(dir) = folder else { return }
+    let .Some(picture) = taken else {
+        say("no picture of $name")?
+        return
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write(std.path.join(dir, "$name.png"), tinydictate.win.shell.png_file(picture).into_vec())?
+    say("saved $name.png, ${picture.width} x ${picture.height}")?
+}
+
+priv fn run(folder: Option<str>) needs { tinydictate.platform.Shell, tinydictate.win.shell.Os, std.sys.Threads, std.sys.Stdio, std.sys.Fs } fails { tinydictate.platform.PlatformError, std.sys.IoError } {
+    say("first instance: ${tinydictate.platform.Shell.claim_single_instance()}")?
+    say("a second launch would be first: ${tinydictate.win.shell.claim_instance(APP).is_some()}")?
+    tinydictate.platform.Shell.start()?
+    tinydictate.platform.Shell.set_menu(sample_menu())
+    let owner = tinydictate.win.shell.own_window("BloodFlowShell")
+    let _ = tinydictate.win.shell.User.post(owner, tinydictate.win.shell.UI_QUIET, 0, 0)
+    say("tray icon shown: ${tinydictate.win.shell.tray_is_shown(owner)}")?
+    show_hud(folder)?
+    show_menu(folder, owner)?
+    show_dialogs(folder)?
+    say("launches at login: ${tinydictate.win.shell.launches_at_login(APP)}")?
+    let cues = tinydictate.win.shell.load_cues()
+    say("Windows accepts the sounds: ${tinydictate.win.shell.play_cue(cues, .Cancel)}")?
+    let idle = stretch(1000, .None, 250)?
+    say("idle: ${idle.ticks} loop turns in a second")?
+    tinydictate.win.shell.free_cues(cues)
+    tinydictate.platform.Shell.stop()
+    say("tray icon after stop: ${tinydictate.win.shell.tray_is_shown(owner)}")?
+}
+
+priv fn show_hud(folder: Option<str>) needs { tinydictate.platform.Shell, tinydictate.win.shell.Os, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let before = tinydictate.win.shell.User.foreground()
+    let started = std.perf.now_ns()
+    tinydictate.platform.Shell.cue(.Start)
+    say("start cue handed over in ${(std.perf.now_ns() - started) / NANOS_PER_MS} ms")?
+    let first = stretch(1500, .Some(.Recording), FRAME_MS)?
+    let hud = tinydictate.win.shell.own_window("BloodFlowHud")
+    say("HUD visible: ${tinydictate.win.shell.User.is_visible(hud) != 0}, focused: ${tinydictate.win.shell.User.foreground() == hud}")?
+    save(folder, "live-hud-recording", hud)?
+    tinydictate.platform.Shell.cue(.Stop)
+    let second = stretch(900, .Some(.Finalizing), FRAME_MS)?
+    save(folder, "live-hud-finalizing", hud)?
+    let third = stretch(400, .Some(.Hidden), FRAME_MS)?
+    say("HUD visible after hiding: ${tinydictate.win.shell.User.is_visible(hud) != 0}")?
+    let changes = first.focus_changes + second.focus_changes + third.focus_changes
+    say("foreground window the same as before the HUD: ${tinydictate.win.shell.User.foreground() == before}")?
+    say("foreground changes: $changes, of which to a window of ours: ${first.ours + second.ours + third.ours}")?
+}
+
+priv fn show_menu(folder: Option<str>, owner: u64) needs { tinydictate.platform.Shell, tinydictate.win.shell.Os, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    // What Explorer sends for a click on the icon, near the top left corner.
+    let _ = tinydictate.win.shell.User.post(owner, tinydictate.win.shell.UI_TRAY, 0x0190_0190, 0x0001_0400)
+    let open = stretch(900, .Some(.Recording), FRAME_MS)?
+    save_picture(folder, "live-menu", tinydictate.win.shell.capture_window(tinydictate.win.shell.own_window("#32768"), false))?
+    say("main loop turns while the menu was open: ${open.ticks}")?
+    let _ = tinydictate.win.shell.User.post(owner, tinydictate.win.shell.UI_CLOSE_MENU, 0, 0)
+    let _ = stretch(400, .Some(.Hidden), FRAME_MS)?
+}
+
+/// Pictures the open dialog, then presses OK. Runs beside the main thread, which waits for the answer.
+priv fn press_ok(_unused: u64) -> Option<tinydictate.win.shell.Canvas> needs { tinydictate.win.shell.Os } {
+    for _ in 0..100 {
+        let _ = tinydictate.win.shell.User.wait_messages(0, [], 30, 0, 0)
+        let dialog = tinydictate.win.shell.own_window("#32770")
+        if dialog != 0 && tinydictate.win.shell.User.is_visible(dialog) != 0 {
+            let _ = tinydictate.win.shell.User.wait_messages(0, [], 300, 0, 0)
+            let picture = tinydictate.win.shell.capture_window(dialog, true)
+            let _ = tinydictate.win.shell.User.post(dialog, 0x111, 1, 0)
+            return picture
+        }
+    }
+    .None
+}
+
+priv fn helper() -> std.sys.Thread<Option<tinydictate.win.shell.Canvas>> needs { tinydictate.win.shell.Os, std.sys.Threads } fails { std.sys.IoError } {
+    match move std.sys.Thread.spawn(0u64, { move a => press_ok(a) }) {
+        .Ok(t) => t
+        .Err(e) => fail e.error
+    }
+}
+
+/// Off screen in quiet mode, so nobody is interrupted.
+priv fn show_dialogs(folder: Option<str>) needs { tinydictate.platform.Shell, tinydictate.win.shell.Os, std.sys.Threads, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let first = helper()?
+    let term = tinydictate.platform.Shell.prompt("Add Term", "A word or name Tiny Dictate should recognise, such as a product or a person:", "Blood")
+    save_picture(folder, "live-prompt", std.sys.Thread.join(move first))?
+    say("prompt answered: ${term ?? "nothing"}")?
+    let second = helper()?
+    let sure = tinydictate.platform.Shell.confirm("Delete “Blood”?", "This removes the term from your vocabulary.")
+    save_picture(folder, "live-confirm", std.sys.Thread.join(move second))?
+    say("confirm answered: $sure")?
+}

@@ -1,0 +1,41 @@
+/// A live session: audio in, JSON events out. Linear, so it is freed exactly once. Closing takes
+/// the `Model` too, which keeps the model alive for as long as any session on it.
+namespace tinydictate.asr
+
+pub linear struct Live { priv ptr: SessionPtr }
+
+/// Starts recognizing `lang`, which must be one of `m.languages()`.
+pub fn Model.start_live(m: Model, lang: str, hints: Hints) -> Live needs { Engine } fails { AsrError } {
+    let err = error_buffer()
+    let found = provide { std.mem.Arena } {
+        Engine.session_new(m.ptr, lang_c(lang)?, .None, m.beam, 0, mut err)
+    }
+    let .Some(ptr) = found else {
+        fail AsrError { what: error_text(err, "recognition could not be started") }
+    }
+    let live = Live { ptr }
+    if has_hints(hints) { live.set_context(hints) }
+    live
+}
+
+/// Replaces the session's hints; empty hints clear them.
+pub fn Live.set_context(s: Live, hints: Hints) needs { Engine } {
+    provide { std.mem.Arena } {
+        let names = std.text.join(hints.vocabulary, "\n")
+        Engine.session_set_context(s.ptr, optional_c(hints.title), optional_c(hints.text), optional_c(names), hints.score)
+    }
+}
+
+/// Feeds 16 kHz mono samples; returns a JSON array of events, or `""` when there is nothing.
+pub fn Live.push(s: Live, pcm: [f32]) -> str needs { Engine } {
+    if pcm.len() == 0 { return "" }
+    copy_text(Engine.session_push(s.ptr, pcm))
+}
+
+/// Ends the audio: every open word becomes final. Call once, then `close`.
+pub fn Live.finish(s: Live) -> str needs { Engine } { copy_text(Engine.session_finish(s.ptr)) }
+
+pub fn Live.close(move s: Live, _m: Model) needs { Engine } {
+    let Live { ptr } = move s
+    Engine.session_free(ptr)
+}

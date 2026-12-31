@@ -1,0 +1,86 @@
+/// The Insights page: what the saved dictations and meetings add up to.
+namespace tinydictate.flow
+
+pub struct InsightsState {
+    numbers: Insights = Insights {}
+    /// What the user clicked in a chart. Its value stays readable when the pointer moves on.
+    picked: Option<Pick> = .None
+    failed: bool = false
+}
+
+/// One mark of a chart, counted from the left or the top.
+@derive(Copy, Eq, Show)
+pub struct Pick { chart: Chart, at: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Chart { Days, Kinds, Weeks }
+
+@derive(Copy)
+pub enum InsightsMsg { Choose(Pick) }
+
+pub fn enter_insights(mut s: Flow) needs { sql.Db } fails { sql.Error } {
+    s.insights.failed = true
+    s.insights.numbers = Insights.load(s.now_ms, s.zone)?
+    s.insights.failed = false
+}
+
+pub fn on_insights(mut s: Flow, move msg: InsightsMsg, mut _cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Choose(pick) => s.insights.picked = if s.insights.picked == .Some(pick) { .None } else { .Some(pick) }
+    }
+}
+
+const SIDE_BY_SIDE: f32 = 760.0
+const CARD_PAD: f32 = 22.0
+const CARD_GAP: f32 = 16.0
+
+pub fn draw_insights(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let n = s.insights.numbers
+    let width = s.column_width(mut v, WIDE)
+    page(mut v, p, "Insights", WIDE, { mut _v => }) { mut v =>
+        if s.insights.failed {
+            empty(mut v, p, ICON_INSIGHTS, "Your numbers could not be read", "Open this page again to retry.")
+        } else if n.is_empty() {
+            empty(mut v, p, ICON_INSIGHTS, "Nothing to count yet", "Hold ${s.talk_key()} and dictate something. Your numbers appear here, and stay on this computer.")
+        } else {
+            let two = width >= SIDE_BY_SIDE
+            let half = if two { (width - CARD_GAP) / 2.0 } else { width }
+            pair(mut v, "first", two, { mut v => streak_card(s, mut v, p, half) }, { mut v => speed_card(n, mut v, p, half) })
+            pair(mut v, "second", true, { mut v => words_tile(n, mut v, p) }, { mut v => meeting_tile(n, mut v, p) })
+            kinds_card(s, mut v, p, width)
+            pair(mut v, "third", two, { mut v => common_card(n, mut v, p, half) }, { mut v => weeks_card(s, mut v, p, half) })
+        }
+    }
+}
+
+/// Two cards of the same height next to each other, or one under the other.
+priv fn pair(mut v: ui.View<Msg>, key: str, beside: bool, left: |mut ui.View<Msg>| -> (), right: |mut ui.View<Msg>| -> ()) {
+    if beside {
+        v.row(key, ui.Box { gap: CARD_GAP }) { mut v =>
+            left(mut v)
+            right(mut v)
+        }
+    } else {
+        v.col(key, ui.Box { gap: 24.0 }) { mut v =>
+            left(mut v)
+            right(mut v)
+        }
+    }
+}
+
+test "the page opens on an empty and on a filled database, and a second click lets go of a mark" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow { page: .Insights, now_ms: 1_767_787_200_000 }
+        let cmds = ui.Cmds.new<Msg>()
+        s.on(.Open(.Insights), mut cmds)
+        assert s.insights.numbers.is_empty() && !s.insights.failed
+        save_dictation(Finished { at_ms: s.now_ms, text: "one two", heard: "one two", lang: "en", audio_ms: 900 })?
+        s.on(.Open(.Insights), mut cmds)
+        assert s.insights.numbers.words == 2
+        let pick = Pick { chart: .Days, at: 3 }
+        s.on(.Insights(.Choose(pick)), mut cmds)
+        assert s.insights.picked == .Some(pick)
+        s.on(.Insights(.Choose(pick)), mut cmds)
+        assert s.insights.picked is .None
+    }
+}

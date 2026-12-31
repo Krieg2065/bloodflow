@@ -1,0 +1,20 @@
+/// Little words that say nothing about a person's vocabulary, for "most used words". Words under three letters
+/// are never counted, so they are not listed.
+namespace tinydictate.flow
+
+const STOP_WORDS: [str; 7] = [
+    // English
+    "the and for are but not you your yours all any can could had has have having her hers him his how its our ours out she should that their theirs them then there these they this those was were what when where which while who whom why will with would from into about after again also because been before being both did does doing down during each few get gets got just like more most now off once only other over own same some such than through too under until very i'm i've i'll i'd it's that's there's he's she's we're we've we'll you're you've you'll they're they've they'll don't doesn't didn't isn't aren't wasn't weren't won't wouldn't can't couldn't shouldn't hasn't haven't hadn't let's here's what's who's one going gonna want need know think yeah yes okay well really actually maybe much many make made way thing things something still even back see say said",
+    // Russian
+    "что это как так вот его она они оно мне меня тебя тебе вам вас нас нам них ним ней ему для или если уже еще ещё был была были было быть есть нет надо тоже только когда где чтобы потом потому после перед при про под над без через тут там здесь этот эта эти этого этой этом эту тот того том той все всё всех всем весь вся сейчас просто очень может можно нужно ли бы же вы мы ты кто чем чего какой какая какие какое такой такая такие такое свой свою своей себя себе один раз ну да давай хорошо сам сама также который которая которые которое которых",
+    // Ukrainian
+    "що це як так ось його вона вони воно мені мене тебе тобі вам вас нас нам них ним для або якщо вже ще був була були було бути немає треба теж тільки коли де щоб потім тому після перед при про під над без через тут там цей ця цього цьому той все всіх весь вся зараз просто дуже може можна потрібно хто чим чого який яка які яке такий така такі свій свою себе собі один раз також",
+    // German
+    "der die das den dem des ein eine einen einem einer eines und oder aber nicht ist sind war waren wird werden wurde ich wir sie ihr ihn ihm uns euch mein dein sein seine ihre unser mit von vom zum zur für auf aus bei nach vor über unter durch gegen ohne auch noch nur schon sehr mal dann wenn weil dass wie was wer hier dort jetzt habe hast hat haben hatte kann können muss müssen soll will möchte man kein keine doch ganz mehr alle alles diese dieser dieses",
+    // Spanish
+    "que los las una uno unos unas del con por para como más pero sus este esta esto estos estas ese esa eso muy sin sobre también hasta hay donde quien desde todo toda todos todas nos ser son fue era está están estoy tengo tiene cuando entre porque ella ellos ellas nosotros usted ustedes algo así ahora aquí bien solo hacer",
+    // French
+    "les des une est sont dans pour que qui sur avec pas plus par mais nous vous ils elle elles ces ses mes tes son ton mon leur leurs aux être avoir était ont fait comme tout tous toute toutes cette cet aussi bien très sans même donc alors quand j'ai c'est n'est d'un d'une qu'il qu'elle peut faire ça",
+    // Italian and Portuguese
+    "che non per una uno del della delle dei degli nel nella con sono era questo questa questi queste quello quella come più anche solo molto tutto tutti ogni perché quando dove chi cosa hai abbiamo loro noi voi lui lei mio mia suo sua não uma dos das para com por mais mas como são foi está isso isto esse essa este esta ele ela eles elas nós você vocês meu minha seu sua também muito quando onde porque tem ter",
+]

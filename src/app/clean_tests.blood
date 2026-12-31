@@ -1,0 +1,201 @@
+/// The clean-up on the desktop in memory.
+namespace tinydictate.app
+
+const DOG: str = "Send it to Peter. No, wait, send it to Paul."
+const BETTER: str = "Send it to Paul."
+
+/// An app that has just finished listening, with one model, or in another mode.
+priv fn listening(dir: str, mode: str) -> (App, tinydictate.flow.Flow) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    tinydictate.flow.put_setting("clean.mode", mode)?
+    if mode == "local" { let _ = tinydictate.flow.CleanModel { name: "Tiny", speech: "cleanup1", file: "tiny.gguf", own: 1 }.add(1)? }
+    let a = App.load(dir)
+    a.program = "/somewhere/BloodFlow"
+    a.languages = ["en", "ru", "uk"]
+    a.clean.tidied = true
+    (a, tinydictate.flow.Flow.load()?)
+}
+
+/// The recogniser's final text arrives.
+priv fn heard(mut a: App, text: str) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer } {
+    a.phase = Phase.Finalizing
+    a.current = Current { generation: 1, revision: a.revision, target: .Some(tinydictate.platform.Typer.focus()) }
+    a.on_update(tinydictate.core.Event { generation: 1, update: .Final { text: text.clone(), decode_ms: 9 } })
+}
+
+priv fn some_turns(mut a: App, mut flow: tinydictate.flow.Flow)
+    needs {
+        sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell, tinydictate.platform.Typer,
+        tinydictate.platform.Dialogs, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Clip, tinydictate.platform.Chords, tinydictate.platform.Helper, tinydictate.platform.Downloads,
+    }
+{
+    for _ in 0..30u64 {
+        a.trade(mut flow)
+        a.clean_turn(mut flow)
+    }
+}
+
+priv fn says(mood: FakeMood, answer: str) needs { FakeClean } {
+    let s = FakeClean.view_state()
+    s.mood = mood
+    s.answer = answer.clone()
+    FakeClean.set_state(s)
+}
+
+priv fn page_is(text: str) -> bool needs { Fake } { Fake.peek().document == text }
+
+test "the model's answer goes in, and the history keeps what was heard" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-clean")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = listening(dir.path(), "local")?
+        says(.Good, BETTER)
+        a.clean_turn(mut flow)
+        heard(mut a, DOG)
+        assert page_is("") && a.busy() && FakeClean.view_state().started == 0
+        some_turns(mut a, mut flow)
+        assert page_is(BETTER) && !a.busy() && a.last_transcript == BETTER
+        assert FakeClean.view_state().started == 1 && FakeClean.view_state().lines[0].contains("clean-models/tiny.gguf")
+        assert sql"SELECT heard FROM dictations".scalar<str>()? == DOG
+        // Nothing to clean up: nobody is asked.
+        heard(mut a, "Thanks, that works.")
+        assert !a.busy() && FakeClean.view_state().lines.len() == 2
+    }
+}
+
+test "a late, wrong or dead model costs only its help" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-clean")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = listening(dir.path(), "local")?
+        a.clean_turn(mut flow)
+        // Says something else.
+        says(.Good, "Paul is a nice person!")
+        heard(mut a, DOG)
+        some_turns(mut a, mut flow)
+        assert page_is(DOG) && !a.busy()
+        // Says nothing: it goes in when the time is up, and a hanging helper is ended in the end.
+        for _ in 0..3u64 {
+            says(.Silent, "")
+            heard(mut a, DOG)
+            some_turns(mut a, mut flow)
+            assert a.busy()
+            if a.clean.held is .Some(h) {
+                let late = h.clone()
+                late.until_ns = 0
+                a.clean.held = .Some(late)
+            }
+            some_turns(mut a, mut flow)
+            assert !a.busy()
+        }
+        assert FakeClean.view_state().stopped.len() == 1
+        // Crashes each time: after some tries it is left alone, and the text goes in at once.
+        says(.Crashing, "")
+        let d = Fake.peek()
+        d.document = ""
+        Fake.poke(d)
+        a.joins.clear()
+        heard(mut a, DOG)
+        some_turns(mut a, mut flow)
+        assert page_is(DOG) && !a.busy()
+        heard(mut a, DOG)
+        some_turns(mut a, mut flow)
+        assert !a.busy() && a.clean.troubles == CLEAN_TROUBLES && flow.status.clean.problem != ""
+        let started = FakeClean.view_state().started
+        heard(mut a, DOG)
+        assert !a.busy() && FakeClean.view_state().started == started
+    }
+}
+
+test "the next press of the talk key and quitting do not lose the waiting text" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-clean")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = listening(dir.path(), "local")?
+        says(.Silent, "")
+        a.clean_turn(mut flow)
+        heard(mut a, "Um, send it to Peter. No, wait, send it to Paul.")
+        some_turns(mut a, mut flow)
+        assert a.busy()
+        a.deliver()
+        assert page_is(DOG) && a.finished.len() == 1
+        a.clean_turn(mut flow)
+        let lines = FakeClean.view_state().lines
+        assert lines[lines.len() - 1] == "{\"cancel\":1}"
+    }
+}
+
+test "a language the model does not know, and simple rules, never start it" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-clean")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = listening(dir.path(), "local")?
+        a.settings.language = "uk"
+        a.clean_turn(mut flow)
+        heard(mut a, "Добре, е, ходімо, ходімо туди. Ні, стривай, сюди.")
+        assert !a.busy()
+        a.settings.language = "en"
+        tinydictate.flow.put_setting("clean.mode", "rules")?
+        flow.reload_cleaning()?
+        some_turns(mut a, mut flow)
+        heard(mut a, DOG)
+        assert !a.busy() && FakeClean.view_state().started == 0 && tinydictate.lang.FakeNet.look().loads.len() == 0
+    }
+}
+
+test "OpenRouter is asked only with a key, and no model is started or fetched" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-clean")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = listening(dir.path(), "openrouter")?
+        a.clean_turn(mut flow)
+        heard(mut a, DOG)
+        assert !a.busy() && page_is(DOG)
+        let s = FakeSystem.look()
+        s.secrets = ["sk-made-up"]
+        FakeSystem.set(s)
+        a.clean_wishes.push(.RouterKey)
+        some_turns(mut a, mut flow)
+        assert flow.status.clean.router_key && !a.has_key
+        let d = Fake.peek()
+        d.document = ""
+        Fake.poke(d)
+        a.joins.clear()
+        heard(mut a, DOG)
+        some_turns(mut a, mut flow)
+        let sent = FakeSystem.look().sent
+        assert a.busy() && sent.len() == 1 && sent[0].url == "https://openrouter.ai/api/v1/chat/completions" && sent[0].body.contains("<dictation>")
+        answer(200, "{\"choices\":[{\"message\":{\"content\":\"$BETTER\"},\"finish_reason\":\"stop\"}]}")
+        some_turns(mut a, mut flow)
+        assert !a.busy() && page_is(BETTER)
+        // An error: the rules' version, at once and quietly.
+        answer(500, "")
+        a.joins.clear()
+        d = Fake.peek()
+        d.document = ""
+        Fake.poke(d)
+        heard(mut a, DOG)
+        some_turns(mut a, mut flow)
+        assert !a.busy() && page_is(DOG) && Fake.peek().notes.len() == 0
+        assert FakeClean.view_state().started == 0 && tinydictate.lang.FakeNet.look().loads.len() == 0
+    }
+}
+
+test "the language that was heard decides about rules and model" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-clean")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = listening(dir.path(), "local")?
+        a.languages = ["en", "de", "it"]
+        a.clean_turn(mut flow)
+        says(.Good, "Wir treffen uns um elf.")
+        a.on_update(tinydictate.core.Event { generation: 1, update: .Speaks("de") })
+        heard(mut a, "Wir treffen uns um zehn, nein, ich meine um elf.")
+        some_turns(mut a, mut flow)
+        assert Fake.peek().document.contains("um elf.") && !a.busy()
+        // Italian is none of the model's languages, and has no rules either.
+        let asked = FakeClean.view_state().lines.len()
+        a.on_update(tinydictate.core.Event { generation: 1, update: .Speaks("it") })
+        heard(mut a, "Vediamoci alle dieci, no, volevo dire alle undici.")
+        assert !a.busy() && Fake.peek().document.contains("alle dieci, no,") && FakeClean.view_state().lines.len() == asked
+    }
+}

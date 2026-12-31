@@ -1,0 +1,72 @@
+/// Which language is spoken (tinylid). It hears at most the first 30 s of what it is given.
+namespace tinydictate.asr
+
+pub linear struct Detector {
+    priv ptr: LidPtr
+    priv codes: Vec<str>
+}
+
+/// `model` is `tinylid.bin`, `vad` is `silero_vad.onnx`.
+pub fn Detector.load(model: [u8], vad: [u8], threads: u32) -> Detector needs { Engine } fails { AsrError } {
+    let .Some(ptr) = Engine.lid_load(model) else { fail AsrError { what: "language detection could not be loaded" } }
+    if Engine.lid_set_vad(ptr, vad) != 0 {
+        Engine.lid_free(ptr)
+        fail AsrError { what: "language detection has no voice detector" }
+    }
+    Engine.lid_set_threads(ptr, std.num.max(threads, 1))
+    let codes: Vec<str> = []
+    for i in 0..Engine.lid_count(ptr) { codes.push(copy_text(Engine.lid_language(ptr, i))) }
+    Detector { ptr, codes: move codes }
+}
+
+pub fn Detector.close(move d: Detector) needs { Engine } {
+    let Detector { ptr, .. } = move d
+    Engine.lid_free(ptr)
+}
+
+/// Only the speech in 16 kHz mono audio, end to end.
+pub fn Detector.speech(d: Detector, pcm: [f32]) -> Vec<f32> needs { Engine } {
+    if pcm.len() == 0 { return [] }
+    let out: Vec<f32> = Vec.filled(pcm.len(), 0.0)
+    let n = Engine.lid_speech(d.ptr, pcm, mut out)
+    if n <= 0 { return [] }
+    out.truncate(n.to_u64())
+    out
+}
+
+/// How likely each of `langs` is spoken in `speech`, to be compared with one another only: speech that sounds like
+/// none of them makes all of them small. 0 for a language the detector doesn't know; empty when it can't tell.
+/// Ways of writing one language sound the same and get the same.
+pub fn Detector.weigh(d: Detector, speech: [f32], langs: [str]) -> Vec<f32> needs { Engine } {
+    if speech.len() == 0 { return [] }
+    let probs: Vec<f32> = Vec.filled(d.codes.len(), 0.0)
+    if Engine.lid_predict(d.ptr, speech, 16_000, 0, mut probs) != 0 { return [] }
+    // A close relative that isn't wanted gives its share to the one that is.
+    let kept: Vec<f32> = Vec.filled(d.codes.len(), 0.0)
+    let status: i32 = provide { std.mem.Arena } {
+        match (try std.ffi.CStr.from_str(std.text.join(langs.to_vec(), ","))) {
+            .Ok(list) => Engine.lid_restrict(d.ptr, probs, list, mut kept),
+            .Err(_) => -1,
+        }
+    }
+    if status != 0 { return [] }
+    let out: Vec<f32> = []
+    let any = false
+    for lang in langs {
+        let p = if d.index_of(lang) is .Some(i) { kept[i] } else { 0.0 }
+        any = any || p > 0.0
+        out.push(p)
+    }
+    if any { out } else { [] }
+}
+
+/// Kurdish has two entries of its own; everything else is listed without its variant.
+priv fn Detector.index_of(d: Detector, lang: str) -> Option<u64> {
+    let whole = std.text.lower(lang)
+    let end = whole.len()
+    for mark in ["-", "_"] { if (try whole.find(mark)).ok() is .Some(at) { end = std.num.min(end, at) } }
+    for wanted in [whole.clone(), whole[..end].clone()] {
+        for i in 0..d.codes.len() { if std.text.lower(d.codes[i]) == wanted { return .Some(i) } }
+    }
+    .None
+}

@@ -1,0 +1,155 @@
+/// Drawing the languages: the short section in the Settings, and the full list.
+namespace tinydictate.flow
+
+/// The section: what is spoken, and the way to all languages.
+pub fn draw_speech(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let n = s.prefs.languages.len()
+    picker_row(s, mut v, p, "language", "Language you speak", spoken_label(s.prefs), .Language)
+    if s.settings.open == .Language {
+        option_list(mut v, p, "language-list") { mut v =>
+            if n > 1 { option_row(mut v, p, "detect", "Detect automatically", "Among the $n you ticked", s.prefs.detect, .Settings(.Languages(.Detect))) }
+            for code in s.prefs.languages {
+                option_row(mut v, p, "l-$code", tinydictate.lang.english_name(code), "", !s.prefs.detect && code == s.prefs.language, .Settings(.Languages(.Speak(code.clone()))))
+            }
+        }
+    }
+    rule(mut v, p, "r1")
+    let names: Vec<str> = []
+    for code in s.prefs.languages { names.push(tinydictate.lang.english_name(code)) }
+    let about = "Ticked: ${and_list(names)}. All ${tinydictate.lang.LANGUAGES.len()} languages can be downloaded here."
+    action_row(mut v, p, "all", ("Your languages", about), "Languages…", .Settings(.Languages(.ShowAll(true))))
+    if s.status.stock.is_busy() { say(mut v, "busy", arriving_label(s.status.stock), 13.0, FACE_MEDIUM, p.soft) }
+}
+
+priv fn arriving_label(stock: tinydictate.lang.Stock) -> str {
+    let waiting = if stock.queue.len() > 0 { ", ${stock.queue.len()} more waiting" } else { "" }
+    let .Some(a) = stock.arriving else { return "Downloading…" }
+    "Downloading ${companions("", a.pack)}: ${a.percent} %$waiting"
+}
+
+pub fn draw_languages(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    // Its own key: the list keeps its own place while scrolling.
+    v.col("languages", ui.Box { h: .Fill }) { mut v =>
+        page(mut v, p, "Languages", COLUMN, { mut v => head_buttons(s, mut v, p) }) { mut v =>
+            say(mut v, "how", "Tick the languages you speak. With more than one, BloodFlow listens for which of them it is, once for each dictation: a sentence that mixes two languages is written in one of them. Speech is always recognised on this computer.", 13.0, FACE_TEXT, p.soft)
+            v.row("search", ui.Box { align: .Center, gap: 8.0, style: input_box(mut v, p) }) { mut v =>
+                icon(mut v, "icon", ICON_SEARCH, 15.0, p.faint)
+                bare_input(mut v, p, "Search languages", s.settings.languages.query) { move text => .Settings(.Languages(.Search(move text))) }
+            }
+            if s.status.stock.is_busy() { say(mut v, "busy", arriving_label(s.status.stock), 13.0, FACE_MEDIUM, p.soft) }
+            let (here, away) = split_languages(s)
+            if here.len() + away.len() == 0 { empty(mut v, p, ICON_SEARCH, "Nothing found", "No language is called “${s.settings.languages.query.trim()}”.") }
+            if here.len() > 0 { list(s, here, mut v, p, "here", "On this computer") }
+            if away.len() > 0 { list(s, away, mut v, p, "away", "To download") }
+        }
+    }
+}
+
+priv fn head_buttons(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let missing = s.status.stock.missing_bytes()
+    if s.status.stock.is_busy() { button(mut v, p, "stop", "Stop all", .Outline, .Settings(.Languages(.Stop("")))) }
+    if missing > 0 { button(mut v, p, "every", "Download all (${size_label(missing)})", .Outline, .Settings(.Languages(.FetchAll))) }
+    button(mut v, p, "back", "Done", .Filled, .Settings(.Languages(.ShowAll(false))))
+}
+
+priv fn list(s: Flow, languages: [tinydictate.lang.Language], mut v: ui.View<Msg>, p: Palette, key: str, title: str) {
+    v.col(key, ui.Box { gap: 10.0 }) { mut v =>
+        say(mut v, "title", title, 15.0, FACE_STRONG, p.text)
+        card(mut v, p, "rows", 0.0, 0.0) { mut v =>
+            for i in 0..languages.len() {
+                if i > 0 { rule(mut v, p, "rule-$i") }
+                language_row(s, languages[i], mut v, p)
+            }
+        }
+    }
+}
+
+priv fn language_row(s: Flow, l: tinydictate.lang.Language, mut v: ui.View<Msg>, p: Palette) {
+    // The pack that is here, else the one to fetch.
+    let here = s.status.stock.pack_of(l.code)
+    let is_here = here is .Some(_)
+    let pack = if here is .Some(name) { name.clone() } else { l.pack.clone() }
+    let on = s.prefs.languages.contains(l.code)
+    let st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 11.0) })
+    v.row("l-${l.code}", ui.Box { align: .Center, gap: 12.0, style: st }) { mut v =>
+        if is_here { tick_box(mut v, p, l, on) }
+        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+            v.row("names", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                say(mut v, "english", l.english, 14.0, FACE_MEDIUM, p.text)
+                if l.own != l.english { say(mut v, "own", l.own, 13.5, FACE_TEXT, p.soft) }
+                if on && (s.prefs.detect || s.prefs.language == l.code) { say(mut v, "used", "In use", 12.0, FACE_MEDIUM, p.accent) }
+            }
+            say(mut v, "about", pack_about(l.code, pack, is_here), 12.5, FACE_TEXT, p.soft)
+            if s.status.stock.state(pack) is .Failed(why) { say(mut v, "failed", why, 12.5, FACE_MEDIUM, p.danger) }
+        }
+        pack_buttons(s, l, pack, mut v, p)
+    }
+}
+
+/// "38 MB · comes with German"
+priv fn pack_about(code: str, pack: str, here: bool) -> str {
+    let size = if tinydictate.lang.pack(pack) is .Some(k) { size_label(if here { k.raw_bytes } else { k.gz_bytes }) } else { "" }
+    let others = companions(code, pack)
+    if others == "" { size } else { "$size · ${if here { "installed" } else { "comes" }} together with $others" }
+}
+
+priv fn tick_box(mut v: ui.View<Msg>, p: Palette, l: tinydictate.lang.Language, on: bool) {
+    let st = v.style(ui.Style {
+        radius: 6.0, border_w: 1.0, border: .Some(if on { p.accent } else { p.faint }), bg: .Some(if on { p.accent } else { p.card }),
+        hover_bg: .Some(if on { p.accent } else { p.quiet }),
+    })
+    v.row("tick", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(.Settings(.Languages(.Tick(l.code.clone(), !on))))
+        v.describe_label("I speak ${l.english}")
+        v.describe_switch(on)
+        if on { icon(mut v, "on", ICON_CHECK, 13.0, p.on_accent) }
+    }
+}
+
+priv fn pack_buttons(s: Flow, l: tinydictate.lang.Language, pack: str, mut v: ui.View<Msg>, p: Palette) {
+    match s.status.stock.state(pack) {
+        .BuiltIn => say_state(mut v, p, "Built in")
+        .Installed => {
+            if s.settings.languages.removing == pack {
+                small_button(mut v, p, "yes", "Remove", true, .Remove(pack.clone()))
+                small_button(mut v, p, "no", "Keep", false, .AskRemove(""))
+            } else {
+                say_state(mut v, p, "Installed")
+                small_button(mut v, p, "remove", "Remove…", false, .AskRemove(pack.clone()))
+            }
+        }
+        .Absent => small_button(mut v, p, "fetch", "Download", false, .Fetch(l.code.clone()))
+        .Failed(_) => small_button(mut v, p, "again", "Try again", false, .Fetch(l.code.clone()))
+        .Waiting => {
+            say_state(mut v, p, "Waiting")
+            small_button(mut v, p, "stop", "Cancel", false, .Stop(pack.clone()))
+        }
+        .Loading { percent } => {
+            progress(mut v, p, percent)
+            say_state(mut v, p, "$percent %")
+            small_button(mut v, p, "stop", "Cancel", false, .Stop(pack.clone()))
+        }
+        .Unpacking => say_state(mut v, p, "Checking…")
+    }
+}
+
+priv fn progress(mut v: ui.View<Msg>, p: Palette, percent: u64) {
+    let back = v.style(ui.Style { bg: .Some(p.quiet), radius: 3.0 })
+    let front = v.style(ui.Style { bg: .Some(p.accent), radius: 3.0 })
+    v.row("bar", ui.Box { w: .Fixed(80.0), h: .Fixed(6.0), style: back }) { mut v =>
+        v.rect("done", ui.Box { w: .Fixed(80.0 * std.num.min(percent, 100).to_f32() / 100.0), h: .Fixed(6.0), style: front })
+    }
+}
+
+priv fn say_state(mut v: ui.View<Msg>, p: Palette, text: str) {
+    v.row("state", ui.Box { w: .Hug }) { mut v => say(mut v, "text", text, 12.5, FACE_MEDIUM, p.soft) }
+}
+
+priv fn small_button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, danger: bool, move msg: LanguagesMsg) {
+    let (bg, fg) = if danger { (p.danger, p.on_accent) } else { (p.quiet, p.text) }
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 6.0), radius: 8.0, bg: .Some(bg), hover_bg: .Some(ui.Color.over_srgb(bg, fg, 0.10)), color: .Some(fg),
+        font: ui.Font.aligned(13.0, FACE_MEDIUM, .Center),
+    })
+    v.button_styled(key, label, st, .Settings(.Languages(move msg)))
+}

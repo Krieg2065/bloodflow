@@ -1,0 +1,32 @@
+/// Files too large for `Web`, which keeps its answer in memory.
+namespace tinydictate.platform
+
+@derive(Copy)
+pub struct Download {
+    /// Bytes on disk so far.
+    got: u64 = 0
+    done: bool = false
+    /// HTTP status, 0 before there is an answer.
+    status: u32 = 0
+    problem: WebProblem = WebProblem.None
+}
+
+/// Files from the web straight to disk. None of these calls wait. Only https, also after a redirect to another host.
+pub service Downloads {
+    /// Fetches `url` into a new file at `path`. More than `max_bytes` is refused. Never 0.
+    /// The file is there only after `done` without a problem; otherwise the service removes it itself, perhaps a
+    /// moment after `cancel`, so every start needs a `path` of its own.
+    fn start(url: str, path: str, max_bytes: u64) -> u64
+    /// For very large files: fetches one of `bytes` bytes and goes on from what an earlier try has left at `path`. What
+    /// has arrived stays there whatever happens, so the caller removes it. `spare`: nobody is waiting for it, so not
+    /// over a connection that costs money; that counts as `Offline`.
+    fn resume(url: str, path: str, bytes: u64, spare: bool) -> u64
+    /// How far it is. `done` is reported once; afterwards, and after `cancel`, `.None`.
+    fn poll(id: u64) -> Option<Download>
+    fn cancel(id: u64)
+    /// Bytes free where `dir` is; 0 when unknown.
+    fn free_space(dir: str) -> u64
+}
+
+/// Without a byte for this long a download has failed.
+pub const DOWNLOAD_IDLE_MS: u32 = 30_000

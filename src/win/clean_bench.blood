@@ -1,0 +1,6 @@
+/// `src/clean/bench.blood` with the Windows layers.
+namespace tinydictate.win.clean_bench
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, tinydictate.win.shell.HelperSys, tinydictate.win.shell.WinHelper } { tinydictate.clean.bench.run() }
+}

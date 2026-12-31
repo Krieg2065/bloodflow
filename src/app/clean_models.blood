@@ -1,0 +1,359 @@
+/// Getting models for the clean-up: download, check, make smaller, and try out. One at a time, a step each turn. The
+/// files are only ever read by the helper program.
+namespace tinydictate.app
+
+/// What must stay free on the disk.
+const SPARE_BYTES: u64 = 500_000_000
+const AGAIN_NS: u64 = 600_000_000_000
+/// A single sentence of the check.
+const TRY_WAIT_NS: u64 = 20_000_000_000
+/// Loading a large model for the first time.
+const TRY_LOAD_NS: u64 = 120_000_000_000
+
+pub struct ModelJob {
+    wanted: tinydictate.clean.Wanted
+    step: tinydictate.flow.CleanStep = .Loading
+    /// Nobody asked for it: it waits for a cheap connection and keeps quiet about small troubles.
+    alone: bool = false
+    /// The user's own file, which stays where it is.
+    path: str = ""
+    load: u64 = 0
+    helper: u64 = 0
+    bytes: u64 = 0
+    /// While trying it out.
+    model: tinydictate.flow.CleanModel = tinydictate.flow.CleanModel {}
+    /// It was just added, and goes again when it cannot be loaded.
+    fresh: bool = false
+    trial: tinydictate.clean.Trial = tinydictate.clean.Trial {}
+    asked_ns: u64 = 0
+}
+
+pub fn App.model_progress(a: App) -> Option<tinydictate.flow.CleanBusy> {
+    let .Some(j) = a.clean.fetch else { return .None }
+    .Some(tinydictate.flow.CleanBusy { name: j.wanted.name.clone(), step: j.step, bytes: j.bytes, total: j.wanted.bytes })
+}
+
+priv fn short_name(sha256: str) -> str { sha256[..std.num.min(16, sha256.len())].clone() }
+
+pub fn App.part_path(a: App, w: tinydictate.clean.Wanted) -> str { std.path.join(a.models_dir(), "${short_name(w.sha256)}.part") }
+
+/// The smaller version the helper makes, or "" when the file stays as it is.
+priv fn App.small_path(a: App, j: ModelJob) -> str {
+    if j.path == "" && tinydictate.clean.is_builtin(j.wanted.sha256) { std.path.join(a.models_dir(), "${short_name(j.wanted.sha256)}-q4.gguf") } else { "" }
+}
+
+pub fn App.models_turn(mut a: App, mut flow: tinydictate.flow.Flow)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Helper, tinydictate.platform.Downloads }
+{
+    if flow.cleaning.rev == 0 { return }
+    if !a.clean.tidied { a.tidy_models(flow.cleaning) }
+    let before = a.model_step()
+    if std.mem.replace(mut a.clean.fetch, .None) is .Some(old) {
+        let job = old
+        if job.alone && job.step == .Loading && a.clean.now.mode != .Local {
+            // What has arrived stays, in case they come back.
+            tinydictate.platform.Downloads.cancel(job.load)
+        } else if a.advance_model(mut job, mut flow) { a.clean.fetch = .Some(job) }
+    } else if a.may_fetch_alone() {
+        a.fetch_model(tinydictate.clean.builtin(), true, mut flow)
+    }
+    if a.model_step() != before { flow.stale = true }
+}
+
+/// Changes when there is something new to draw.
+priv fn App.model_step(a: App) -> str {
+    let .Some(j) = a.clean.fetch else { return a.clean.problem.clone() }
+    "${j.step} ${j.bytes / 4_000_000} ${a.clean.problem}"
+}
+
+priv fn App.may_fetch_alone(a: App) -> bool needs { std.sys.Fs } {
+    a.clean.now.wants_builtin() && a.phase != Phase.Loading && a.phase != Phase.Unavailable && !a.busy() && std.perf.now_ns() >= a.clean.again_ns
+        && tinydictate.flow.knows_some_language(a.settings) && file_there(a.helper_path())
+}
+
+priv fn file_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
+
+pub fn file_bytes(path: str) -> u64 needs { std.sys.Fs } { match (try std.sys.Fs.stat(path)) { .Ok(st) => st.len, .Err(_) => 0 } }
+
+pub fn App.remove_file(a: App, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    if path != "" && file_there(path) && (try std.sys.Fs.remove(path)).is_err() { a.log(.SystemError { area: .Cleanup, code: 0 }) }
+}
+
+/// Once after the start: files of downloads that were never finished, and of models that are gone.
+priv fn App.tidy_models(mut a: App, c: tinydictate.flow.Cleaning) needs { std.sys.Fs, std.sys.Clock } {
+    a.clean.tidied = true
+    let keep: Vec<str> = []
+    for m in c.models { keep.push(m.file.clone()) }
+    if c.wants_builtin() { keep.push("${short_name(tinydictate.clean.builtin().sha256)}.part") }
+    for f in (try std.sys.Fs.list(a.models_dir())).ok() ?? [] {
+        let ours = f.name.ends_with(".part") || f.name.ends_with(".gguf")
+        if ours && !keep.contains(f.name) { a.remove_file(std.path.join(a.models_dir(), f.name)) }
+    }
+}
+
+pub fn App.fetch_model(mut a: App, w: tinydictate.clean.Wanted, alone: bool, mut flow: tinydictate.flow.Flow)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Downloads }
+{
+    if a.clean.fetch is .Some(_) { flow.tell("One model at a time. Wait for the other, or cancel it."); return }
+    a.clean.problem = ""
+    let path = a.part_path(w)
+    if (try std.sys.Fs.make_dir_all(a.models_dir())).is_err() { a.no_model("The folder for models could not be made.", alone); return }
+    let have = file_bytes(path)
+    let free = tinydictate.platform.Downloads.free_space(a.models_dir())
+    let more = if tinydictate.clean.is_builtin(w.sha256) { tinydictate.clean.BUILTIN_SMALL_BYTES } else { 0 }
+    let needs = w.bytes - std.num.min(have, w.bytes) + more + SPARE_BYTES
+    if free != 0 && free < needs {
+        a.no_model("There is not enough free space: ${tinydictate.clean.size_text(needs)} are needed, ${tinydictate.clean.size_text(free)} are free.", alone)
+        return
+    }
+    if alone && have == 0 { tinydictate.platform.Shell.notify("Getting the clean-up model", "${tinydictate.clean.size_text(w.bytes)}, once. You can cancel it on the Style page. Dictation works meanwhile.") }
+    let load = tinydictate.platform.Downloads.resume(w.url, path, w.bytes, alone)
+    a.clean.fetch = .Some(ModelJob { wanted: w.clone(), alone, load, bytes: have })
+}
+
+/// The user's own file, used where it is.
+pub fn App.add_model_file(mut a: App, path: str, mut flow: tinydictate.flow.Flow) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper } {
+    if a.clean.fetch is .Some(_) { flow.tell("One model at a time. Wait for the other, or cancel it."); return }
+    a.clean.problem = ""
+    let bytes = file_bytes(path)
+    if bytes == 0 { a.no_model("This file could not be read.", false); return }
+    let w = tinydictate.clean.Wanted { name: tinydictate.clean.nice_name(path), source: "", url: "", bytes, sha256: "", license: "" }
+    let job = ModelJob { wanted: w, path: path.clone(), step: .Checking }
+    if a.check_model(mut job) { a.clean.fetch = .Some(job) }
+}
+
+priv fn App.no_model(mut a: App, why: str, alone: bool) {
+    a.clean.problem = why.clone()
+    if alone { a.clean.again_ns = std.perf.now_ns() + AGAIN_NS }
+}
+
+/// One step. False when it is over, well or not.
+priv fn App.advance_model(mut a: App, mut j: ModelJob, mut flow: tinydictate.flow.Flow) -> bool
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper, tinydictate.platform.Downloads }
+{
+    match j.step {
+        .Loading => a.watch_load(mut j)
+        .Checking | .Converting => a.watch_check(mut j, mut flow)
+        .Trying => a.watch_trial(mut j, mut flow)
+    }
+}
+
+priv fn App.watch_load(mut a: App, mut j: ModelJob) -> bool needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper, tinydictate.platform.Downloads } {
+    let now = tinydictate.platform.Downloads.poll(j.load) ?? tinydictate.platform.Download { done: true, problem: .Failed }
+    j.bytes = now.got
+    if !now.done { return true }
+    if now.problem == .None && now.got == j.wanted.bytes { return a.check_model(mut j) }
+    if now.problem == .TooLarge { a.remove_file(a.part_path(j.wanted)) }
+    a.no_model(load_text(now, j.alone), j.alone)
+    false
+}
+
+priv fn load_text(now: tinydictate.platform.Download, alone: bool) -> str {
+    match now.problem {
+        .Offline => if alone { "The model is not here yet: there is no internet connection, or it is a metered one. BloodFlow tries again later." } else { "There is no internet connection." }
+        .NoAnswer | .Timeout => "Hugging Face does not answer. Try again later."
+        .Certificate => "The server's certificate is not trusted."
+        .DiskFull => "The disk is full."
+        .NoFile => "The file could not be written."
+        .TooLarge => "The file is not the one that was promised, so it was not kept."
+        _ => match now.status {
+            401 | 403 | 404 => "Hugging Face does not give out this file."
+            200 | 206 => "The download stopped early. Try again to go on from there."
+            0 => "The download failed. Try again to go on from there."
+            _ => "Hugging Face answered with error ${now.status}. Try again later."
+        }
+    }
+}
+
+/// Starts the helper on it. False when that fails.
+priv fn App.start_on(mut a: App, mut j: ModelJob, order: str) -> bool needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper } {
+    j.helper = tinydictate.platform.Helper.start(a.helper_path()) catch { e => {
+        a.log(.SystemError { area: .Cleanup, code: e.code })
+        a.no_model("The clean-up program could not be started.", j.alone)
+        return false
+    } }
+    let _ = tinydictate.platform.Helper.send(j.helper, order)
+    true
+}
+
+priv fn App.check_model(mut a: App, mut j: ModelJob) -> bool needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper } {
+    j.step = .Checking
+    j.bytes = 0
+    let from = if j.path == "" { a.part_path(j.wanted) } else { j.path.clone() }
+    a.start_on(mut j, tinydictate.clean.prepare_order(from, j.wanted.sha256, a.small_path(j)))
+}
+
+priv fn App.watch_check(mut a: App, mut j: ModelJob, mut flow: tinydictate.flow.Flow) -> bool
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper }
+{
+    while tinydictate.platform.Helper.read(j.helper) is .Some(line) {
+        match tinydictate.clean.read_news(line) {
+            .Checking { bytes } => { j.bytes = bytes }
+            .Converting => { j.step = .Converting }
+            .Prepared { sha256, bytes } => {
+                tinydictate.platform.Helper.stop(j.helper)
+                return a.keep_model(mut j, sha256, bytes, mut flow)
+            }
+            .Failed(why) => { a.give_up_check(j, tinydictate.clean.trouble_text(why), why == "digest"); return false }
+            _ => {}
+        }
+    }
+    if tinydictate.platform.Helper.is_running(j.helper) { return true }
+    a.give_up_check(j, "The model could not be checked.", false)
+    false
+}
+
+priv fn App.give_up_check(mut a: App, j: ModelJob, why: str, damaged: bool) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper } {
+    tinydictate.platform.Helper.stop(j.helper)
+    a.remove_file(a.small_path(j))
+    if damaged { a.remove_file(a.part_path(j.wanted)) }
+    a.no_model(why, j.alone)
+}
+
+/// The file is what it should be: into its place, into the list, and on to the trial.
+priv fn App.keep_model(mut a: App, mut j: ModelJob, sha256: str, bytes: u64, mut flow: tinydictate.flow.Flow) -> bool
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper }
+{
+    let part = a.part_path(j.wanted)
+    let digest = if j.path == "" { j.wanted.sha256.clone() } else { sha256.clone() }
+    let speech = if tinydictate.clean.speech_of(digest) == .Cleanup1 { "cleanup1" } else { "chat" }
+    let file = j.path.clone()
+    if j.path == "" {
+        let small = a.small_path(j)
+        file = "${short_name(j.wanted.sha256)}${if small == "" { "" } else { "-q4" }}.gguf"
+        if small != "" { a.remove_file(part) } else if (try std.sys.Fs.rename(part, std.path.join(a.models_dir(), file))).is_err() {
+            a.no_model("The model could not be put in its place.", j.alone)
+            return false
+        }
+    }
+    // The smaller version counts, not what it was made from.
+    let there = file_bytes(if j.path == "" { std.path.join(a.models_dir(), file) } else { file })
+    let m = tinydictate.flow.CleanModel {
+        name: j.wanted.name.clone(), speech: speech.clone(), source: j.wanted.source.clone(), file, own: if j.path == "" { 1 } else { 0 },
+        bytes: (if there == 0 { bytes } else { there }).to_i64(), license: j.wanted.license.clone(),
+    }
+    m.id = (try m.add(std.sys.Clock.wall().ns / 1_000_000)).ok() ?? 0
+    if m.id == 0 || (try flow.reload_cleaning()).is_err() { a.no_model("The model could not be added.", j.alone); return false }
+    j.fresh = true
+    j.model = m
+    a.try_model(mut j)
+}
+
+priv fn App.try_model(mut a: App, mut j: ModelJob) -> bool needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper } {
+    j.step = .Trying
+    j.trial = tinydictate.clean.Trial {}
+    j.asked_ns = std.perf.now_ns()
+    a.start_on(mut j, tinydictate.clean.serve_order(a.model_path(j.model), speech_named(j.model.speech), 60))
+}
+
+/// Runs the check again for a model that is there.
+pub fn App.check_again(mut a: App, id: i64, mut flow: tinydictate.flow.Flow) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper } {
+    if a.clean.fetch is .Some(_) { flow.tell("One model at a time. Wait for the other, or cancel it."); return }
+    let .Some(m) = flow.cleaning.find(id) else { return }
+    a.clean.problem = ""
+    let w = tinydictate.clean.Wanted { name: m.name.clone(), source: "", url: "", bytes: 0, sha256: "", license: "" }
+    let job = ModelJob { wanted: w, path: a.model_path(m), model: m }
+    if a.try_model(mut job) { a.clean.fetch = .Some(job) }
+}
+
+priv fn App.ask_trial(a: App, mut j: ModelJob) needs { tinydictate.platform.Helper } {
+    let _ = a
+    j.asked_ns = std.perf.now_ns()
+    if j.trial.sentence() is .Some(said) {
+        let _ = tinydictate.platform.Helper.send(j.helper, tinydictate.clean.job_order(j.trial.at + 1, speech_named(j.model.speech), said))
+    }
+}
+
+priv fn App.watch_trial(mut a: App, mut j: ModelJob, mut flow: tinydictate.flow.Flow) -> bool
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper }
+{
+    while tinydictate.platform.Helper.read(j.helper) is .Some(line) {
+        let ms = (std.perf.now_ns() - j.asked_ns) / 1_000_000
+        match tinydictate.clean.read_news(line) {
+            .Ready { .. } => a.ask_trial(mut j)
+            .Answer { text, .. } => { j.trial.take(text, ms); a.ask_trial(mut j) }
+            .NoAnswer { .. } => { j.trial.take("", ms); a.ask_trial(mut j) }
+            .Failed(why) => { a.refuse_model(j, tinydictate.clean.trouble_text(why), mut flow); return false }
+            _ => {}
+        }
+        if j.trial.sentence() is .None { a.end_trial(j, mut flow); return false }
+    }
+    let waited = std.perf.now_ns() - j.asked_ns
+    if waited > (if j.trial.at == 0 { TRY_LOAD_NS } else { TRY_WAIT_NS }) {
+        a.refuse_model(j, "This model is too slow for this computer.", mut flow)
+        return false
+    }
+    if tinydictate.platform.Helper.is_running(j.helper) { return true }
+    a.refuse_model(j, "The model stopped while it was tried. It may be too large for this computer.", mut flow)
+    false
+}
+
+priv fn App.end_trial(mut a: App, j: ModelJob, mut flow: tinydictate.flow.Flow) needs { sql.Db, tinydictate.platform.Helper } {
+    tinydictate.platform.Helper.stop(j.helper)
+    let fitness = j.trial.result()
+    let saved = (try tinydictate.flow.note_fitness(j.model.id, fitness.name(), j.trial.pace().to_i64())).is_ok() && (try flow.reload_cleaning()).is_ok()
+    if !saved { a.clean.problem = "The result of the check could not be saved." }
+    flow.tell("${j.model.name}: ${std.text.lower(fitness.text())}, ${j.trial.pace()} ms a sentence")
+}
+
+/// It cannot be used. One that was just added goes again.
+priv fn App.refuse_model(mut a: App, j: ModelJob, why: str, mut flow: tinydictate.flow.Flow)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper }
+{
+    tinydictate.platform.Helper.stop(j.helper)
+    a.no_model(why, false)
+    let done = if j.fresh {
+        if j.model.own == 1 { a.remove_file(a.model_path(j.model)) }
+        (try tinydictate.flow.forget_model(j.model)).is_ok()
+    } else { (try tinydictate.flow.note_fitness(j.model.id, tinydictate.clean.Fitness.Unfit.name(), 0)).is_ok() }
+    if !done || (try flow.reload_cleaning()).is_err() { a.log(.SystemError { area: .Database, code: 0 }) }
+}
+
+/// The user's Cancel. What was already added stays.
+pub fn App.stop_model(mut a: App, mut flow: tinydictate.flow.Flow)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper, tinydictate.platform.Downloads }
+{
+    let .Some(j) = std.mem.replace(mut a.clean.fetch, .None) else { return }
+    if j.step == .Loading { tinydictate.platform.Downloads.cancel(j.load) } else { tinydictate.platform.Helper.stop(j.helper) }
+    a.clean.problem = ""
+    if j.step == .Trying || j.path != "" { return }
+    a.remove_file(a.part_path(j.wanted))
+    a.remove_file(a.small_path(j))
+    if tinydictate.clean.is_builtin(j.wanted.sha256) && ((try tinydictate.flow.decline_builtin()).is_err() || (try flow.reload_cleaning()).is_err()) {
+        a.log(.SystemError { area: .Database, code: 0 })
+    }
+}
+
+/// After the user removed a model from the list.
+pub fn App.drop_model(mut a: App, m: tinydictate.flow.CleanModel, mut flow: tinydictate.flow.Flow)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper, tinydictate.platform.Downloads }
+{
+    if a.clean.fetch is .Some(j) && j.model.id == m.id && j.step == .Trying { a.stop_model(mut flow) }
+    a.sleep_helper()
+    if m.own == 1 { a.remove_file(a.model_path(m)) }
+}
+
+pub fn App.clean_request(mut a: App, request: tinydictate.flow.CleanRequest, mut flow: tinydictate.flow.Flow)
+    needs {
+        sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Dialogs, tinydictate.platform.Hotkey,
+        tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Helper, tinydictate.platform.Downloads,
+    }
+{
+    match request {
+        .Fetch(w) => a.fetch_model(w, false, mut flow)
+        .File => { if a.pick_path("Choose a model", ["gguf"]) is .Some(path) { a.add_model_file(path, mut flow) } }
+        .Stop => a.stop_model(mut flow)
+        .Remove(m) => a.drop_model(m, mut flow)
+        .Check(id) => a.check_again(id, mut flow)
+        .RouterKey => {
+            let said = a.save_key_of(.OpenRouter)
+            a.look_for_router_key()
+            if said != "" { flow.inbox.push(.Toast(said)) }
+        }
+        .RouterForget => {
+            flow.inbox.push(.Toast(a.remove_key_of(.OpenRouter)))
+            a.look_for_router_key()
+        }
+        .RouterTest => a.test_router(mut flow)
+    }
+}

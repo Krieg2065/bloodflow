@@ -1,0 +1,98 @@
+/// The building blocks every page uses, so that they all look and behave alike.
+namespace tinydictate.flow
+
+/// How wide a page's content gets.
+pub const COLUMN: f32 = 800.0
+pub const WIDE: f32 = 1044.0
+
+pub fn font(size: f32, face: u8) -> ui.Font { ui.Font.sized(size, face) }
+
+/// Text in one line of the page's type: size, face and colour.
+pub fn say(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: font(size, face), color: .Some(color) })
+    v.text(key, text, st)
+}
+
+pub fn icon(mut v: ui.View<Msg>, key: str, glyph: str, size: f32, color: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font.aligned(size, FACE_ICON, .Center), color: .Some(color) })
+    v.text_box(key, glyph, .Fixed(size + 4.0), .Fixed(size + 4.0), st)
+}
+
+/// A page: a centred, scrolling column with a title and buttons on its right.
+pub fn page(mut v: ui.View<Msg>, p: Palette, title: str, width: f32, actions: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> ()) {
+    v.scroll("page", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(40.0, 40.0) }) { mut v =>
+        v.col("column", ui.Box { max_w: width, gap: 24.0 }) { mut v =>
+            v.row("head", ui.Box { align: .Center, gap: 8.0, min_h: 36.0 }) { mut v =>
+                say(mut v, "title", title, 24.0, FACE_STRONG, p.text)
+                v.space()
+                actions(mut v)
+            }
+            body(mut v)
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ButtonKind { Filled, Quiet, Outline }
+
+pub fn button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, kind: ButtonKind, move msg: Msg) {
+    let (bg, fg) = match kind {
+        .Filled => (p.ink, p.on_ink),
+        .Quiet => (p.quiet, p.text),
+        .Outline => (p.card, p.text),
+    }
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(16.0, 9.0), radius: 8.0, bg: .Some(bg), hover_bg: .Some(ui.Color.over_srgb(bg, fg, 0.10)),
+        color: .Some(fg), font: ui.Font.aligned(14.0, FACE_MEDIUM, .Center),
+        border_w: if kind == .Outline { 1.0 } else { 0.0 }, border: .Some(p.line),
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+/// A small picture button. `label` is its name for the screen reader.
+pub fn icon_button(mut v: ui.View<Msg>, p: Palette, key: str, glyph: str, label: str, move msg: Msg) {
+    square_button(mut v, p, 32.0, key, glyph, label, move msg)
+}
+
+pub fn square_button(mut v: ui.View<Msg>, p: Palette, side: f32, key: str, glyph: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(p.quiet) })
+    v.row(key, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "icon", glyph, 17.0, p.soft)
+    }
+    let _ = label
+}
+
+/// A rounded box with a hairline.
+pub fn card(mut v: ui.View<Msg>, p: Palette, key: str, pad: f32, gap: f32, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(p.card), radius: 16.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(pad), clip_children: true })
+    v.col(key, ui.Box { gap, style: st }) { mut v => body(mut v) }
+}
+
+pub fn rule(mut v: ui.View<Msg>, p: Palette, key: str) {
+    let st = v.style(ui.Style { bg: .Some(p.line) })
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: st })
+}
+
+/// The large introduction at the top of a page, in the brand's serif, on a dark red gradient.
+pub fn banner(mut v: ui.View<Msg>, title: str, text: str, body: |mut ui.View<Msg>| -> ()) {
+    let white = ui.Color.from_rgb(0xFFF8F2, 1.0)
+    let st = v.style(ui.Style {
+        radius: 18.0, pad: ui.Insets.all(26.0), clip_children: true,
+        gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x3A0D12, 1.0), to: ui.Color.from_rgb(0x8E2A2A, 1.0) }),
+    })
+    v.col("banner", ui.Box { gap: 10.0, style: st }) { mut v =>
+        say(mut v, "title", title, 31.0, FACE_SERIF, white)
+        say(mut v, "text", text, 14.0, FACE_TEXT, white.with_alpha(0.86))
+        body(mut v)
+    }
+}
+
+/// What a list shows when it has nothing: says why, and what to do.
+pub fn empty(mut v: ui.View<Msg>, p: Palette, glyph: str, title: str, text: str) {
+    v.col("empty", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(24.0, 56.0) }) { mut v =>
+        icon(mut v, "icon", glyph, 26.0, p.faint)
+        say(mut v, "title", title, 15.0, FACE_STRONG, p.text)
+        say(mut v, "text", text, 13.0, FACE_TEXT, p.soft)
+    }
+}

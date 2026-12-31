@@ -1,0 +1,78 @@
+/// Tables as text, the way spreadsheets read and write them.
+namespace tinydictate.flow
+
+const BOM: str = "\u{feff}"
+
+/// Rows of cells. Understands quoted cells with line breaks, and semicolons, which some countries' Excel writes.
+/// Empty lines are left out.
+pub fn read_csv(text: str) -> Vec<Vec<str>> {
+    let body = if text.starts_with(BOM) { text[BOM.len()..].clone() } else { text.clone() }
+    let comma = separator_of(body)
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let cell = std.text.Builder.new()
+    let quoted = false
+    let any = false
+    let at: u64 = 0
+    while at < body.len() {
+        let c = std.text.scalar_at(body, at)
+        let next = at + width_of(c)
+        if quoted {
+            if c != '"' { cell.push_char(std.text.Char(c)) }
+            else if next < body.len() && body.byte(next) == '"' { cell.push_char('"'); next += 1 }
+            else { quoted = false }
+        } else if c == '"' && cell.len() == 0 {
+            quoted = true
+            any = true
+        } else if c == comma {
+            row.push(std.mem.replace(mut cell, std.text.Builder.new()).finish())
+            any = true
+        } else if c == '\n' || c == '\r' {
+            if any || cell.len() > 0 {
+                row.push(std.mem.replace(mut cell, std.text.Builder.new()).finish())
+                rows.push(std.mem.replace(mut row, []))
+            }
+            any = false
+        } else { cell.push_char(std.text.Char(c)) }
+        at = next
+    }
+    if any || cell.len() > 0 {
+        row.push(cell.finish())
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn separator_of(body: str) -> u32 {
+    for c in body.chars() {
+        if c == ',' || c == ';' || c == '\t' { return c }
+        if c == '\n' { break }
+    }
+    ','
+}
+
+pub fn write_csv(rows: [Vec<str>]) -> str {
+    let out = ""
+    for row in rows {
+        for i in 0..row.len() {
+            if i > 0 { out.push(",") }
+            let plain = !row[i].contains(",") && !row[i].contains(";") && !row[i].contains("\t") && !row[i].contains("\"") && !row[i].contains("\n") && !row[i].contains("\r")
+            if plain && row[i].trim() == row[i] { out.push(row[i]) } else { out.push("\"${row[i].replace("\"", "\"\"")}\"") }
+        }
+        out.push("\r\n")
+    }
+    out
+}
+
+test "tables survive writing and reading" {
+    let rows: Vec<Vec<str>> = [["phrase", "text"], ["sig", "Best,\nA \"B\""], ["ім'я; x", ""], [" pad", "🙂"]]
+    let back = read_csv(write_csv(rows))
+    assert back.len() == 4
+    for i in 0..4u64 { for j in 0..2u64 { assert back[i][j] == rows[i][j] } }
+}
+
+test "other spreadsheets' tables are read too" {
+    let rows = read_csv("\u{feff}a;b,c\r\n\r\n\"x\";\n")
+    assert rows.len() == 2 && rows[0][0] == "a" && rows[0][1] == "b,c" && rows[1][0] == "x" && rows[1][1] == ""
+    assert read_csv("").len() == 0 && read_csv("one\ntwo").len() == 2
+}

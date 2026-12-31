@@ -1,0 +1,228 @@
+/// Meetings, their lines and folders in the database. A line is written the moment it is recognised.
+namespace tinydictate.flow
+
+@derive(sql.Row, Eq, Show)
+pub struct Meeting {
+    id: i64
+    title: str
+    started_ms: i64
+    /// 0 while it is being recorded.
+    ended_ms: i64
+    notes: str
+    summary: str
+    /// 0 for none.
+    folder: i64
+    source: str
+}
+
+/// `at_ms` counts from the start of the meeting. An imported transcript without times has 0 everywhere.
+@derive(sql.Row, Eq, Show)
+pub struct Line { id: i64, at_ms: i64, speaker: str, text: str }
+
+@derive(sql.Row, Eq, Show)
+pub struct Folder { id: i64, name: str, meetings: i64 }
+
+/// `meeting_lines.speaker` for a recording; an imported transcript may have names, or "".
+pub const SPEAKER_ME: str = "me"
+pub const SPEAKER_OTHERS: str = "others"
+
+pub fn speaker_name(speaker: str) -> str {
+    if speaker == SPEAKER_ME { "Me" } else if speaker == SPEAKER_OTHERS { "Others" } else { speaker.clone() }
+}
+
+pub fn speaker_of(voice: tinydictate.core.Voice) -> str {
+    match voice { .Me => SPEAKER_ME, .Others => SPEAKER_OTHERS, .File => "" }
+}
+
+pub fn Meeting.name(m: Meeting) -> str {
+    let title = m.title.trim()
+    if title.is_empty() { "Untitled meeting" } else { title }
+}
+
+/// Length; 0 while recording or when unknown.
+pub fn Meeting.length_ms(m: Meeting) -> i64 { std.num.max(m.ended_ms - m.started_ms, 0) }
+
+pub fn begin_meeting(title: str, now_ms: i64, source: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO meetings(title, started_ms, source) VALUES($title, $now_ms, $source) RETURNING id".scalar<i64>()?
+}
+
+pub fn end_meeting(id: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE meetings SET ended_ms = MAX($now_ms, started_ms) WHERE id = $id".exec()?
+}
+
+/// Closes meetings that a crash or a power cut left open, at their last line. Returns how many. Call at start only.
+pub fn recover_meetings() -> i64 needs { sql.Db } fails { sql.Error } {
+    let open = sql"SELECT COUNT(*) FROM meetings WHERE ended_ms IS NULL".scalar<i64>()?
+    if open > 0 {
+        let _ = sql"UPDATE meetings SET ended_ms = started_ms + COALESCE((SELECT MAX(at_ms) FROM meeting_lines WHERE meeting_id = meetings.id), 0) WHERE ended_ms IS NULL".exec()?
+    }
+    open
+}
+
+/// Newest first. `folder` 0 is every meeting. Finds words in titles, notes and transcripts, in any script and case.
+pub fn list_meetings(query: str, folder: i64) -> Vec<Meeting> needs { sql.Db } fails { sql.Error } {
+    let all = sql"SELECT id, title, started_ms, COALESCE(ended_ms, 0) AS ended_ms, notes, summary, COALESCE(folder_id, 0) AS folder, source FROM meetings WHERE $folder = 0 OR folder_id = $folder ORDER BY started_ms DESC, id DESC".query_as<Meeting>()?
+    let wanted = std.text.lower(query.trim())
+    if wanted.is_empty() { return all }
+    // SQLite folds the case of Latin letters only, so the usual spellings of the others are tried one by one.
+    let upper = std.text.upper(wanted)
+    let first = std.text.next_grapheme(wanted, 0)
+    let capital = "${std.text.upper(wanted[..first])}${wanted[first..]}"
+    let said = sql"SELECT DISTINCT meeting_id AS id FROM meeting_lines WHERE INSTR(LOWER(text), $wanted) OR INSTR(text, $capital) OR INSTR(text, $upper)".query_as<Id>()?
+    all.retain { m =>
+        std.text.lower(m.title).contains(wanted) || std.text.lower(m.notes).contains(wanted) || has_id(said, m.id)
+    }
+    all
+}
+
+@derive(sql.Row, Copy)
+priv struct Id { id: i64 }
+
+priv fn has_id(ids: [Id], id: i64) -> bool {
+    for i in ids { if i.id == id { return true } }
+    false
+}
+
+pub fn meeting_with(id: i64) -> Option<Meeting> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, title, started_ms, COALESCE(ended_ms, 0) AS ended_ms, notes, summary, COALESCE(folder_id, 0) AS folder, source FROM meetings WHERE id = $id".query_opt<Meeting>()?
+}
+
+/// Finished meetings that began at `from_ms` or later.
+pub fn meetings_since(from_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM meetings WHERE started_ms >= $from_ms AND ended_ms IS NOT NULL".scalar<i64>()?
+}
+
+pub fn load_lines(meeting: i64) -> Vec<Line> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, at_ms, speaker, text FROM meeting_lines WHERE meeting_id = $meeting ORDER BY at_ms, id".query_as<Line>()?
+}
+
+pub fn add_line(meeting: i64, at_ms: i64, speaker: str, text: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO meeting_lines(meeting_id, at_ms, speaker, text) VALUES($meeting, $at_ms, $speaker, $text)".exec()?
+}
+
+/// How far apart the same words may turn up on both sides.
+const ECHO_MS: i64 = 6_000
+
+/// Saves a recognised line. Without headphones the microphone hears the others from the loudspeaker; those words
+/// belong to the others, so they are kept out of "Me", whichever of the two lines comes first.
+pub fn add_heard(meeting: i64, line: tinydictate.core.HeardLine) needs { sql.Db } fails { sql.Error } {
+    let from = line.at_ms - ECHO_MS
+    let to = line.end_ms + ECHO_MS
+    if line.voice == .Me {
+        let theirs = sql"SELECT id, at_ms, speaker, text FROM meeting_lines WHERE meeting_id = $meeting AND speaker = $SPEAKER_OTHERS AND at_ms BETWEEN $from - 30000 AND $to".query_as<Line>()?
+        let around = ""
+        for t in theirs { around.push(" "); around.push(t.text) }
+        if is_echo(line.text, around) { return }
+    } else if line.voice == .Others {
+        let mine = sql"SELECT id, at_ms, speaker, text FROM meeting_lines WHERE meeting_id = $meeting AND speaker = $SPEAKER_ME AND at_ms BETWEEN $from AND $to".query_as<Line>()?
+        for m in mine {
+            if is_echo(m.text, line.text) { let _ = sql"DELETE FROM meeting_lines WHERE id = ${m.id}".exec()? }
+        }
+    }
+    add_line(meeting, line.at_ms, speaker_of(line.voice), line.text)?
+}
+
+/// Whether most words of `mine` were said in `theirs`, in order. Short answers such as "yes" stay.
+pub fn is_echo(mine: str, theirs: str) -> bool {
+    let a = plain_words(mine)
+    let b = plain_words(theirs)
+    if a.len() < 4 { return false }
+    let found: u64 = 0
+    let from: u64 = 0
+    for w in a {
+        for i in from..b.len() {
+            if b[i] == w {
+                found += 1
+                from = i + 1
+                break
+            }
+        }
+    }
+    found * 3 >= a.len() * 2
+}
+
+priv fn plain_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in std.text.lower(text).chars() {
+        if std.text.is_alphanumeric(c) { word.push(std.text.from_scalar(c)) } else if !word.is_empty() {
+            out.push(word.clone())
+            word = ""
+        }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+pub fn rename_meeting(id: i64, title: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE meetings SET title = $title WHERE id = $id".exec()?
+}
+
+pub fn save_meeting_notes(id: i64, notes: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE meetings SET notes = $notes WHERE id = $id".exec()?
+}
+
+pub fn save_summary(id: i64, summary: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE meetings SET summary = $summary WHERE id = $id".exec()?
+}
+
+/// `folder` 0 takes the meeting out of its folder.
+pub fn move_meeting(id: i64, folder: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE meetings SET folder_id = NULLIF($folder, 0) WHERE id = $id".exec()?
+}
+
+/// A deleted meeting, whole, so that it can be put back.
+pub struct DeletedMeeting { meeting: Meeting, lines: Vec<Line> }
+
+pub fn delete_meeting(id: i64) -> Option<DeletedMeeting> needs { sql.Db } fails { sql.Error } {
+    let .Some(meeting) = meeting_with(id)? else { return .None }
+    let lines = load_lines(id)?
+    let _ = sql"DELETE FROM meeting_lines WHERE meeting_id = $id".exec()?
+    let _ = sql"DELETE FROM meetings WHERE id = $id".exec()?
+    .Some(DeletedMeeting { meeting: move meeting, lines: move lines })
+}
+
+pub fn restore_meeting(d: DeletedMeeting) needs { sql.Db } fails { sql.Error } {
+    let m = d.meeting
+    let _ = sql"INSERT INTO meetings(id, title, started_ms, ended_ms, notes, summary, folder_id, source) VALUES(${m.id}, ${m.title}, ${m.started_ms}, ${m.ended_ms}, ${m.notes}, ${m.summary}, (SELECT id FROM folders WHERE id = ${m.folder}), ${m.source})".exec()?
+    for l in d.lines { add_line(m.id, l.at_ms, l.speaker, l.text)? }
+}
+
+pub fn load_folders() -> Vec<Folder> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, (SELECT COUNT(*) FROM meetings WHERE folder_id = folders.id) AS meetings FROM folders ORDER BY name COLLATE NOCASE, id".query_as<Folder>()?
+}
+
+pub fn add_folder(name: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO folders(name) VALUES($name) RETURNING id".scalar<i64>()?
+}
+
+/// Its meetings stay, without a folder.
+pub fn delete_folder(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE meetings SET folder_id = NULL WHERE folder_id = $id".exec()?
+    let _ = sql"DELETE FROM folders WHERE id = $id".exec()?
+}
+
+/// The transcript alone, one line each: "0:14  Me: Good morning".
+pub fn transcript_text(lines: [Line]) -> str {
+    let timed = false
+    for l in lines { if l.at_ms > 0 { timed = true } }
+    let out = ""
+    for l in lines {
+        if timed { out.push("${clock_span(l.at_ms)}  ") }
+        if !l.speaker.is_empty() { out.push("${speaker_name(l.speaker)}: ") }
+        out.push(l.text)
+        out.push("\n")
+    }
+    out
+}
+
+/// Everything about a meeting, for files and the clipboard.
+pub fn meeting_text(m: Meeting, lines: [Line], z: Zone) -> str {
+    let out = "${m.name()}\n${std.time.format_civil(z.local(m.started_ms), "%Y-%m-%d %H:%M")}"
+    if m.length_ms() > 0 { out.push(", ${span_text(m.length_ms())}") }
+    out.push("\n")
+    if !m.summary.trim().is_empty() { out.push("\nSummary\n\n${m.summary.trim()}\n") }
+    if !m.notes.trim().is_empty() { out.push("\nNotes\n\n${m.notes.trim()}\n") }
+    if lines.len() > 0 { out.push("\nTranscript\n\n${transcript_text(lines)}") }
+    out
+}

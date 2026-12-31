@@ -1,0 +1,246 @@
+/// Drawing the Settings page.
+namespace tinydictate.flow
+
+pub fn draw_settings(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    if s.settings.languages.all { return draw_languages(s, mut v, p) }
+    page(mut v, p, "Settings", COLUMN, { mut _v => }) { mut v =>
+        access_card(s, mut v, p)
+        section(mut v, p, "dictation", "Dictation") { mut v => draw_dictation(s, mut v, p) }
+        section(mut v, p, "speech", "Languages") { mut v => draw_speech(s, mut v, p) }
+        section(mut v, p, "clean", "Clean-up") { mut v => draw_clean(s, mut v, p) }
+        section(mut v, p, "app", "This program") { mut v =>
+            switch_row(mut v, p, "login", "Start at login", "", s.prefs.launch_at_login, .Settings(.Login(!s.prefs.launch_at_login)))
+            rule(mut v, p, "r1")
+            switch_row(mut v, p, "dark", "Dark mode", "", s.dark, .ToggleDark)
+        }
+        section(mut v, p, "updates", "Updates") { mut v => draw_updates(s, mut v, p) }
+        section(mut v, p, "ai", "AI provider") { mut v => draw_ai(s, mut v, p) }
+        section(mut v, p, "mcp", "Integrations") { mut v => draw_mcp(s, mut v, p) }
+        section(mut v, p, "data", "Privacy and data") { mut v => draw_data(s, mut v, p) }
+    }
+}
+
+pub fn section(mut v: ui.View<Msg>, p: Palette, key: str, title: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 10.0 }) { mut v =>
+        say(mut v, "title", title, 15.0, FACE_STRONG, p.text)
+        card(mut v, p, "card", 20.0, 16.0) { mut v => body(mut v) }
+    }
+}
+
+/// A setting with a value; a click shows the choices.
+pub fn picker_row(s: Flow, mut v: ui.View<Msg>, p: Palette, key: str, name: str, value: str, which: Picker) {
+    let open = s.settings.open == which
+    v.row(key, ui.Box { align: .Center, gap: 16.0, min_h: 34.0 }) { mut v =>
+        say(mut v, "name", name, 15.0, FACE_MEDIUM, p.text)
+        v.space()
+        let st = v.style(ui.Style { bg: .Some(p.card), hover_bg: .Some(p.quiet), radius: 9.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(12.0, 0.0) })
+        v.row("value", ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, gap: 8.0, style: st }) { mut v =>
+            v.on_click(.Settings(.Pick(which)))
+            v.describe_label("$name: $value")
+            say(mut v, "text", shorten(value, 48), 13.5, FACE_MEDIUM, p.text)
+            icon(mut v, "icon", if open { ICON_DOWN } else { ICON_NEXT }, 14.0, p.soft)
+        }
+    }
+}
+
+pub fn option_list(mut v: ui.View<Msg>, p: Palette, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(p.well), radius: 12.0, pad: ui.Insets.all(6.0) })
+    v.col(key, ui.Box { gap: 2.0, style: st }) { mut v => body(mut v) }
+}
+
+pub fn option_row(mut v: ui.View<Msg>, p: Palette, key: str, name: str, about: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(p.quiet), pad: ui.Insets.xy(12.0, 0.0) })
+    v.row(key, ui.Box { h: .Fixed(36.0), align: .Center, gap: 10.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label("$name${if on { ", chosen" } else { "" }}")
+        say(mut v, "name", name, 13.5, FACE_MEDIUM, p.text)
+        if about != "" { say(mut v, "about", about, 12.5, FACE_TEXT, p.soft) }
+        v.space()
+        if on { icon(mut v, "on", ICON_CHECK, 15.0, p.accent) }
+    }
+}
+
+priv fn mic_label(s: Flow) -> str {
+    if s.prefs.microphone == "" { return "System default" }
+    for m in s.status.mics { if m.id == s.prefs.microphone { return m.name.clone() } }
+    "Not connected"
+}
+
+priv fn draw_dictation(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    if s.status.problem != "" { say(mut v, "problem", "The speech model is not loaded: ${s.status.problem}", 13.0, FACE_MEDIUM, p.danger) }
+    picker_row(s, mut v, p, "talk", "Hold to talk", s.status.talk_key, .TalkKey)
+    if s.settings.open == .TalkKey {
+        option_list(mut v, p, "talk-list") { mut v =>
+            for i in 0..s.status.talk_keys.len() {
+                let (key, name) = s.status.talk_keys[i]
+                option_row(mut v, p, "k-$i", name, "", key == s.prefs.talk_key, .Settings(.TalkKey(key)))
+            }
+        }
+    }
+    if s.status.talk_key_doubt != "" { hint_line(mut v, p, "talk-doubt", ICON_ALERT, s.status.talk_key_doubt, p.text) }
+    rule(mut v, p, "r1")
+    picker_row(s, mut v, p, "mic", "Microphone", mic_label(s), .Mic)
+    if s.settings.open == .Mic {
+        option_list(mut v, p, "mic-list") { mut v =>
+            option_row(mut v, p, "default", "System default", "", s.prefs.microphone == "", .Settings(.Mic("")))
+            for i in 0..s.status.mics.len() {
+                let m = s.status.mics[i]
+                option_row(mut v, p, "m-$i", shorten(m.name, 60), "", m.id == s.prefs.microphone, .Settings(.Mic(m.id.clone())))
+            }
+        }
+    }
+    rule(mut v, p, "r2")
+    switch_row(mut v, p, "live", "Type while I speak", "Off: the text appears once, when you let go of the key.", s.prefs.stream_while_speaking, .Settings(.Live(!s.prefs.stream_while_speaking)))
+    rule(mut v, p, "r3")
+    switch_row(mut v, p, "sounds", "Sounds", "A short sound when listening starts and stops.", s.prefs.sounds, .Settings(.Sounds(!s.prefs.sounds)))
+}
+
+priv fn provider_about(which: tinydictate.ai.Provider) -> str {
+    match which {
+        .Off => "Nothing is ever sent"
+        .Ollama => "A model on this computer, free"
+        .Anthropic => "Claude models, with your own key"
+        .OpenAi => "OpenAI, or any server that speaks its language"
+        .OpenRouter => "Many models with one key"
+    }
+}
+
+priv fn draw_ai(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let c = s.tools.ai
+    say(mut v, "what", if c.provider == .Off { "Transforms need an AI model. Dictation works without one." } else { where_it_goes(c) }, 13.0, FACE_TEXT, p.soft)
+    picker_row(s, mut v, p, "provider", "Provider", c.provider.title(), .Provider)
+    if s.settings.open == .Provider {
+        option_list(mut v, p, "provider-list") { mut v =>
+            for which in tinydictate.ai.PROVIDERS {
+                option_row(mut v, p, "p-${which.name()}", which.title(), provider_about(which), which == c.provider, .Settings(.Provider(which)))
+            }
+        }
+    }
+    if c.provider == .Off { return }
+    rule(mut v, p, "r1")
+    text_row(mut v, p, "model", "Model", (c.provider.suggested_model(), s.settings.model.clone())) { move t => .Settings(.Model(move t)) }
+    if c.provider.own_base() {
+        text_row(mut v, p, "base", "Address", (c.provider.usual_base(), s.settings.base.clone())) { move t => .Settings(.Base(move t)) }
+    }
+    if c.provider != .Ollama { key_row(s, mut v, p) }
+    if s.settings.problem != "" { say(mut v, "problem", s.settings.problem, 13.0, FACE_MEDIUM, p.danger) }
+    v.row("test", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.col("outcome", ui.Box {}) { mut v =>
+            let t = s.settings
+            if t.testing { say(mut v, "wait", "Waiting for an answer…", 13.0, FACE_MEDIUM, p.soft) }
+            else if t.outcome != "" { say(mut v, "said", t.outcome, 13.0, FACE_MEDIUM, if t.test_ok { p.good } else { p.danger }) }
+            else { say(mut v, "hint", "The test sends one made-up sentence.", 13.0, FACE_TEXT, p.faint) }
+        }
+        if s.settings.ai_changed(c) { button(mut v, p, "save", "Save", .Filled, .Settings(.SaveAi)) }
+        button(mut v, p, "go", "Test", .Outline, .Settings(.Test))
+    }
+}
+
+/// The hint is what applies while the field is empty.
+priv fn text_row(mut v: ui.View<Msg>, p: Palette, key: str, name: str, texts: (str, str), send: |move str| -> Msg) {
+    let (hint, value) = texts
+    v.row(key, ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+        say(mut v, "name", name, 15.0, FACE_MEDIUM, p.text)
+        v.space()
+        v.row("box", ui.Box { w: .Fixed(340.0) }) { mut v => input(mut v, p, "input", hint, value, .Settings(.SaveAi), send) }
+    }
+}
+
+priv fn key_row(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let store = if std.os.target() is .Windows { "Windows Credential Manager" } else { "the Keychain" }
+    v.row("key", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+            say(mut v, "name", "Key", 15.0, FACE_MEDIUM, p.text)
+            let about = if s.status.has_key { "Saved in $store, and only there." }
+                else if s.tools.ai.needs_key() { "Not set yet. It will be kept in $store, and only there." }
+                else { "Not set. A server on this computer may not need one." }
+            say(mut v, "about", about, 13.0, FACE_TEXT, p.soft)
+        }
+        if s.status.has_key { button(mut v, p, "remove", "Remove", .Quiet, .Settings(.RemoveKey)) }
+        button(mut v, p, "set", if s.status.has_key { "Replace" } else { "Add key" }, .Outline, .Settings(.Key))
+    }
+}
+
+/// What the first row of "Updates" says.
+pub fn update_text(u: UpdateStatus) -> str {
+    match u.step {
+        .Asking => "Looking for a new version…"
+        .Loading => "Getting version ${u.next}: ${if u.total == 0 { 0 } else { u.got * 100 / u.total }} %"
+        .Checking => "Checking version ${u.next}…"
+        .Ready => if std.os.target() is .Windows { "Version ${u.next} is ready. It is installed while you are away, or now if you like." }
+            else { "Version ${u.next} is ready. It is installed when you quit, while you are away, or now if you like." }
+        .Rest => if u.problem != "" { u.problem.clone() } else if u.newest { "This is the newest version." } else { "An alpha: it works, but expect rough edges." }
+    }
+}
+
+priv fn draw_updates(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let u = s.status.update
+    v.row("version", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+            say(mut v, "name", "BloodFlow ${u.version} (alpha)", 15.0, FACE_MEDIUM, p.text)
+            say(mut v, "about", update_text(u), 13.0, FACE_TEXT, p.soft)
+        }
+        if u.step == .Ready { button(mut v, p, "restart", "Restart to update", .Filled, .Settings(.RestartToUpdate)) }
+        if u.step == .Rest { button(mut v, p, "look", "Check now", .Outline, .Settings(.LookForUpdate)) }
+    }
+    rule(mut v, p, "r1")
+    switch_row(mut v, p, "auto", "Update by itself", "Asks GitHub for the newest version now and then, and downloads it. Nothing about you is sent, but as with any website GitHub sees your internet address.", s.prefs.check_updates, .Settings(.Updates(!s.prefs.check_updates)))
+}
+
+priv fn draw_mcp(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let t = s.settings
+    switch_row(mut v, p, "on", "Let AI assistants read BloodFlow (MCP)", "An assistant you connect can search your dictations, notes and meetings. What it reads goes wherever that assistant sends it.", t.mcp_on, .Settings(.Mcp(!t.mcp_on)))
+    if !t.mcp_on { return }
+    rule(mut v, p, "r1")
+    switch_row(mut v, p, "write", "Let them add notes", "Only new notes. They can never change or delete anything.", t.mcp_write, .Settings(.McpWrite(!t.mcp_write)))
+    rule(mut v, p, "r2")
+    v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.col("text", ui.Box {}) { mut v => say(mut v, "how", "Paste this into your assistant's MCP configuration, then restart it.", 13.0, FACE_TEXT, p.soft) }
+        button(mut v, p, "copy", "Copy", .Outline, .Settings(.CopyMcp))
+    }
+    let st = v.style(ui.Style { bg: .Some(p.well), radius: 12.0, pad: ui.Insets.all(14.0) })
+    v.col("config", ui.Box { style: st }) { mut v => say(mut v, "text", mcp_config(s.status.program), 12.5, FACE_TEXT, p.text) }
+}
+
+priv fn draw_data(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let k = s.settings.keeping
+    say(mut v, "where", "Everything is stored on this computer only. Speech is recognised here, and the sound of a dictation is never saved.", 13.0, FACE_TEXT, p.soft)
+    switch_row(mut v, p, "keep", "Keep a history of dictations", "Off: new dictations are typed and then forgotten. Home and Insights stay as they are.", k.on, .Settings(.KeepOn(!k.on)))
+    if k.on {
+        rule(mut v, p, "r1")
+        picker_row(s, mut v, p, "days", "Keep them", keep_label(k.days), .Keep)
+        if s.settings.open == .Keep {
+            option_list(mut v, p, "days-list") { mut v =>
+                for d in KEEP_DAYS { option_row(mut v, p, "d-$d", keep_label(d), if d == 0 { "" } else { "Older ones are deleted at once" }, d == k.days, .Settings(.KeepDays(d))) }
+            }
+        }
+    }
+    rule(mut v, p, "r2")
+    action_row(mut v, p, "export", ("Export everything", "One JSON file with dictations, notes, meetings, dictionary, snippets and transforms."), "Export", .Settings(.Export))
+    rule(mut v, p, "r3")
+    delete_row(s, mut v, p, "history", "Delete the dictation history", "Deletes every saved dictation. Notes and meetings stay.", .DeleteHistory)
+    rule(mut v, p, "r4")
+    delete_row(s, mut v, p, "all", "Delete everything", "Deletes dictations, notes, meetings, dictionary, snippets, your own transforms and stored keys.", .DeleteAll)
+}
+
+pub fn action_row(mut v: ui.View<Msg>, p: Palette, key: str, words: (str, str), act: str, move msg: Msg) {
+    let (name, about) = words
+    v.row(key, ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+            say(mut v, "name", name, 15.0, FACE_MEDIUM, p.text)
+            if about != "" { say(mut v, "about", about, 13.0, FACE_TEXT, p.soft) }
+        }
+        button(mut v, p, "do", act, .Outline, move msg)
+    }
+}
+
+priv fn delete_row(s: Flow, mut v: ui.View<Msg>, p: Palette, key: str, name: str, about: str, what: Asking) {
+    if s.settings.asking != what { action_row(mut v, p, key, (name.clone(), about.clone()), "Delete…", .Settings(.Ask(what))); return }
+    v.row(key, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+            say(mut v, "name", "$name?", 15.0, FACE_MEDIUM, p.danger)
+            say(mut v, "about", "This cannot be undone.", 13.0, FACE_MEDIUM, p.danger)
+        }
+        confirm_delete(mut v, p, .Settings(.Delete), .Settings(.Ask(.Nothing)))
+    }
+}

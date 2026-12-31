@@ -1,0 +1,175 @@
+/// What people say besides what they mean: fillers, and the words that take something back.
+namespace tinydictate.clean
+
+/// Sounds without a meaning in this language. "er" and "um" are words in German.
+pub fn is_filler(w: str, lang: str) -> bool {
+    match w { "uh" | "uhh" | "uhhh" | "uhm" | "umm" | "ummm" | "hm" | "hmm" | "hmmm" | "mmm" | "ehm" | "erm" => return true, _ => {} }
+    match lang {
+        "de" => match w { "äh" | "ähm" | "öh" | "öhm" | "ähh" | "ähmm" => true, _ => false }
+        "fr" => match w { "euh" | "heu" | "euhh" => true, _ => false }
+        "es" => match w { "eh" | "em" | "eeh" => true, _ => false }
+        "en" => match w { "um" | "er" => true, _ => false }
+        "ru" | "uk" => match w {
+            "э" | "ээ" | "эээ" | "ээээ" | "эм" | "эмм" | "эммм" | "ммм" | "хм" | "хмм" | "ем" | "емм" | "еее" | "um" | "er" => true
+            _ => false
+        }
+        "zh" => match w { "嗯" | "呃" => true, _ => false }
+        _ => false
+    }
+}
+
+/// Words that only fill the start of a sentence.
+priv fn is_opener(w: str, lang: str) -> bool {
+    match lang {
+        "en" => match w { "so" | "well" | "oh" | "ah" | "okay" => true, _ => false }
+        "de" => match w { "also" | "ach" | "oh" | "naja" => true, _ => false }
+        "es" => match w { "bueno" | "pues" | "ah" | "oh" => true, _ => false }
+        "fr" => match w { "bon" | "ben" | "ah" | "oh" => true, _ => false }
+        "ru" => match w { "ну" | "ой" | "ах" | "так" => true, _ => false }
+        _ => false
+    }
+}
+
+/// Said twice on purpose, or meaning something twice.
+pub fn may_repeat(w: str) -> bool {
+    if is_number(w) { return true }
+    match w {
+        "had" | "that" | "very" | "really" | "so" | "no" | "yes" | "yeah" | "bye" | "ha" | "go" | "well" | "there" | "now" | "many" | "much" | "one" | "zero" | "oh" | "not" | "never" | "please" => true
+        "den" | "dem" | "sehr" | "ja" | "nein" | "die" | "der" | "das" | "sie" | "viel" | "ganz" | "nicht" => true
+        "muy" | "sí" | "si" | "très" | "non" | "oui" | "nous" | "vous" | "trop" => true
+        "очень" | "да" | "нет" | "так" | "не" => true
+        _ => false
+    }
+}
+
+/// How plainly some words take back what was said before them.
+@derive(Copy, Eq, Show)
+pub enum Force {
+    /// "no": only when what follows is of the same kind as what came before.
+    Weak
+    /// "no, I mean"
+    Strong
+    /// "scratch that": the sentence before goes as a whole.
+    Whole
+}
+
+@derive(Copy)
+pub struct Cue { len: u64, force: Force }
+
+priv fn cues_of(lang: str) -> Vec<(str, Force)> {
+    match lang {
+        "en" => [
+            ("no wait i mean", .Strong), ("wait no i mean", .Strong), ("no sorry i mean", .Strong), ("no i mean", .Strong), ("no i meant", .Strong),
+            ("sorry i mean", .Strong), ("sorry i meant", .Strong), ("wait i mean", .Strong), ("i mean", .Strong), ("i meant", .Strong),
+            ("actually make that", .Strong), ("no make that", .Strong), ("make that", .Strong), ("or rather", .Strong), ("actually no", .Strong), ("no actually", .Strong),
+            ("no no wait", .Strong), ("no wait", .Strong), ("wait no", .Strong), ("oh no", .Strong), ("no sorry", .Strong), ("sorry no", .Strong), ("no no", .Strong),
+            ("no scratch that", .Whole), ("scratch that", .Whole), ("strike that", .Whole), ("no", .Weak), ("sorry", .Weak), ("wait", .Weak), ("rather", .Weak), ("actually", .Weak),
+        ]
+        "de" => [
+            ("nein ich meine", .Strong), ("nein ich meinte", .Strong), ("ich meine", .Strong), ("ich meinte", .Strong), ("nein warte", .Strong), ("warte nein", .Strong),
+            ("ach nein", .Strong), ("nein moment", .Strong), ("moment nein", .Strong), ("nein doch", .Strong), ("besser gesagt", .Strong), ("quatsch", .Strong), ("nein sorry", .Strong),
+            ("nein entschuldigung", .Strong), ("streich das", .Whole), ("vergiss das", .Whole), ("nein", .Weak), ("sorry", .Weak), ("entschuldigung", .Weak), ("vielmehr", .Weak),
+        ]
+        "es" => [
+            ("no quiero decir", .Strong), ("quiero decir", .Strong), ("no perdón", .Strong), ("perdón no", .Strong), ("no espera", .Strong), ("espera no", .Strong),
+            ("mejor dicho", .Strong), ("no digo", .Strong), ("no mejor", .Strong), ("borra eso", .Whole), ("no", .Weak), ("perdón", .Weak), ("digo", .Weak),
+        ]
+        "fr" => [
+            ("non je veux dire", .Strong), ("je veux dire", .Strong), ("non pardon", .Strong), ("pardon non", .Strong), ("non attends", .Strong), ("attends non", .Strong),
+            ("enfin non", .Strong), ("ou plutôt", .Strong), ("oublie ça", .Whole), ("non", .Weak), ("pardon", .Weak), ("plutôt", .Weak),
+        ]
+        "ru" => [
+            ("нет я имею в виду", .Strong), ("нет я имел в виду", .Strong), ("нет я имела в виду", .Strong), ("я имею в виду", .Strong), ("я имел в виду", .Strong), ("я имела в виду", .Strong),
+            ("ой нет", .Strong), ("нет стой", .Strong), ("нет подожди", .Strong), ("нет извините", .Strong), ("нет точнее", .Strong), ("вернее", .Strong), ("точнее", .Strong), ("то есть нет", .Strong),
+            ("забудь это", .Whole), ("нет", .Weak), ("извините", .Weak), ("ой", .Weak),
+        ]
+        "zh" => [("不对", .Strong), ("不是", .Weak), ("我是说", .Strong), ("说错了", .Strong)]
+        "ja" => [("じゃなくて", .Strong), ("ではなくて", .Strong), ("いや違う", .Strong), ("間違えた", .Strong)]
+        _ => []
+    }
+}
+
+/// The cues of a language, ready to compare.
+pub struct Cues { lang: str, priv list: Vec<(Vec<Tok>, Force)> }
+
+pub fn Cues.of(lang: str) -> Cues {
+    let list: Vec<(Vec<Tok>, Force)> = []
+    for (text, force) in cues_of(lang) { list.push((plain_words(text), force)) }
+    Cues { lang: lang.clone(), list }
+}
+
+priv fn starts_with(toks: [Tok], at: u64, phrase: [Tok]) -> bool {
+    if at + phrase.len() > toks.len() { return false }
+    for i in 0..phrase.len() { if toks[at + i].w != phrase[i].w { return false } }
+    true
+}
+
+/// The pause after the word before `at`; the end of the text counts as a stop.
+pub fn gap_at(toks: [Tok], at: u64) -> u8 { if at < toks.len() { toks[at].gap } else { STOP } }
+
+/// The longest cue at `at`. "I mean it" and "what I mean is" are none.
+pub fn Cues.at(c: Cues, toks: [Tok], at: u64) -> Option<Cue> {
+    let best: Option<Cue> = .None
+    for (phrase, force) in c.list {
+        let n = phrase.len()
+        if (if best is .Some(b) { b.len >= n } else { false }) || !starts_with(toks, at, phrase) { continue }
+        let paused = toks[at].gap != NO_PAUSE
+        let after = gap_at(toks, at + n)
+        let next = if at + n < toks.len() { toks[at + n].w.clone() } else { "" }
+        let fits = match force {
+            .Weak => paused && after != NO_PAUSE
+            .Whole => paused
+            .Strong => {
+                let negated = match phrase[0].w { "no" | "wait" | "sorry" | "nein" | "warte" | "ach" | "moment" | "non" | "enfin" | "pardon" | "нет" | "ой" | "or" | "ou" | "oh" | "espera" | "perdón" => n > 1, _ => is_ideograph_word(phrase[0].w) }
+                let meant = phrase[n - 1].w == "mean" || phrase[n - 1].w == "meine" || phrase[n - 1].w == "dire" || phrase[n - 1].w == "decir"
+                let firm = meant && match next { "it" | "what" | "business" | "ernst" | "es" => gap_at(toks, at + n + 1) != NO_PAUSE || next == "what", _ => false }
+                    || meant && next == "das" && at + n + 1 < toks.len() && toks[at + n + 1].w == "ernst"
+                (paused || negated) && !firm
+            }
+        }
+        if fits { best = .Some(Cue { len: n, force }) }
+    }
+    best
+}
+
+priv fn is_ideograph_word(w: str) -> bool {
+    for ch in w.chars() { if is_ideograph(code(ch)) { return true } }
+    false
+}
+
+/// Words of one kind can replace each other: 1 numbers, 2 days, 3 months, 4 times of day; 0 is none.
+pub fn kind_of_word(w: str) -> u8 {
+    if is_number(w) { return 1 }
+    match w {
+        "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday" | "today" | "tomorrow" => 2
+        "montag" | "dienstag" | "mittwoch" | "donnerstag" | "freitag" | "samstag" | "sonntag" | "heute" | "morgen" | "übermorgen" => 2
+        "lunes" | "martes" | "miércoles" | "jueves" | "viernes" | "sábado" | "domingo" | "hoy" | "mañana" => 2
+        "lundi" | "mardi" | "mercredi" | "jeudi" | "vendredi" | "samedi" | "dimanche" | "demain" => 2
+        "понедельник" | "вторник" | "среда" | "среду" | "четверг" | "пятница" | "пятницу" | "суббота" | "субботу" | "воскресенье" => 2
+        "january" | "february" | "march" | "april" | "may" | "june" | "july" | "august" | "september" | "october" | "november" | "december" => 3
+        "januar" | "februar" | "märz" | "mai" | "juni" | "juli" | "oktober" | "dezember" => 3
+        "am" | "pm" | "morning" | "afternoon" | "evening" | "night" => 4
+        _ => 0
+    }
+}
+
+/// Small words that say nothing by themselves.
+pub fn is_small_word(w: str) -> bool {
+    match w {
+        "a" | "an" | "the" | "it" | "is" | "to" | "at" | "on" | "in" | "my" | "of" | "for" | "i" | "we" | "he" | "she" | "they" | "you" | "and" | "with" => true
+        "der" | "die" | "das" | "den" | "dem" | "ein" | "eine" | "einen" | "am" | "um" | "im" | "es" | "ich" | "wir" | "zu" => true
+        "el" | "la" | "los" | "las" | "un" | "una" | "en" | "de" | "al" | "le" | "les" | "une" | "du" | "à" | "je" => true
+        "в" | "во" | "на" | "с" | "к" | "и" | "я" | "мы" | "это" => true
+        _ => false
+    }
+}
+
+test "cues are found where something is taken back, and not in plain sentences" {
+    let c = Cues.of("en")
+    assert c.at(words("my dog, no, I mean my cat", "en"), 2) is .Some(q) && q.len == 3 && q.force == .Strong
+    assert c.at(words("Tuesday, no, Wednesday", "en"), 1) is .Some(q) && q.force == .Weak
+    assert c.at(words("The train. Scratch that. The bus", "en"), 2) is .Some(q) && q.force == .Whole
+    assert c.at(words("He said no and left", "en"), 2) is .None && c.at(words("Scratch that itch", "en"), 0) is .None
+    assert c.at(words("What I mean is this", "en"), 1) is .None && c.at(words("Go. No, I mean it.", "en"), 1) is .Some(q) && q.force == .Weak
+    assert Cues.of("de").at(words("Halt. Ich meine das ernst", "de"), 1) is .None
+}

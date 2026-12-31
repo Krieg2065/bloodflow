@@ -1,0 +1,106 @@
+/// Measures a model on `tests/clean/cases.tsv`, with the app's own rules and guard. Build `tinydictate.mac.clean_bench.main`
+/// or `tinydictate.win.clean_bench.main` with `-o build/clean-bench`, then:
+///     clean-bench tests/clean/cases.tsv rules
+///     clean-bench tests/clean/cases.tsv HELPER MODEL cleanup1|chat
+/// "Meaning changed" must be 0.
+namespace tinydictate.clean.bench
+
+struct Case { lang: str, said: str, wants: Vec<str> }
+
+@derive(Copy, Eq, Show)
+pub enum Mark { Right, Missed, Wrong }
+
+priv fn cases_in(file: str) -> Vec<Case> {
+    let out: Vec<Case> = []
+    for line in file.split("\n") {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let cells: Vec<str> = []
+        for c in line.split("\t") { cells.push(c.clone()) }
+        if cells.len() < 3 { continue }
+        let wants: Vec<str> = []
+        for w in cells[2].split(" || ") { wants.push(if w == "=" { cells[1].clone() } else { w.clone() }) }
+        out.push(Case { lang: cells[0].clone(), said: cells[1].clone(), wants })
+    }
+    out
+}
+
+/// Every word of `few` is in `many`, in this order.
+priv fn is_part(few: [tinydictate.clean.Tok], many: [tinydictate.clean.Tok]) -> bool {
+    let at: u64 = 0
+    for t in many { if at < few.len() && few[at].w == t.w { at += 1 } }
+    at == few.len()
+}
+
+/// Right: the words that were wanted. Missed: something stayed that could have gone, but nothing that counts is gone.
+pub fn mark(c: Case, got: str) -> Mark {
+    let g = tinydictate.clean.words(got, c.lang)
+    let s = tinydictate.clean.words(c.said, c.lang)
+    // Unchanged is never wrong, also where the best version would have another order.
+    let missed = tinydictate.clean.same_words(g, s)
+    for want in c.wants {
+        let w = tinydictate.clean.words(want, c.lang)
+        if tinydictate.clean.same_words(w, g) { return .Right }
+        if is_part(w, g) && is_part(g, s) { missed = true }
+    }
+    if missed { .Missed } else { .Wrong }
+}
+
+pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, tinydictate.platform.Helper } {
+    let args = std.os.args()
+    let file = std.sys.Fs.read_text(args.get(0) ?? "tests/clean/cases.tsv") catch { _ => { std.sys.Stdio.eprintln("no such file"); return 2 } }
+    let cases = cases_in(file)
+    let helper: u64 = 0
+    let speech: tinydictate.clean.Speech = if (args.get(3) ?? "") == "chat" { .Chat } else { .Cleanup1 }
+    if args.len() >= 3 {
+        helper = tinydictate.platform.Helper.start(args[1]) catch { e => { std.sys.Stdio.eprintln(e.what); return 2 } }
+        let _ = tinydictate.platform.Helper.send(helper, tinydictate.clean.serve_order(args[2], speech, 60))
+        match wait(helper) {
+            .Ready { ms } => std.sys.Stdio.eprintln("ready after $ms ms")
+            .Failed(why) => { std.sys.Stdio.eprintln(tinydictate.clean.trouble_text(why)); return 2 }
+            _ => { std.sys.Stdio.eprintln("the helper did not start"); return 2 }
+        }
+    }
+    let (right, missed, wrong, asked, refused): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    let slowest: u64 = 0
+    let total: u64 = 0
+    let id: u64 = 0
+    for c in cases {
+        let rules = tinydictate.flow.Rules { cleanup: true }
+        let round = tinydictate.clean.Round.new(rules.tidied(c.said, c.lang), c.lang, [])
+        let raw = ""
+        if helper != 0 {
+            let before = std.perf.now_ns()
+            for i in 0..round.pieces.len() {
+                if !round.pieces[i].waiting { continue }
+                id += 1
+                asked += 1
+                let _ = tinydictate.platform.Helper.send(helper, tinydictate.clean.job_order(id, speech, round.pieces[i].said))
+                if wait(helper) is .Answer { text, ended: true, .. } { raw = text; round.take(i, raw) } else { round.take(i, "") }
+            }
+            let ms = (std.perf.now_ns() - before) / 1_000_000
+            total += ms
+            slowest = std.num.max(slowest, ms)
+        }
+        refused += round.refused
+        let got = rules.apply_in(round.text(), .Other, c.lang)
+        let note = if round.refused > 0 { "   [refused: $raw]" } else { "" }
+        match mark(c, got) {
+            .Right => { right += 1 }
+            .Missed => { missed += 1; std.sys.Stdio.eprintln("missed ${c.lang}  ${c.said}\n        > $got$note") }
+            .Wrong => { wrong += 1; std.sys.Stdio.eprintln("WRONG  ${c.lang}  ${c.said}\n        > $got$note") }
+        }
+    }
+    if helper != 0 { tinydictate.platform.Helper.stop(helper) }
+    std.sys.Stdio.eprintln("${cases.len()} cases: $right right, $missed harmless misses, $wrong meaning changed")
+    std.sys.Stdio.eprintln("$asked asked, $refused answers refused, $total ms in all, slowest $slowest ms")
+    if wrong == 0 { 0 } else { 1 }
+}
+
+priv fn wait(helper: u64) -> tinydictate.clean.News needs { std.sys.Clock, tinydictate.platform.Helper } {
+    for _ in 0..30_000 {
+        if tinydictate.platform.Helper.read(helper) is .Some(line) { return tinydictate.clean.read_news(line) }
+        if !tinydictate.platform.Helper.is_running(helper) { return .Other }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .Other
+}

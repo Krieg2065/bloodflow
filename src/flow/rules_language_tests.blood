@@ -1,0 +1,51 @@
+/// The text rules in languages other than English, Russian and Ukrainian: they must do no harm.
+namespace tinydictate.flow
+
+/// Everything switched on, in the style that changes most.
+priv fn done(lang: str, text: str, style: WritingStyle) -> str {
+    Rules { cleanup: true, other: style }.apply_in(text, .Other, lang)
+}
+
+test "text in scripts without capitals comes back byte for byte" {
+    let said: [(str, str); 19] = [
+        ("ar", "مرحبا ،  كيف حالك؟ أنا أنا بخير"), ("ar-EG", "اهلا اهلا"), ("he", "שלום שלום, מה שלומך?"), ("fa", "می‌خواهم  بروم"), ("ur", "آپ کیسے ہیں۔"),
+        ("ku-Sorani", "سڵاو سڵاو"), ("hi", "धीरे धीरे चलो। um"), ("bn", "আমি ভালো আছি।"), ("ta", "வணக்கம் வணக்கம்"), ("si", "ආයුබෝවන්"),
+        ("zh-Hans", "你好，世界。um 我用Python"), ("yue", "你好 你好"), ("ja", "はい はい、そうです。"), ("ko", "네 네, 알겠습니다."),
+        ("th", "ช้า ช้า ครับ"), ("lo", "ສະບາຍດີ"), ("km", "សួស្តី"), ("my", "မင်္ဂလာပါ။"), ("ka", "კარგი. დიახ დიახ"),
+    ]
+    let styles: [WritingStyle; 4] = [.Off, .Formal, .Casual, .VeryCasual]
+    for (lang, text) in said {
+        for style in styles { assert done(lang, text, style) == text }
+    }
+}
+
+test "words that are fillers in English stay in other languages, and so do doubled words" {
+    assert done("de", "Er geht um die Ecke, wenn er er selbst ist.", .Off) == "Er geht um die Ecke, wenn er er selbst ist."
+    assert done("de", "Das sind die, die die Tür schließen.", .Formal) == "Das sind die, die die Tür schließen."
+    assert done("fr", "Nous nous levons", .Off) == "Nous nous levons"
+    assert done("pt", "Um dia", .Off) == "Um dia" && done("tr", "Hem hem", .Off) == "Hem hem"
+    assert done("en", "um the the garden", .Off) == "The garden"
+}
+
+test "the English word I is a letter elsewhere" {
+    assert done("it", "Dove sono i libri", .Casual) == "Dove sono i libri"
+    assert done("pl", "Ty i ja", .Formal) == "Ty i ja."
+    assert done("en", "where am i", .Casual) == "Where am I"
+}
+
+test "sentence capitals only where a sentence surely ended" {
+    assert done("de", "Am 16. januar bzw. morgen. wir gehen heute. dann nicht", .Off) == "Am 16. januar bzw. morgen. Wir gehen heute. Dann nicht"
+    assert done("de", "Das ist z.B. gut", .Formal) == "Das ist z.B. gut."
+    assert done("fr", "ça va ? Oui.", .Casual) == "Ça va ? Oui"
+}
+
+test "Turkish and Azerbaijani have two letters i" {
+    assert done("tr", "istanbul güzel", .Casual) == "İstanbul güzel" && done("tr", "ılık su", .Off) == "Ilık su"
+    assert done("tr", "İyi günler", .VeryCasual) == "iyi günler" && done("az", "Işıq", .VeryCasual) == "ışıq"
+    assert done("en", "istanbul is big", .Off) == "Istanbul is big"
+}
+
+test "a replacement never takes a piece out of an Indic word" {
+    let r = Rules { replacements: [Pair { from: "क", to: "X" }, Pair { from: "मदद", to: "सहायता" }] }
+    assert r.apply_in("की मदद क्या", .Other, "hi") == "की सहायता क्या"
+}

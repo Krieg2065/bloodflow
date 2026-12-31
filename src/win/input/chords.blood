@@ -1,0 +1,118 @@
+/// `Chords` on Windows. RegisterHotKey reports to the thread that asked, so a thread of its own does nothing else:
+/// the main thread's messages also pass through the window's loop, which would drop them.
+namespace tinydictate.win.input
+
+pub shareable extern service ChordSys {
+    fn register(hwnd: u64, id: i32, mods: u32, vk: u32) -> i32 = "RegisterHotKey"
+    fn unregister(hwnd: u64, id: i32) -> i32 = "UnregisterHotKey"
+}
+
+const WM_HOTKEY: u32 = 0x312
+const MOD_NOREPEAT: u32 = 0x4000
+const VK_F1: u32 = 0x70
+const CHORDS_START_MS: u32 = 2000
+
+priv struct ChordState {
+    chords: Vec<tinydictate.platform.Chord> = []
+    taken: Vec<bool> = []
+    pressed: Vec<u64> = []
+    /// 0 until the thread has registered everything, and again once it has ended.
+    thread_id: u32 = 0
+}
+
+/// MOD_ALT 1, MOD_CONTROL 2, MOD_SHIFT 4, MOD_WIN 8.
+pub fn hotkey_mods(mods: u32) -> u32 {
+    let out = MOD_NOREPEAT
+    if mods & tinydictate.platform.MOD_ALT != 0 { out = out | 1 }
+    if mods & tinydictate.platform.MOD_CTRL != 0 { out = out | 2 }
+    if mods & tinydictate.platform.MOD_SHIFT != 0 { out = out | 4 }
+    if mods & tinydictate.platform.MOD_META != 0 { out = out | 8 }
+    out
+}
+
+/// Letters and digits are their own key codes.
+pub fn hotkey_vk(key: u32) -> u32 {
+    if key > tinydictate.platform.FUNCTION_KEY { VK_F1 + key - tinydictate.platform.FUNCTION_KEY - 1 } else { key }
+}
+
+priv fn listen_for_chords(move state: std.sync.Shared<std.sync.Mutex<ChordState>>) needs { Kernel, HookSys, ChordSys } {
+    let m = Msg.empty()
+    // Creates this thread's message queue before anyone may post to it.
+    let _ = HookSys.peek_message(mut m, 0, 0, 0, 0)
+    let chords = std.sync.Shared.with_mutex<ChordState, Vec<tinydictate.platform.Chord>>(state, { mut s => s.chords.clone() })
+    let taken: Vec<bool> = []
+    for i in 0..chords.len() {
+        taken.push(ChordSys.register(0, i.to_i32() + 1, hotkey_mods(chords[i].mods), hotkey_vk(chords[i].key)) != 0)
+    }
+    let id = Kernel.thread_id()
+    std.sync.Shared.with_mutex<ChordState, ()>(state, { mut s =>
+        s.taken = taken.clone()
+        s.thread_id = id
+    })
+    while HookSys.get_message(mut m, 0, 0, 0) > 0 {
+        if m.message != WM_HOTKEY || m.wparam == 0 { continue }
+        let index = m.wparam - 1
+        std.sync.Shared.with_mutex<ChordState, ()>(state, { mut s => s.pressed.push(index) })
+    }
+    for i in 0..chords.len() { if taken[i] { let _ = ChordSys.unregister(0, i.to_i32() + 1) } }
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Ends the listening thread, whose handle is in box `thread`.
+priv fn stop_chords(state: view std.sync.Shared<std.sync.Mutex<ChordState>>, thread: std.cell.Cell<u64>) needs { HookSys } {
+    let raw = thread.replace(0)
+    if raw == 0 { return }
+    let id = std.sync.Shared.with_mutex<ChordState, u32>(state, { mut s => s.thread_id })
+    let _ = HookSys.post_thread(id, WM_QUIT, 0, 0)
+    if std.hot.try_box_into_inner<std.sys.Thread<u64>>(raw) is .Some(t) { let _ = std.sys.Thread.join(move t) }
+}
+
+priv fn end_chords(move state: std.sync.Shared<std.sync.Mutex<ChordState>>, thread: std.cell.Cell<u64>) needs { HookSys } {
+    stop_chords(state, thread)
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub layer WinChords: tinydictate.platform.Chords needs { Kernel, HookSys, ChordSys, std.sys.Threads } {
+    let state: std.sync.Shared<std.sync.Mutex<ChordState>> = std.sync.Shared.new_mutex<ChordState>(ChordState {})
+    let thread: std.cell.Cell<u64> = std.cell.Cell.new<u64>(0)
+    defer end_chords(move state, thread)
+
+    fn set(chords: [tinydictate.platform.Chord]) -> Vec<bool> {
+        stop_chords(state, thread)
+        std.sync.Shared.with_mutex<ChordState, ()>(state, { mut s => s = ChordState { chords: chords.to_vec() } })
+        if chords.len() == 0 { return [] }
+        let options = std.sys.Thread.Options { name: .Some("shortcuts") }
+        match move std.sys.Thread.spawn(std.sync.Shared.share(state), options, { move s =>
+            listen_for_chords(move s)
+            0u64
+        }) {
+            .Ok(t) => thread.set(keep_listener(move t))
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                std.sync.Shared.release_mutex(move arg)
+                return Vec.filled(chords.len(), false)
+            }
+        }
+        let waited: u32 = 0
+        while std.sync.Shared.with_mutex<ChordState, u32>(state, { mut s => s.thread_id }) == 0 && waited < CHORDS_START_MS {
+            Kernel.sleep(1)
+            waited += 1
+        }
+        let taken = std.sync.Shared.with_mutex<ChordState, Vec<bool>>(state, { mut s => s.taken.clone() })
+        if taken.len() == chords.len() { taken } else { Vec.filled(chords.len(), false) }
+    }
+    fn poll() -> Option<u64> {
+        std.sync.Shared.with_mutex<ChordState, Option<u64>>(state, { mut s => (try s.pressed.remove(0)).ok() })
+    }
+}
+
+/// The thread handle is linear; a box holds it until `stop_chords`.
+priv fn keep_listener(move t: std.sys.Thread<u64>) -> u64 {
+    match move std.hot.try_box_new<std.sys.Thread<u64>>(move t) {
+        .Ok(raw) => raw
+        .Err(back) => {
+            let _ = std.sys.Thread.join(move back)
+            0
+        }
+    }
+}

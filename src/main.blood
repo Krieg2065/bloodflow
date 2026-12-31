@@ -1,0 +1,12 @@
+namespace tinydictate
+
+/// The app on Windows. The Mac app starts in `mac/main.blood`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } { if tinydictate.app.wants_mcp() { return tinydictate.assistant.run() } }
+    provide {
+        std.sys.Host, ui.WindowHost, std.sys.Threads.Live, tinydictate.asr.Engine,
+        tinydictate.win.input.WinInput, tinydictate.win.shell.Os, tinydictate.win.shell.WinSystem, tinydictate.win.shell.Live(tinydictate.app.NAME.clone())
+    } {
+        tinydictate.app.run(tinydictate.win.shell.exe_dir(), tinydictate.win.shell.exe_path())
+    }
+}

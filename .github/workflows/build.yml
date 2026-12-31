@@ -1,0 +1,135 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Draft release that gets the Windows files, such as v0.5.0
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ inputs.release == '' }}
+
+env:
+  BLOOD_VERSION: 0.0.28
+  # The commit of Blood's v0.0.28 tag, and digests recorded when this file was written.
+  BLOOD_COMMIT: c3b7430d145ebedb7248e0b92a86780d14c8c211
+  INSTALL_SH_SHA256: 29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251
+  INSTALL_PS1_SHA256: f61a2ef0cac6a53b01fede3aec66e14a67085d99371b6b1c7f7e8d3a12a784af
+  BLOOD_MACOS_SHA256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+  BLOOD_WINDOWS_SHA256: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          cd "$(mktemp -d)"
+          archive="blood-$BLOOD_VERSION-macos-arm64.tar.gz"
+          curl -fsSL --proto '=https' --retry 3 -o install.sh \
+            "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
+          curl -fsSL --proto '=https' --retry 3 -o "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$archive"
+          printf '%s  %s\n' "$INSTALL_SH_SHA256" install.sh "$BLOOD_MACOS_SHA256" "$archive" > SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt
+          sh install.sh --version "$BLOOD_VERSION" --archive "$archive" --checksums SHA256SUMS.txt
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check
+        run: |
+          blood --version
+          packaging/mac/blood.sh check
+
+      - name: Test
+        run: packaging/mac/blood.sh test
+
+      # It must trust the same key and read the same address as the apps.
+      - name: Test the website's release reader
+        run: cd site && node --test
+
+      # Links every macOS layer even if the app does not use them all.
+      - name: Build the layer probe
+        run: packaging/mac/blood.sh build tinydictate.mac.probe.main -o build/probe
+
+      # Signed ad hoc here; the published app is built and signed on the maintainer's Mac.
+      - name: Package
+        run: packaging/mac/build.sh
+
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $script = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          Invoke-WebRequest -OutFile $script `
+            "https://raw.githubusercontent.com/anomalyco/blood/$env:BLOOD_COMMIT/tools/install/install.ps1"
+          if ((Get-FileHash $script -Algorithm SHA256).Hash -ne $env:INSTALL_PS1_SHA256) {
+            throw 'install.ps1 does not match its recorded digest'
+          }
+          & $script -Version $env:BLOOD_VERSION -ExpectedSha256 $env:BLOOD_WINDOWS_SHA256 -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Check
+        shell: pwsh
+        run: |
+          blood --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          blood check
+          exit $LASTEXITCODE
+
+      - name: Test
+        shell: pwsh
+        run: |
+          blood test
+          exit $LASTEXITCODE
+
+      - name: Package
+        shell: pwsh
+        run: |
+          & packaging/windows/build.ps1
+          if (-not $?) { exit 1 }
+          exit $LASTEXITCODE
+
+      # Installs an older version on this runner and lets it update itself.
+      - name: Try a real update
+        shell: pwsh
+        run: |
+          python packaging/release/update_test.py build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -u packaging/release/update_test.py run
+          exit $LASTEXITCODE
+
+      # Into the draft that packaging/release/release.sh has made. Nothing is public before that script publishes it.
+      - name: Add the files to the draft release
+        if: inputs.release != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          gh release upload $env:RELEASE (Get-Item dist/BloodFlow-*).FullName --clobber
+          exit $LASTEXITCODE

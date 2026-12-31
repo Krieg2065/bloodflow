@@ -1,0 +1,164 @@
+/// The OS boundary. `src/win` and `src/mac` each provide one layer per service.
+/// Every call is non-blocking and made from the main thread unless noted.
+namespace tinydictate.platform
+
+@derive(Copy, Eq)
+pub enum KeyEvent {
+    /// The talk key went down on its own.
+    Pressed
+    /// The talk key was released: finish the dictation.
+    Released
+    /// Another key or a mouse button was pressed while the talk key was held: cancel.
+    Interrupted
+    /// Real (non-synthetic) typing or a mouse click while no talk key is held.
+    UserInput
+}
+
+@derive(Copy, Eq)
+pub enum TalkKey {
+    RightCtrl, RightAlt, LeftAlt, F9, CapsLock
+    /// Held together, either side of each. Windows only.
+    CtrlWin
+    /// Held together, either side of each. macOS only.
+    CtrlOpt
+}
+
+pub struct MicDevice { id: str, name: str }
+
+pub struct PlatformError {
+    what: str
+    code: i64
+    /// The system keeps the app from it until the user allows it, see `privacy_page`.
+    needs_permission: bool = false
+}
+
+/// Global hold-to-talk listener. The hook runs on its own thread; events queue until polled.
+pub service Hotkey {
+    fn start(key: TalkKey) fails { PlatformError }
+    fn stop()
+    fn poll() -> Option<KeyEvent>
+    /// Whether the user lets the app listen and type. Cheap, for every turn.
+    fn access() -> Access
+    /// Opens the system's settings where the user allows it. `system` also has the system put up its own request.
+    /// Only for when the user asked for it: nothing may come up by itself.
+    fn ask_access(system: bool)
+    /// Has the app started again once it has quit, for `Access.Restart`. False when that failed.
+    fn reopen(window: bool) -> bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Access {
+    Fine
+    /// The listener starts by itself once the user has allowed it.
+    Missing
+    /// Allowed, but only a new process will notice.
+    Restart
+}
+
+/// Microphone capture, always delivered as 16 kHz mono f32 in [-1, 1].
+pub service Mic {
+    fn devices() -> Vec<MicDevice> fails { PlatformError }
+    /// `""` is the system default device.
+    fn open(device_id: str) fails { PlatformError }
+    /// Appends samples captured since the last call; returns how many. After `close` it hands over
+    /// what was still in flight, if the system keeps it, then 0.
+    fn read(mut into: Vec<f32>) -> u64 fails { PlatformError }
+    fn close()
+}
+
+/// Opaque identity of the focused window and control.
+@derive(Copy, Eq)
+pub struct FocusId { window: u64, control: u64, process: u64 }
+
+/// The program in front. Never its windows' titles or contents.
+pub struct FrontApp {
+    /// For people, "" if unknown.
+    name: str = ""
+    /// For telling programs apart: the bundle id on macOS, the program's file name ("slack.exe") on Windows.
+    id: str = ""
+}
+
+/// Synthetic typing into whatever is focused, marked so `Hotkey` ignores it.
+pub service Typer {
+    fn focus() -> FocusId
+    /// True for password fields and other places that must never be typed into.
+    fn is_secure() -> bool
+    fn window_title() -> str
+    fn front_app() -> FrontApp
+    fn backspace(count: u64) fails { PlatformError }
+    fn text(s: str) fails { PlatformError }
+    fn copy(s: str) fails { PlatformError }
+}
+
+@derive(Copy, Eq)
+pub enum HudState {
+    Hidden
+    Recording
+    Finalizing
+    /// Looks like `Recording`, but a click on it reports `ShellEvent.Reopen`; the other states let clicks through.
+    Meeting
+}
+
+@derive(Copy, Eq)
+pub enum Cue { Start, Stop, Cancel, Error }
+
+pub struct MenuItem {
+    /// Returned by `Shell.poll` when chosen; 0 for separators, headers and submenu parents.
+    id: u32
+    label: str
+    checked: bool = false
+    enabled: bool = true
+    separator: bool = false
+    /// Nesting: 0 is top level, 1 is inside the closest preceding depth-0 item, and so on.
+    depth: u32 = 0
+}
+
+/// Close, minimise and zoom, where the system draws them over the window's own top left corner.
+@derive(Copy, Eq, Show)
+pub struct WindowButtons {
+    /// Where the last one ends, from the left edge; 0 when there is none, as in full screen.
+    end: f32 = 0.0
+    /// Their middle, from the top edge; 0 when the system has a bar of its own above the window.
+    middle: f32 = 0.0
+}
+
+/// Before the window has been measured.
+pub fn WindowButtons.usual() -> WindowButtons {
+    match std.os.target() { .MacOs => WindowButtons { end: 69.0, middle: 16.0 }, _ => WindowButtons {} }
+}
+
+pub enum ShellEvent {
+    /// The user started the app although it runs already, or clicked the indicator of a meeting: they want to see it.
+    Reopen
+    Menu { id: u32 }
+    /// The tray icon was clicked: rebuild and call `Shell.set_menu`.
+    MenuOpening
+    Quit
+}
+
+/// Tray or menu-bar icon, recording indicator, sounds and simple dialogs.
+pub service Shell {
+    fn start() fails { PlatformError }
+    fn stop()
+    /// Pumps OS messages for up to `wait_ms`, then returns the next event.
+    fn poll(wait_ms: u32) -> Option<ShellEvent>
+    fn set_menu(items: [MenuItem])
+    /// Brings the app's open window in front of other programs; nothing without one.
+    fn raise_window()
+    /// `.None` while no window is open.
+    fn window_buttons() -> Option<WindowButtons>
+    /// The empty bar beside them was clicked. A double click does what the user chose for title bars, usually zoom.
+    fn title_bar_clicked()
+    /// `level` is loudness from 0 (silence) to 1.
+    fn hud(state: HudState, level: f32)
+    /// A few letters beside the level, such as "EN"; "" for none. Stays until it is changed.
+    fn hud_label(text: str)
+    fn cue(c: Cue)
+    fn notify(title: str, body: str)
+    /// Modal single-line prompt; `.None` when cancelled.
+    fn prompt(title: str, message: str, initial: str) -> Option<str>
+    fn confirm(title: str, message: str) -> bool
+    fn set_launch_at_login(on: bool) fails { PlatformError }
+    /// Second launch of the app returns false.
+    fn claim_single_instance() -> bool
+}

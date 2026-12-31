@@ -1,0 +1,159 @@
+namespace tinydictate.core
+
+/// What `settings.json` holding `text` loads as, in memory.
+priv fn load_text(text: str) -> LoadedSettings needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("cfg")?
+    std.sys.Fs.write("cfg/settings.json", std.bytes.of_str(text))?
+    Settings.load("cfg")
+}
+
+priv fn is_default(s: Settings) -> bool {
+    s.talk_key == default_talk_key()
+        && s.microphone == ""
+        && s.language == "en"
+        && s.stream_while_speaking
+        && s.sounds
+        && !s.launch_at_login
+        && !s.setup_done
+}
+
+test "a first run gets defaults" {
+    provide { std.sys.MemFs } {
+        let got = Settings.load("nowhere")
+        assert got.status == .Missing && is_default(got.settings)
+    }
+}
+
+test "settings survive a round trip on the real disk" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("td")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("Дані 😀/BloodFlow")?
+        let saved = Settings {
+            talk_key: .CapsLock,
+            microphone: "{0.0.1}.\"Мік\"\\1",
+            language: "uk",
+            stream_while_speaking: false,
+            sounds: false,
+            launch_at_login: true,
+            setup_done: true,
+        }
+        saved.save(dir)?
+        saved.save(dir)?
+        let got = Settings.load(dir)
+        assert got.status == .Loaded
+        let s = got.settings
+        assert s.talk_key == .CapsLock && s.microphone == saved.microphone && s.language == "uk"
+        assert !s.stream_while_speaking && !s.sounds && s.launch_at_login && s.setup_done
+        assert std.sys.Fs.list(dir)?.len() == 1
+    }
+}
+
+test "damaged files give defaults and are set aside" {
+    provide { std.sys.MemFs } {
+        let samples: Vec<str> = ["", "{", "[]", "null", "{\"language\":\"uk\"", "\0\0\0\0"]
+        for text in samples {
+            let got = load_text(text)?
+            assert got.status == .Corrupt && is_default(got.settings)
+            assert std.sys.Fs.exists("cfg/settings.json.bad")? && !std.sys.Fs.exists("cfg/settings.json")?
+        }
+    }
+}
+
+test "text that is not UTF-8 is corrupt" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("cfg")?
+        let bytes: Vec<u8> = [0xFF, 0xFE, 0x00]
+        std.sys.Fs.write("cfg/settings.json", bytes)?
+        assert Settings.load("cfg").status == .Corrupt
+    }
+}
+
+test "one bad field keeps the others" {
+    provide { std.sys.MemFs } {
+        let got = load_text("{\"talk_key\":\"nope\",\"language\":\"ru\",\"sounds\":\"yes\",\"setup_done\":true,\"future\":[1]}")?
+        assert got.status == .Loaded && got.settings.talk_key == default_talk_key()
+        assert got.settings.language == "ru" && got.settings.sounds && got.settings.setup_done
+    }
+}
+
+test "talk key names read back" {
+    for key in [tinydictate.platform.TalkKey.RightCtrl, .RightAlt, .LeftAlt, .F9, .CapsLock, .CtrlWin, .CtrlOpt] {
+        assert talk_key_from_name(talk_key_name(key)) == .Some(key)
+    }
+}
+
+test "the default talk key works here" {
+    assert talk_key_works(default_talk_key())
+    if std.os.target() is .Windows { assert default_talk_key() == .CtrlWin && !talk_key_works(.CtrlOpt) }
+    if std.os.target() is .MacOs { assert default_talk_key() == .CtrlOpt && !talk_key_works(.CtrlWin) }
+}
+
+test "only a key that a usual keyboard lacks is doubted" {
+    assert talk_key_doubt(default_talk_key()) == ""
+    assert (talk_key_doubt(.RightCtrl) != "") == (std.os.target() is .MacOs)
+}
+
+test "the old untouched default moves to the new one, once" {
+    provide { std.sys.MemFs } {
+        let old = load_text("{\"talk_key\":\"right_ctrl\",\"language\":\"uk\"}")?.settings
+        assert old.talk_key == default_talk_key() && old.language == "uk"
+        // Chosen on purpose afterwards, it stays.
+        (Settings { talk_key: .RightCtrl, ..old }).save("cfg")?
+        assert Settings.load("cfg").settings.talk_key == .RightCtrl
+    }
+}
+
+test "a key chosen in an old file is kept" {
+    provide { std.sys.MemFs } {
+        for key in [tinydictate.platform.TalkKey.RightAlt, .LeftAlt, .F9, .CapsLock] {
+            assert load_text("{\"talk_key\":\"${talk_key_name(key)}\"}")?.settings.talk_key == key
+        }
+    }
+}
+
+test "a key from another system falls back to the default" {
+    provide { std.sys.MemFs } {
+        for name in ["ctrl_win", "ctrl_opt"] {
+            assert load_text("{\"version\":2,\"talk_key\":\"$name\"}")?.settings.talk_key == default_talk_key()
+        }
+    }
+}
+
+test "language falls back to what the model has" {
+    assert pick_language("uk", ["en", "ru", "uk"]) == "uk"
+    assert pick_language("de", ["ru", "en"]) == "en"
+    assert pick_language("de", ["ru"]) == "ru" && pick_language("de", []) == ""
+}
+
+test "data folder comes from the environment" {
+    provide { std.sys.Env.Empty } { assert data_dir() is .None }
+}
+
+test "an older version's data moves over once, and never replaces newer data" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("APPDATA", "/d"), ("HOME", "/d")])?), std.sys.MemFs } {
+        let dir = data_dir() ?? ""
+        let old = std.path.join(std.path.parent(dir) ?? "", "TinyDictate")
+        assert adopt_old_data() && !std.sys.Fs.exists(dir)?
+        std.sys.Fs.make_dir_all(old)?
+        std.sys.Fs.write(std.path.join(old, "settings.json"), std.bytes.of_str("{}"))?
+        assert adopt_old_data()
+        assert std.sys.Fs.read_text(std.path.join(dir, "settings.json"))? == "{}" && !std.sys.Fs.exists(old)?
+        std.sys.Fs.make_dir_all(old)?
+        assert adopt_old_data() && std.sys.Fs.exists(old)?
+    }
+}
+
+test "an older version has already asked for Accessibility, a new user was not asked" {
+    provide { std.sys.MemFs } {
+        assert load_text("{\"setup_done\":true}")?.settings.access_asked
+        assert !load_text("{}")?.settings.access_asked && !(Settings {}).access_asked
+        let s = Settings { setup_done: true, access_shown: true }
+        s.save("cfg")?
+        let got = Settings.load("cfg").settings
+        assert !got.access_asked && got.access_shown
+        s.access_asked = true
+        s.save("cfg")?
+        assert Settings.load("cfg").settings.access_asked
+    }
+}

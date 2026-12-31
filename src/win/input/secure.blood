@@ -1,0 +1,177 @@
+/// Password-field detection that never waits on an unresponsive app.
+///
+/// Classic Win32 fields answer through their window style. Browsers and modern apps draw their own
+/// fields, so UI Automation is asked too. That call can block inside the other app, so a worker
+/// thread makes it and the main thread waits only `ANSWER_WAIT_MS`.
+namespace tinydictate.win.input
+
+@derive(Copy)
+pub struct SecureRun {
+    priv requests: u64
+    priv replies: u64
+    priv thread: u64
+    /// Number of the last question asked, and of the last one answered.
+    priv asked: u64
+    priv answered: u64
+}
+
+const ANSWER_WAIT_MS: u32 = 200
+const WORKER_EXIT_MS: u32 = 500
+const REQUEST_QUIT: u32 = 0
+const REQUEST_ASK: u32 = 1
+const REPLY_PASSWORD: u32 = 1
+
+const ES_PASSWORD: u32 = 0x20
+const GWL_STYLE: i32 = -16
+
+const SLOT_RELEASE: u64 = 2
+const SLOT_FOCUSED_ELEMENT: u64 = 8
+const SLOT_IS_PASSWORD: u64 = 35
+
+@repr(C) @derive(Copy)
+pub struct Guid { a: u32, b: u16, c: u16, d: [u8; 8] }
+
+const CLSID_AUTOMATION: Guid = Guid { a: 0xFF48_DBA4, b: 0x60EF, c: 0x4201, d: [0xAA, 0x87, 0x54, 0x10, 0x3E, 0xEF, 0x59, 0x4E] }
+const IID_AUTOMATION: Guid = Guid { a: 0x30CB_E57D, b: 0xD9D0, c: 0x452A, d: [0xAB, 0x13, 0x7A, 0xC5, 0xAC, 0x48, 0x25, 0xEE] }
+
+pub shareable extern service SecureSys {
+    fn class_name(hwnd: u64, @ptr mut out: [u16], max: i32) -> i32 = "GetClassNameW"
+    fn window_long(hwnd: u64, index: i32) -> i32 = "GetWindowLongW"
+    fn is_hung(hwnd: u64) -> i32 = "IsHungAppWindow"
+    fn co_init(reserved: u64, flags: u32) -> i32 = "CoInitializeEx"
+    fn co_uninit() = "CoUninitialize"
+    fn co_create(class: Guid, outer: u64, context: u32, iid: Guid, mut out: u64) -> i32 = "CoCreateInstance"
+    @c_symbol("td_secure_thread")
+    fn thread() -> std.ffi.CFn<fn(u64) -> u32>
+}
+
+shareable extern service ComCall {
+    @indirect fn release(fp: u64, this: u64) -> u32
+    @indirect fn get_ptr(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn get_bool(fp: u64, this: u64, mut out: i32) -> i32
+}
+
+/// On failure the worker is simply absent and only window styles are checked.
+pub fn secure_start() -> std.cell.Cell<SecureRun> needs { Kernel, SecureSys } { std.cell.Cell.new(start_worker()) }
+
+priv fn start_worker() -> SecureRun needs { Kernel, SecureSys } {
+    let none = SecureRun { requests: 0, replies: 0, thread: 0, asked: 0, answered: 0 }
+    let requests = Kernel.create_port(std.u64.MAX, 0, 0, 1)
+    let replies = Kernel.create_port(std.u64.MAX, 0, 0, 1)
+    if requests == 0 || replies == 0 { return none }
+    let id: u32 = 0
+    // Win32 handles fit in 32 bits, so both ports travel in the one thread argument.
+    let thread = Kernel.create_thread(.None, 0, SecureSys.thread(), addr(requests << 32 | replies), 0, mut id)
+    if thread == 0 { return none }
+    SecureRun { requests, replies, thread, asked: 0, answered: 0 }
+}
+
+pub fn secure_stop(run: std.cell.Cell<SecureRun>) needs { Kernel } {
+    let r = run.get()
+    if r.thread == 0 { return }
+    let _ = Kernel.port_post(r.requests, REQUEST_QUIT, 0, .None)
+    // Stuck in another app: leave it and its ports to process exit.
+    if Kernel.wait(r.thread, WORKER_EXIT_MS) == 0 {
+        let _ = Kernel.close_handle(r.requests)
+        let _ = Kernel.close_handle(r.replies)
+    }
+    let _ = Kernel.close_handle(r.thread)
+    run.set(SecureRun { requests: 0, replies: 0, thread: 0, asked: 0, answered: 0 })
+}
+
+pub fn focus_is_secure(run: std.cell.Cell<SecureRun>) -> bool needs { Kernel, FocusSys, SecureSys } {
+    let focus = current_focus()
+    if focus.window == 0 { return false }
+    if SecureSys.is_hung(focus.window) != 0 || !foreground_reachable() { return true }
+    if focus.control != 0 && password_style(focus.control) { return true }
+    // Our own windows are plain Win32, and asking about them would wait for this very thread.
+    if focus.process == Kernel.process_id().to_u64() { return false }
+    automation_says_password(run)
+}
+
+/// The UI Automation answer alone, for the probe.
+pub fn automation_says_password(run: std.cell.Cell<SecureRun>) -> bool needs { Kernel } {
+    let (next, secure) = ask_worker(run.get())
+    run.set(next)
+    secure
+}
+
+/// `ES_PASSWORD` means something else on other window classes.
+priv fn password_style(hwnd: u64) -> bool needs { SecureSys } {
+    let name: Vec<u16> = Vec.filled(64, 0)
+    let n = SecureSys.class_name(hwnd, mut name, 64)
+    n > 0 && is_edit_class(from_wide(name)) && SecureSys.window_long(hwnd, GWL_STYLE).to_u32() & ES_PASSWORD != 0
+}
+
+/// `Edit`, `RichEdit20W`, `TEdit`, `WindowsForms10.EDIT.app.0...` and the like.
+pub fn is_edit_class(name: str) -> bool { std.text.ascii_lower_str(name).contains("edit") }
+
+priv fn ask_worker(run: SecureRun) -> (SecureRun, bool) needs { Kernel } {
+    if run.thread == 0 { return (run, false) }
+    let r = run
+    // Late answers to questions that timed out.
+    while read_reply(mut r, 0) is .Some(_) {}
+    // Still stuck on an earlier question; another would only queue behind it.
+    if r.asked != r.answered { return (r, false) }
+    r.asked += 1
+    if Kernel.port_post(r.requests, REQUEST_ASK, r.asked, .None) == 0 {
+        r.answered = r.asked
+        return (r, false)
+    }
+    let secure = read_reply(mut r, ANSWER_WAIT_MS) ?? false
+    (r, secure)
+}
+
+priv fn read_reply(mut r: SecureRun, wait_ms: u32) -> Option<bool> needs { Kernel } {
+    let answer: u32 = 0
+    let number: u64 = 0
+    let ov: u64 = 0
+    if Kernel.port_take(r.replies, mut answer, mut number, mut ov, wait_ms) == 0 { return .None }
+    r.answered = number
+    .Some(answer == REPLY_PASSWORD)
+}
+
+@c_fn("td_secure_thread")
+pub fn secure_thread(ports: u64) -> u32 {
+    provide { std.Unsafe, Kernel, SecureSys, ComCall } {
+        // COM's multithreaded apartment, as this thread pumps no messages.
+        let ready = SecureSys.co_init(0, 0) >= 0
+        let automation: u64 = 0
+        if ready { let _ = SecureSys.co_create(CLSID_AUTOMATION, 0, 1, IID_AUTOMATION, mut automation) }
+        serve(ports >> 32, ports & 0xFFFF_FFFF, automation)
+        com_release(automation)
+        if ready { SecureSys.co_uninit() }
+        0
+    }
+}
+
+priv fn serve(requests: u64, replies: u64, automation: u64) needs { std.Unsafe, Kernel, ComCall } {
+    loop {
+        let kind: u32 = 0
+        let number: u64 = 0
+        let ov: u64 = 0
+        if Kernel.port_take(requests, mut kind, mut number, mut ov, 0xFFFF_FFFF) == 0 { return }
+        if kind == REQUEST_QUIT { return }
+        let answer = if focused_is_password(automation) { REPLY_PASSWORD } else { 0 }
+        let _ = Kernel.port_post(replies, answer, number, .None)
+    }
+}
+
+priv fn focused_is_password(automation: u64) -> bool needs { std.Unsafe, ComCall } {
+    if automation == 0 { return false }
+    let element: u64 = 0
+    if ComCall.get_ptr(vtable(automation, SLOT_FOCUSED_ELEMENT), automation, mut element) < 0 || element == 0 { return false }
+    let password: i32 = 0
+    let hr = ComCall.get_bool(vtable(element, SLOT_IS_PASSWORD), element, mut password)
+    com_release(element)
+    hr >= 0 && password != 0
+}
+
+priv fn com_release(object: u64) needs { std.Unsafe, ComCall } {
+    if object != 0 { let _ = ComCall.release(vtable(object, SLOT_RELEASE), object) }
+}
+
+priv fn vtable(object: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(object).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}

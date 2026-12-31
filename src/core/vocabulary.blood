@@ -1,0 +1,140 @@
+/// The user's own terms, spelled the way they want them. A few go along with every dictation.
+namespace tinydictate.core
+
+pub const MAX_TERM_CHARS: u64 = 40
+pub const MAX_TERMS: u64 = 2_000
+pub const MAX_HINTS: u64 = 32
+
+/// `id` is the text in lowercase, which tells terms apart. `added` is when the term was added or
+/// last edited, in seconds since 1970.
+priv struct Term { text: str, id: str, added: i64 }
+
+priv fn Term.new(text: str, added: i64) -> Term { Term { text: text.clone(), id: lower_text(text), added } }
+
+@derive(Copy, Eq, Show)
+pub enum VocabularyError { Invalid, Duplicate, Full, Unknown }
+
+/// For a dialog.
+pub fn VocabularyError.message(e: VocabularyError) -> str {
+    match e {
+        .Invalid => "Enter a word or phrase of up to 40 characters with at least one letter or number.",
+        .Duplicate => "That term already exists. Choose another name.",
+        .Full => "Vocabulary is full. Remove a term before adding another.",
+        .Unknown => "That term no longer exists.",
+    }
+}
+
+pub struct Vocabulary { priv terms: Vec<Term> }
+
+pub fn Vocabulary.new() -> Vocabulary { Vocabulary { terms: [] } }
+
+pub fn Vocabulary.len(v: Vocabulary) -> u64 { v.terms.len() }
+
+/// Every term, alphabetically, for a menu.
+pub fn Vocabulary.list(v: Vocabulary) -> Vec<str> {
+    let keyed: Vec<(str, str)> = []
+    for term in v.terms { keyed.push((term.id.clone(), term.text.clone())) }
+    keyed.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<str> = []
+    for pair in keyed { out.push(pair.1.clone()) }
+    out
+}
+
+/// Every term with the time it was added, in seconds since 1970.
+pub fn Vocabulary.dated(v: Vocabulary) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    for term in v.terms { out.push((term.text.clone(), term.added)) }
+    out
+}
+
+/// Adds a term. One that differs only in case takes the new spelling.
+pub fn Vocabulary.add(mut v: Vocabulary, input: str, now: i64) fails { VocabularyError } {
+    let text = clean_term(input)?
+    if v.position(text) is .Some(i) {
+        v.terms[i] = Term.new(text, now)
+        return
+    }
+    if v.terms.len() >= MAX_TERMS { fail .Full }
+    v.terms.push(Term.new(text, now))
+}
+
+/// Replaces `original`. On failure the vocabulary is unchanged.
+pub fn Vocabulary.edit(mut v: Vocabulary, original: str, input: str, now: i64) fails { VocabularyError } {
+    let text = clean_term(input)?
+    let .Some(at) = v.position(original) else { fail .Unknown }
+    if v.position(text) is .Some(other) && other != at { fail .Duplicate }
+    v.terms[at] = Term.new(text, now)
+}
+
+/// Returns whether the term was there.
+pub fn Vocabulary.remove(mut v: Vocabulary, text: str) -> bool {
+    let .Some(at) = v.position(text) else { return false }
+    (try v.terms.remove(at)).is_ok()
+}
+
+/// The terms to send with a dictation, best first. Terms found in `context` (window title, text
+/// around the caret) lead, then distinctive spellings, then the most recently added.
+pub fn Vocabulary.hints(v: Vocabulary, context: str, now: i64) -> Vec<str> {
+    let phrases = context_phrases(context)
+    let ranked: Vec<Ranked> = []
+    for term in v.terms {
+        let boost: f64 = if phrases.contains(term.id) { 4.0 } else { 0.0 }
+        ranked.push(Ranked { text: term.text.clone(), added: term.added, score: importance(term, now) + boost })
+    }
+    ranked.sort_by { a, b => rank(a, b) }
+    let out: Vec<str> = []
+    for i in 0..std.num.min(ranked.len(), MAX_HINTS) { out.push(ranked[i].text.clone()) }
+    out
+}
+
+/// Case-insensitive.
+priv fn Vocabulary.position(v: Vocabulary, text: str) -> Option<u64> {
+    let id = lower_text(text)
+    for i in 0..v.terms.len() {
+        if v.terms[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv struct Ranked { text: str, added: i64, score: f64 }
+
+priv fn rank(a: Ranked, b: Ranked) -> Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    if a.added != b.added { return b.added.cmp(a.added) }
+    a.text.cmp(b.text)
+}
+
+/// Inner capitals and long words are easy to misspell. The bonus halves every 90 days.
+priv fn importance(term: Term, now: i64) -> f64 {
+    if !is_distinctive(term.text) { return 0.0 }
+    let age_days = std.num.max(now - term.added, 0).to_f64() / 86_400.0
+    0.2 * std.f64.pow(2.0, 0.0 - age_days / 90.0)
+}
+
+priv fn is_distinctive(text: str) -> bool {
+    if std.text.grapheme_count(text) >= 10 { return true }
+    let index: u64 = 0
+    for c in text.chars() {
+        if index > 0 && is_upper(c) { return true }
+        index += 1
+    }
+    false
+}
+
+/// Every run of one to three words of `context`, in lowercase and without punctuation around.
+priv fn context_phrases(context: str) -> Set<str> {
+    let words: Vec<str> = []
+    for word in split_words(lower_text(context)) { words.push(trim_punctuation(word)) }
+    let phrases: Set<str> = Set.new()
+    for i in 0..words.len() {
+        let phrase = words[i].clone()
+        phrases.insert(phrase.clone())
+        for j in (i + 1)..std.num.max(std.num.min(i + 3, words.len()), i + 1) {
+            phrase.push(" ")
+            phrase.push(words[j])
+            phrases.insert(phrase.clone())
+        }
+    }
+    phrases
+}

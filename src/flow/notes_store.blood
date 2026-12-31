@@ -1,0 +1,83 @@
+/// The Scratchpad's notes in the database.
+namespace tinydictate.flow
+
+@derive(sql.Row, Eq, Show)
+pub struct Note { id: i64, title: str, body: str, created_ms: i64, updated_ms: i64 }
+
+/// Notes that hold `query` in their title or text, newest first. Text is matched without regard to case in any
+/// script, which SQLite can't do.
+pub fn find_notes(query: str) -> Vec<Note> needs { sql.Db } fails { sql.Error } {
+    let all = sql"SELECT id, title, body, created_ms, updated_ms FROM notes ORDER BY updated_ms DESC, id DESC".query_as<Note>()?
+    let wanted = std.text.lower(query.trim())
+    if wanted.is_empty() { return all }
+    all.retain { n => std.text.lower(n.title).contains(wanted) || std.text.lower(n.body).contains(wanted) }
+    all
+}
+
+pub fn load_note(id: i64) -> Option<Note> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, title, body, created_ms, updated_ms FROM notes WHERE id = $id".query_opt<Note>()?
+}
+
+/// Saves a note and returns its id. A note with id 0 is new.
+pub fn save_note(id: i64, title: str, body: str, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    if id == 0 {
+        return sql"INSERT INTO notes(title, body, created_ms, updated_ms) VALUES($title, $body, $now_ms, $now_ms) RETURNING id".scalar<i64>()?
+    }
+    let _ = sql"UPDATE notes SET title = $title, body = $body, updated_ms = $now_ms WHERE id = $id".exec()?
+    id
+}
+
+pub fn delete_note(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM notes WHERE id = $id".exec()? }
+
+/// Puts a deleted note back as it was.
+pub fn restore_note(n: Note) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO notes(id, title, body, created_ms, updated_ms) VALUES(${n.id}, ${n.title}, ${n.body}, ${n.created_ms}, ${n.updated_ms})".exec()?
+}
+
+/// The title, or the first words when there is none.
+pub fn Note.name(n: Note) -> str {
+    let title = n.title.trim()
+    if !title.is_empty() { return title }
+    let first = first_line(n.body, 60)
+    if first.is_empty() { "Empty note" } else { first }
+}
+
+/// One line about the text, without repeating what `name` already shows.
+pub fn Note.preview(n: Note) -> str {
+    if !n.title.trim().is_empty() { return first_line(n.body, 120) }
+    let text = n.body.trim()
+    let cut = text.find("\n") ?? text.len()
+    first_line(text[cut..], 120)
+}
+
+/// The first line with words, at most `most` letters.
+pub fn first_line(text: str, most: u64) -> str {
+    for line in text.lines() {
+        let words = line.trim()
+        if !words.is_empty() { return shorten(words, most) }
+    }
+    ""
+}
+
+/// At most `most` letters, with "…" where something was cut.
+pub fn shorten(text: str, most: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..most {
+        if at >= text.len() { return text.clone() }
+        at = std.text.next_grapheme(text, at)
+    }
+    if at >= text.len() { text.clone() } else { "${text[..at].trim_end()}…" }
+}
+
+/// A file name every system accepts.
+pub fn file_name(title: str, ending: str) -> str {
+    let out = ""
+    for c in shorten(title, 60).chars() {
+        let code: u32 = c
+        let bad = code < 32 || "<>:\"/\\|?*…".contains(std.text.from_scalar(code))
+        out.push(if bad { " " } else { std.text.from_scalar(code) })
+    }
+    let name = out.trim()
+    while name.ends_with(".") || name.ends_with(" ") { name = name[..name.len() - 1].clone() }
+    if name.is_empty() { "Note$ending" } else { "$name$ending" }
+}

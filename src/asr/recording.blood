@@ -1,0 +1,70 @@
+/// Whole-recording transcription with the full-context pass only.
+namespace tinydictate.asr
+
+/// The voice detector and the end-of-turn head need a little silence around a short utterance:
+/// without it "Hi" comes back empty and a finished sentence ends in "..." instead of ".".
+pub const LEAD_SILENCE: u64 = 4_800
+pub const TAIL_SILENCE: u64 = 9_600
+
+/// `count` samples of silence.
+pub fn silence(count: u64) -> Vec<f32> { Vec.filled(count, 0.0) }
+
+/// A recording being transcribed while it is made. Finished stretches are decoded as audio
+/// arrives, so little work is left at the end. Linear, like `Live`.
+pub linear struct Recording { priv ptr: FilePtr }
+
+pub fn Model.start_recording(m: Model, lang: str, hints: Hints) -> Recording needs { Engine } fails { AsrError } {
+    let err = error_buffer()
+    let found = provide { std.mem.Arena } {
+        Engine.file_new(m.ptr, lang_c(lang)?, m.beam, mut err)
+    }
+    let .Some(ptr) = found else {
+        fail AsrError { what: error_text(err, "transcription could not be started") }
+    }
+    if has_hints(hints) { set_file_context(ptr, hints) }
+    Engine.file_push(ptr, silence(LEAD_SILENCE))
+    Recording { ptr }
+}
+
+/// Adds 16 kHz mono samples; returns one JSON array of `{"text","start","end"}` per stretch that
+/// became ready. `tinydictate.core.recording_text` joins them all.
+pub fn Recording.push(r: Recording, pcm: [f32]) -> Vec<str> needs { Engine } {
+    if pcm.len() == 0 { return [] }
+    Engine.file_push(r.ptr, pcm)
+    ready_pieces(r.ptr)
+}
+
+/// Ends the audio and returns the remaining pieces. Call once, then `close`.
+pub fn Recording.finish(r: Recording) -> Vec<str> needs { Engine } {
+    Engine.file_push(r.ptr, silence(TAIL_SILENCE))
+    Engine.file_finish(r.ptr)
+    ready_pieces(r.ptr)
+}
+
+pub fn Recording.close(move r: Recording, _m: Model) needs { Engine } {
+    let Recording { ptr } = move r
+    Engine.file_free(ptr)
+}
+
+/// Transcribes finished audio in one go. Empty audio has no pieces.
+pub fn Model.transcribe(m: Model, pcm: [f32], lang: str, hints: Hints) -> Vec<str> needs { Engine } fails { AsrError } {
+    if pcm.len() == 0 { return [] }
+    let r = m.start_recording(lang, hints)?
+    defer Recording.close(move r, m)
+    let pieces = r.push(pcm)
+    pieces.append_move(r.finish())
+    pieces
+}
+
+priv fn ready_pieces(file: FilePtr) -> Vec<str> needs { Engine } {
+    let pieces: Vec<str> = []
+    while Engine.file_next(file) is .Some(json) { pieces.push(copy_text(.Some(json))) }
+    pieces
+}
+
+priv fn set_file_context(file: FilePtr, hints: Hints) needs { Engine } {
+    provide { std.mem.Arena } {
+        let names = std.text.join(hints.vocabulary, "\n")
+        Engine.file_set_context(file, optional_c(hints.title), optional_c(hints.text), optional_c(names), hints.score)
+    }
+}

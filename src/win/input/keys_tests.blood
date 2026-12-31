@@ -1,0 +1,79 @@
+namespace tinydictate.win.input
+
+test "INPUT has the size and layout Windows expects" {
+    assert std.mem.size_of<KeyInput>() == 40
+    assert std.mem.size_of<Msg>() == 48
+    assert std.mem.size_of<KbdHook>() == 24
+    assert std.mem.size_of<MouseHook>() == 32
+    assert std.mem.size_of<WaveHeader>() == 48
+    assert std.mem.size_of<IntegrityLabel>() == 56
+}
+
+test "every synthetic key carries the marker" {
+    for k in text_keys("a😀") { assert k.extra == MARKER }
+    for k in backspace_keys(2) { assert k.extra == MARKER }
+    for k in lift_modifiers([VK_RCONTROL]) { assert k.extra == MARKER }
+}
+
+test "a character is one press and one release" {
+    let keys = text_keys("é")
+    assert keys.len() == 2
+    assert keys[0].vk == 0 && keys[0].scan == 0xE9 && keys[0].flags == 4
+    assert keys[1].scan == 0xE9 && keys[1].flags == 6
+}
+
+test "a surrogate pair goes down together" {
+    let units = [k.scan for k in text_keys("😀")]
+    let flags = [k.flags for k in text_keys("😀")]
+    assert units == [0xD83D, 0xDE00, 0xD83D, 0xDE00]
+    assert flags == [4, 4, 6, 6]
+}
+
+test "dictated text can never press Enter or Tab" {
+    assert typeable("one\r\ntwo\tthree\u{85}\u{2028}!") == "one  two three  !"
+    for k in text_keys("a\n\r\t\u{0}b") { assert k.scan >= 0x20 }
+    // One for one, so that backspace counts still match.
+    assert text_keys("a\n\nb").len() == 8
+}
+
+test "backspaces come in pairs" {
+    let keys = backspace_keys(3)
+    assert keys.len() == 6
+    assert keys[0].vk == 8 && keys[0].flags == 0 && keys[1].flags == 2
+    assert backspace_keys(0).len() == 0
+}
+
+test "held modifiers are lifted after a masking key, never pressed" {
+    assert lift_modifiers([]).len() == 0
+    let keys = lift_modifiers([VK_RCONTROL, VK_LMENU])
+    assert [k.vk for k in keys] == [0xE8, 0xE8, 0xA3, 0xA4]
+    assert [k.flags for k in keys] == [0, 2, 3, 2]
+}
+
+test "batches never split a press from its release or a surrogate pair" {
+    for lead in 0..4 {
+        let text = "abcd"[0..lead]
+        let keys = text_keys("$text${"😀".repeat(60)}")
+        let at: u64 = 0
+        while at < keys.len() {
+            let end = batch_end(keys, at)
+            assert end > at && end - at <= 66
+            assert keys[at].flags & 2 == 0
+            if end < keys.len() { assert keys[end].flags & 2 == 0 && !std.utf16.is_low_surrogate(keys[end].scan) }
+            at = end
+        }
+        assert at == keys.len()
+    }
+}
+
+test "the integrity level is a SID's last sub-authority" {
+    // S-1-16-8192 and S-1-16-12288.
+    assert sid_level([1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0, 0]) == 0x2000
+    assert sid_level([1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x30, 0, 0]) == 0x3000
+    assert sid_level([1, 0, 0, 0, 0, 0, 0, 16]) == 0
+}
+
+test "edit classes" {
+    for c in ["Edit", "RichEdit20W", "TEdit", "WindowsForms10.EDIT.app.0.1"] { assert is_edit_class(c) }
+    assert !is_edit_class("Button")
+}

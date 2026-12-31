@@ -1,0 +1,81 @@
+/// Raw Win32 bindings shared by the input layers. Pointers cross as `Addr` so that symbols std
+/// also binds keep one LLVM signature.
+namespace tinydictate.win.input
+
+/// A non-null C pointer or handle; use `Option<Addr>` where NULL is allowed.
+@derive(Copy, Eq)
+@repr(transparent)
+pub struct Addr { priv raw: u64 }
+
+pub fn addr(raw: u64) -> Option<Addr> { if raw == 0 { .None } else { .Some(Addr { raw }) } }
+pub fn Addr.value(a: Addr) -> u64 { a.raw }
+
+pub const VK_BACK: u32 = 0x08
+pub const VK_SHIFT: u32 = 0x10
+pub const VK_MENU: u32 = 0x12
+pub const VK_CAPITAL: u32 = 0x14
+pub const VK_LWIN: u32 = 0x5B
+pub const VK_RWIN: u32 = 0x5C
+pub const VK_F9: u32 = 0x78
+pub const VK_LSHIFT: u32 = 0xA0
+pub const VK_RSHIFT: u32 = 0xA1
+pub const VK_LCONTROL: u32 = 0xA2
+pub const VK_RCONTROL: u32 = 0xA3
+pub const VK_LMENU: u32 = 0xA4
+pub const VK_RMENU: u32 = 0xA5
+/// Unassigned by Windows; a tap of it stops a lone Alt or Win from opening a menu.
+pub const VK_MASK: u32 = 0xE8
+
+/// `dwExtraInfo` on every key we synthesize ("TDIC").
+pub const MARKER: u64 = 0x5444_4943
+
+@repr(C) @derive(Copy)
+pub struct KbdHook { vk: u32, scan: u32, flags: u32, time: u32, extra: u64 }
+
+@repr(C) @derive(Copy)
+pub struct MouseHook { x: i32, y: i32, data: u32, flags: u32, time: u32, pad: u32, extra: u64 }
+
+@repr(C) @derive(Copy)
+pub struct Msg { hwnd: u64, message: u32, pad: u32, wparam: u64, lparam: u64, time: u32, x: i32, y: i32, tail: u32 }
+
+pub fn Msg.empty() -> Msg { Msg { hwnd: 0, message: 0, pad: 0, wparam: 0, lparam: 0, time: 0, x: 0, y: 0, tail: 0 } }
+
+/// `INPUT` holding a `KEYBDINPUT` (40 bytes on x64).
+@repr(C) @derive(Copy, Eq)
+pub struct KeyInput { kind: u32, pad: u32, vk: u16, scan: u16, flags: u32, time: u32, pad2: u32, extra: u64, tail: u64 }
+
+pub shareable extern service Kernel {
+    fn last_error() -> u32 = "GetLastError"
+    fn set_last_error(code: u32) = "SetLastError"
+    fn close_handle(h: u64) -> i32 = "CloseHandle"
+    fn tick_ms() -> u64 = "GetTickCount64"
+    fn sleep(ms: u32) = "Sleep"
+    fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn thread_id() -> u32 = "GetCurrentThreadId"
+    fn current_thread() -> u64 = "GetCurrentThread"
+    fn process_id() -> u32 = "GetCurrentProcessId"
+    fn set_thread_priority(h: u64, priority: i32) -> i32 = "SetThreadPriority"
+    fn create_thread(sec: Option<Addr>, stack: u64, start: std.ffi.CFn<fn(u64) -> u32>, param: Option<Addr>, flags: u32, mut id: u32) -> u64 = "CreateThread"
+    fn create_port(file: u64, existing: u64, key: u64, threads: u32) -> u64 = "CreateIoCompletionPort"
+    fn port_post(port: u64, bytes: u32, key: u64, ov: Option<Addr>) -> i32 = "PostQueuedCompletionStatus"
+    fn port_take(port: u64, mut bytes: u32, mut key: u64, mut ov: u64, ms: u32) -> i32 = "GetQueuedCompletionStatus"
+}
+
+pub shareable extern service HookSys {
+    fn hook_keyboard(id: i32, proc: std.ffi.CFn<fn(i32, u64, KbdHook) -> i64>, module: u64, thread: u32) -> u64 = "SetWindowsHookExW"
+    fn hook_mouse(id: i32, proc: std.ffi.CFn<fn(i32, u64, MouseHook) -> i64>, module: u64, thread: u32) -> u64 = "SetWindowsHookExW"
+    fn unhook(h: u64) -> i32 = "UnhookWindowsHookEx"
+    fn next_key(h: u64, code: i32, msg: u64, k: KbdHook) -> i64 = "CallNextHookEx"
+    fn next_mouse(h: u64, code: i32, msg: u64, m: MouseHook) -> i64 = "CallNextHookEx"
+    fn async_key(vk: i32) -> i16 = "GetAsyncKeyState"
+    fn send_input(n: u32, @ptr items: [KeyInput], size: i32) -> u32 = "SendInput"
+    fn get_message(mut m: Msg, hwnd: u64, lo: u32, hi: u32) -> i32 = "GetMessageW"
+    fn peek_message(mut m: Msg, hwnd: u64, lo: u32, hi: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn post_thread(thread: u32, msg: u32, w: u64, l: u64) -> i32 = "PostThreadMessageW"
+    fn set_timer(hwnd: u64, id: u64, ms: u32, proc: u64) -> u64 = "SetTimer"
+    fn kill_timer(hwnd: u64, id: u64) -> i32 = "KillTimer"
+    fn input_desktop(flags: u32, inherit: i32, access: u32) -> u64 = "OpenInputDesktop"
+    fn close_desktop(h: u64) -> i32 = "CloseDesktop"
+    fn cell_get(slot: u32) -> u64 = "td_hook_cell_get"
+    fn cell_set(slot: u32, value: u64) = "td_hook_cell_set"
+}

@@ -1,0 +1,163 @@
+/// The Style page: how dictated text is written, for each kind of program.
+namespace tinydictate.flow
+
+@derive(Copy, Eq, Show)
+pub enum StyleTab { Personal, Work, Email, Other, Cleanup }
+
+@derive(Copy)
+pub struct StyleState { tab: StyleTab = StyleTab.Personal }
+
+@derive(Copy)
+pub enum StyleMsg {
+    Tab(StyleTab)
+    Choose(WritingStyle)
+}
+
+const STYLE_CARDS: [(WritingStyle, str, str); 3] = [
+    (.Formal, "Formal", "Capitals and a full stop at the end"),
+    (.Casual, "Casual", "Capitals, no full stop at the end"),
+    (.VeryCasual, "Very casual", "No capitals, no full stop at the end"),
+]
+const UNTIDY: str = "Um, so the the plan is ready for Tuesday, uh, no wait, Thursday."
+
+/// Called when the page opens: read what it shows. The styles are already in `Flow.rules`.
+pub fn enter_style(mut s: Flow) needs { sql.Db } fails { sql.Error } { enter_clean(mut s)? }
+
+pub fn on_style(mut s: Flow, move msg: StyleMsg, mut _cmds: ui.Cmds<Msg>) needs { sql.Db } fails { sql.Error } {
+    match msg {
+        .Tab(tab) => { s.style.tab = tab }
+        .Choose(style) => {
+            // The chosen one again switches the style off.
+            let next = if s.rules.style_for(s.style.tab.kind()) == style { WritingStyle.Off } else { style }
+            put_setting(s.style.tab.key(), style_name(next))?
+            s.reload_rules()?
+        }
+    }
+}
+
+pub fn style_name(style: WritingStyle) -> str {
+    match style { .Off => "off", .Formal => "formal", .Casual => "casual", .VeryCasual => "very_casual" }
+}
+
+priv fn StyleTab.key(t: StyleTab) -> str {
+    match t { .Personal => "style.personal", .Work => "style.work", .Email => "style.email", _ => "style.other" }
+}
+
+priv fn StyleTab.kind(t: StyleTab) -> AppKind {
+    match t { .Personal => .Personal, .Work => .Work, .Email => .Email, _ => .Other }
+}
+
+priv fn StyleTab.where(t: StyleTab) -> str {
+    match t {
+        .Personal => "Used in chat programs such as Messages, WhatsApp, Telegram, Signal and Discord."
+        .Work => "Used in Slack, Microsoft Teams, Zoom, Webex, Mattermost and Linear."
+        .Email => "Used in mail programs such as Mail, Outlook, Thunderbird, Spark and Superhuman."
+        _ => "Used everywhere else, and in every web browser: BloodFlow does not look at which site is open."
+    }
+}
+
+priv fn StyleTab.sample(t: StyleTab) -> str {
+    match t {
+        .Personal => "Hey, are you free for lunch? I can be there at one."
+        .Work => "The draft is ready. Could you look at the last page?"
+        .Email => "Thank you for the drawings. I will send my notes on Friday."
+        _ => "The museum opens at ten. The ticket is in my bag."
+    }
+}
+
+pub fn draw_style(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    page(mut v, p, "Style", COLUMN, { mut _v => }) { mut v =>
+        banner(mut v, "Write the way you talk to them", "Choose how your words look in each kind of program. It happens right before typing.", { mut _v => })
+        v.row("tabs", ui.Box { gap: 6.0 }) { mut v =>
+            style_tab(s, mut v, p, "personal", "Personal messages", .Personal)
+            style_tab(s, mut v, p, "work", "Work messages", .Work)
+            style_tab(s, mut v, p, "email", "Email", .Email)
+            style_tab(s, mut v, p, "other", "Other", .Other)
+            style_tab(s, mut v, p, "cleanup", "Auto cleanup", .Cleanup)
+        }
+        if s.style.tab == .Cleanup { draw_cleanup(s, mut v, p) } else { draw_styles(s, mut v, p) }
+    }
+}
+
+priv fn style_tab(s: Flow, mut v: ui.View<Msg>, p: Palette, key: str, label: str, t: StyleTab) {
+    tab(mut v, p, key, label, s.style.tab == t, .Style(.Tab(t)))
+}
+
+priv fn draw_styles(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let t = s.style.tab
+    let now = s.rules.style_for(t.kind())
+    say(mut v, "where", t.where(), 13.0, FACE_TEXT, p.soft)
+    v.row("cards", ui.Box { gap: 14.0 }) { mut v =>
+        for (style, name, about) in STYLE_CARDS { style_card(mut v, p, style, name, about, t.sample(), now == style) }
+    }
+    v.row("state", ui.Box { align: .Center, gap: 10.0, min_h: 36.0 }) { mut v =>
+        if now == .Off {
+            say(mut v, "off", "No style is chosen, so your words are typed as they were recognised.", 13.0, FACE_TEXT, p.soft)
+        } else {
+            button(mut v, p, "none", "Use no style here", .Quiet, .Style(.Choose(now)))
+        }
+    }
+}
+
+priv fn style_card(mut v: ui.View<Msg>, p: Palette, style: WritingStyle, name: str, about: str, sample: str, on: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.card), hover_bg: .Some(p.well), radius: 16.0, border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { p.accent } else { p.line }),
+        pad: ui.Insets.all(18.0),
+    })
+    v.col(style_name(style), ui.Box { gap: 6.0, style: st, min_h: 186.0 }) { mut v =>
+        v.on_click(.Style(.Choose(style)))
+        v.describe_label("$name. $about${if on { ". Chosen" } else { "" }}")
+        v.row("head", ui.Box { align: .Center, h: .Fixed(24.0) }) { mut v =>
+            say(mut v, "name", name, 19.0, FACE_SERIF, p.text)
+            v.space()
+            if on { icon(mut v, "on", ICON_CHECK, 16.0, p.accent) }
+        }
+        say(mut v, "about", about, 13.0, FACE_TEXT, p.soft)
+        v.space()
+        let bubble = v.style(ui.Style { bg: .Some(if on { p.accent_wash } else { p.well }), radius: 12.0, pad: ui.Insets.xy(12.0, 10.0) })
+        v.col("bubble", ui.Box { style: bubble }) { mut v => say(mut v, "sample", in_style(sample, style), 13.5, FACE_TEXT, p.text) }
+    }
+}
+
+priv fn draw_cleanup(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    card(mut v, p, "cleanup", 20.0, 16.0) { mut v =>
+        v.row("example", ui.Box { gap: 14.0 }) { mut v =>
+            half(mut v, p, "said", "You say", UNTIDY)
+            half(mut v, p, "typed", "BloodFlow types", clean_sample(s.cleaning.mode))
+        }
+        rule(mut v, p, "rule")
+        draw_clean(s, mut v, p)
+    }
+}
+
+/// What becomes of `UNTIDY`; the last part needs a model.
+priv fn clean_sample(mode: CleanMode) -> str {
+    match mode {
+        .Off => UNTIDY
+        .Rules => Rules { cleanup: true }.apply(UNTIDY, .Other)
+        _ => "So the plan is ready for Thursday."
+    }
+}
+
+priv fn half(mut v: ui.View<Msg>, p: Palette, key: str, title: str, text: str) {
+    let st = v.style(ui.Style { bg: .Some(p.well), radius: 12.0, pad: ui.Insets.xy(14.0, 12.0) })
+    v.col(key, ui.Box { gap: 5.0, style: st }) { mut v =>
+        say(mut v, "title", title, 12.0, FACE_MEDIUM, p.soft)
+        say(mut v, "text", text, 14.0, FACE_TEXT, p.text)
+    }
+}
+
+test "a chosen style is stored, used at once, and chosen again it is off" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow.load()?
+        s.open(.Style)?
+        let cmds = ui.Cmds.new<Msg>()
+        s.on(.Style(.Tab(.Email)), mut cmds)
+        s.on(.Style(.Choose(.Formal)), mut cmds)
+        assert setting("style.email")? == "formal" && s.rules.email == .Formal && s.rules.personal == .Off
+        s.on(.Style(.Choose(.Formal)), mut cmds)
+        assert setting("style.email")? == "off" && s.rules.email == .Off
+        s.on(.Clean(.Mode(.Rules)), mut cmds)
+        assert s.rules.cleanup && clean_sample(.Rules).contains("the plan") && !clean_sample(.Rules).contains("the the")
+    }
+}

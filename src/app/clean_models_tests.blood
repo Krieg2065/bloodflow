@@ -1,0 +1,145 @@
+/// Downloads and models on the desktop in memory, with real files.
+namespace tinydictate.app
+
+/// A fresh BloodFlow whose helper program exists.
+priv fn fresh(dir: str) -> (App, tinydictate.flow.Flow) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    let a = App.load(dir)
+    a.program = std.path.join(dir, "BloodFlow")
+    a.phase = Phase.Idle
+    std.sys.Fs.write(a.helper_path(), [1u8])?
+    (a, tinydictate.flow.Flow.load()?)
+}
+
+/// The download is where a real one would have put it.
+priv fn arrives(a: App, w: tinydictate.clean.Wanted, now: tinydictate.platform.Download) needs { std.sys.Fs, tinydictate.lang.FakeNet } fails { std.sys.IoError } {
+    std.sys.Fs.write(a.part_path(w), [7u8, 7])?
+    let s = tinydictate.lang.FakeNet.look()
+    s.load = now
+    tinydictate.lang.FakeNet.set(s)
+}
+
+test "the usual model comes by itself, once, and is used" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-model")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = fresh(dir.path())?
+        some_turns(mut a, mut flow)
+        let w = tinydictate.clean.builtin()
+        let loads = tinydictate.lang.FakeNet.look().loads
+        assert loads.len() == 1 && loads[0].spare && loads[0].url == w.url && loads[0].bytes == w.bytes && Fake.peek().notes.len() == 1
+        assert flow.status.clean.busy is .Some(b) && b.step == .Loading && b.total == w.bytes
+        says(.Good, "I need to bring my cat.")
+        arrives(a, w, tinydictate.platform.Download { done: true, got: w.bytes, status: 200 })?
+        some_turns(mut a, mut flow)
+        assert flow.status.clean.busy is .None && flow.cleaning.models.len() == 1
+        let m = flow.cleaning.models[0].clone()
+        assert m.is_cleanup1() && m.own == 1 && m.bytes == 77 && m.fitness != "" && !file_there(a.part_path(w))
+        let lines = FakeClean.view_state().lines
+        assert lines[0].contains(w.sha256) && lines[0].contains("-q4.gguf") && lines[1].contains("\"serve\"")
+        // Removed is removed.
+        std.sys.Fs.write(a.model_path(m), [1u8])?
+        let cmds = ui.Cmds.new<tinydictate.flow.Msg>()
+        flow.on(.Clean(.AskRemove(m.id)), mut cmds)
+        flow.on(.Clean(.Remove), mut cmds)
+        some_turns(mut a, mut flow)
+        assert !file_there(a.model_path(m)) && flow.cleaning.models.len() == 0 && tinydictate.lang.FakeNet.look().loads.len() == 1
+    }
+}
+
+test "a cancelled download leaves nothing and does not come back unasked" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-model")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = fresh(dir.path())?
+        some_turns(mut a, mut flow)
+        arrives(a, tinydictate.clean.builtin(), tinydictate.platform.Download { got: 2 })?
+        a.clean_wishes.push(.Stop)
+        some_turns(mut a, mut flow)
+        assert tinydictate.lang.FakeNet.look().cancelled.len() == 1 && tinydictate.lang.FakeNet.look().loads.len() == 1
+        assert !file_there(a.part_path(tinydictate.clean.builtin())) && flow.cleaning.declined && flow.status.clean.busy is .None
+        let cmds = ui.Cmds.new<tinydictate.flow.Msg>()
+        flow.on(.Clean(.GetBuiltin), mut cmds)
+        some_turns(mut a, mut flow)
+        assert tinydictate.lang.FakeNet.look().loads.len() == 2 && !tinydictate.lang.FakeNet.look().loads[1].spare
+    }
+}
+
+test "without a connection or space it says so and waits, with another choice it stops" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-model")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = fresh(dir.path())?
+        some_turns(mut a, mut flow)
+        tinydictate.flow.put_setting("clean.mode", "openrouter")?
+        flow.reload_cleaning()?
+        some_turns(mut a, mut flow)
+        assert tinydictate.lang.FakeNet.look().cancelled.len() == 1 && flow.status.clean.busy is .None && !flow.cleaning.declined
+        tinydictate.flow.put_setting("clean.mode", "local")?
+        flow.reload_cleaning()?
+        let s = tinydictate.lang.FakeNet.look()
+        s.load = tinydictate.platform.Download { done: true, problem: .Offline }
+        tinydictate.lang.FakeNet.set(s)
+        some_turns(mut a, mut flow)
+        assert flow.status.clean.problem.contains("later") && tinydictate.lang.FakeNet.look().loads.len() == 2
+        a.clean.again_ns = 0
+        s = tinydictate.lang.FakeNet.look()
+        s.free = 1_000_000_000
+        tinydictate.lang.FakeNet.set(s)
+        some_turns(mut a, mut flow)
+        assert flow.status.clean.problem.contains("free space") && tinydictate.lang.FakeNet.look().loads.len() == 2
+    }
+}
+
+test "a damaged download goes, a model that cannot be loaded too" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-model")?
+        defer std.test.TempDir.close_quiet(move dir)
+        tinydictate.flow.decline_builtin()?
+        let (a, flow) = fresh(dir.path())?
+        let w = tinydictate.clean.Wanted { name: "Other", source: "me/m@1", url: "https://huggingface.co/me/m/resolve/1/m.gguf", bytes: 2, sha256: "abcdef0123456789ff", license: "mit" }
+        for mood in [FakeMood.Refusing, FakeMood.Good] {
+            says(mood, "Sure, here you are!")
+            a.clean_wishes.push(.Fetch(w.clone()))
+            a.clean_turn(mut flow)
+            arrives(a, w, tinydictate.platform.Download { done: true, got: 2, status: 200 })?
+            some_turns(mut a, mut flow)
+            assert !file_there(a.part_path(w))
+        }
+        assert flow.cleaning.models.len() == 1 && flow.cleaning.models[0].fitness == "unfit" && flow.cleaning.models[0].speech == "chat"
+        let path = a.model_path(flow.cleaning.models[0])
+        assert file_there(path)
+        // Checked again, now by a helper that does not know it: it stays, marked.
+        says(.Refusing, "")
+        a.clean_wishes.push(.Check(flow.cleaning.models[0].id))
+        some_turns(mut a, mut flow)
+        assert flow.status.clean.problem.contains("kind") && flow.cleaning.models.len() == 1 && file_there(path)
+    }
+}
+
+test "the user's own file is used where it is and never deleted, leftovers are" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-model")?
+        defer std.test.TempDir.close_quiet(move dir)
+        tinydictate.flow.decline_builtin()?
+        let (a, flow) = fresh(dir.path())?
+        let mine = std.path.join(dir.path(), "My model.gguf")
+        std.sys.Fs.write(mine, [7u8])?
+        std.sys.Fs.make_dir_all(a.models_dir())?
+        let left = std.path.join(a.models_dir(), "abc.part")
+        std.sys.Fs.write(left, [7u8])?
+        let s = FakeSystem.look()
+        s.paths = [mine.clone()]
+        FakeSystem.set(s)
+        says(.Good, "I need to bring my cat.")
+        a.clean_wishes.push(.File)
+        some_turns(mut a, mut flow)
+        assert !file_there(left) && flow.cleaning.models.len() == 1
+        let m = flow.cleaning.models[0].clone()
+        assert m.name == "My model" && m.own == 0 && a.model_path(m) == mine && !FakeClean.view_state().lines[0].contains("-q4")
+        let cmds = ui.Cmds.new<tinydictate.flow.Msg>()
+        flow.on(.Clean(.AskRemove(m.id)), mut cmds)
+        flow.on(.Clean(.Remove), mut cmds)
+        some_turns(mut a, mut flow)
+        assert flow.cleaning.models.len() == 0 && file_there(mine)
+    }
+}

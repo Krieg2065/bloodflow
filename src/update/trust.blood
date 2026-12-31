@@ -1,0 +1,15 @@
+/// What this program believes about its updates. The private half of the key is only in the Keychain of the Mac that
+/// makes releases; see docs/releasing.md.
+namespace tinydictate.update
+
+/// The same as in package.blood; the build scripts refuse to build when they differ.
+pub const VERSION: str = "0.5.0"
+
+/// GitHub's address for a file of the newest release. It keeps working when the project is renamed.
+pub const FEED: str = "https://github.com/Krieg2065/bloodflow/releases/latest/download/release.json"
+
+/// Public keys whose signature counts: P-256, uncompressed, base64. A second one goes in here one version before the
+/// first is retired.
+pub const KEYS: [str; 1] = [
+    "BBTKvMem2mmYR7kuCx/ZnJ4GHRIo6JEQMc8ivNAemIg1BRHMHGvdOqDTEga2+5ZlOrW5iD+45iCfIQ+/enCAZIk=",
+]

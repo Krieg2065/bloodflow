@@ -1,0 +1,6 @@
+/// `src/clean/bench.blood` with the Mac layers.
+namespace tinydictate.mac.clean_bench
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    provide { tinydictate.mac.HelperSys, tinydictate.mac.HelperLive } { tinydictate.clean.bench.run() }
+}

@@ -1,0 +1,33 @@
+/// Read-only registry access.
+namespace tinydictate.win.input
+
+pub shareable extern service RegSys {
+    fn get(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: Option<Addr>, @ptr mut out: [u16], mut bytes: u32) -> i32 = "RegGetValueW"
+}
+
+pub const HKCU: u64 = 0xFFFF_FFFF_8000_0001
+pub const HKLM: u64 = 0xFFFF_FFFF_8000_0002
+const RRF_RT_REG_SZ: u32 = 0x2
+const REG_CHARS: u64 = 512
+
+/// A string value, or `.None` when it is missing, not text or over 511 characters.
+pub fn reg_string(root: u64, key: str, name: str) -> Option<str> needs { RegSys } {
+    let out: Vec<u16> = Vec.filled(REG_CHARS, 0)
+    let bytes: u32 = REG_CHARS.to_u32() * 2
+    if RegSys.get(root, wide(key), wide(name), RRF_RT_REG_SZ, .None, mut out, mut bytes) != 0 { return .None }
+    .Some(from_wide(out))
+}
+
+/// UTF-16 with a closing NUL.
+pub fn wide(s: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(s)
+    out.push(0)
+    out
+}
+
+/// Text up to the first NUL.
+pub fn from_wide(units: [u16]) -> str {
+    let end: u64 = 0
+    while end < units.len() && units[end] != 0 { end += 1 }
+    std.utf16.utf16_to_utf8_lossy(units[0..end])
+}

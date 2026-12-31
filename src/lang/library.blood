@@ -1,0 +1,190 @@
+/// The downloaded packs in `<data folder>/languages`: fetching one after the other, checking, removing.
+///
+/// A pack counts only under its final name and with its exact size. It gets that name by a rename after its
+/// SHA-256 sum was right, so a broken or half file is never handed to the engine.
+namespace tinydictate.lang
+
+pub struct Library {
+    stock: Stock = Stock {}
+    priv dir: str
+    /// Everything that can be fetched. Tests bring small ones.
+    priv packs: Vec<Pack>
+    /// Of the download, or of the unpacking after it.
+    priv id: u64 = 0
+    /// The pack being unpacked is no longer wanted.
+    priv dropped: bool = false
+    /// Every attempt has files of its own.
+    priv attempt: u64 = 0
+}
+
+pub fn all_packs() -> Vec<Pack> {
+    let out: Vec<Pack> = []
+    for p in PACKS { out.push(p.clone()) }
+    out
+}
+
+/// Looks at what is there and clears up what an earlier run left unfinished.
+pub fn Library.open(dir: str, packs: [Pack]) -> Library needs { std.sys.Fs } {
+    let l = Library { dir: dir.clone(), packs: packs.to_vec() }
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        let name = entry.name.clone()
+        let path = std.path.join(dir, name)
+        let whole = false
+        for p in l.packs {
+            if name == "${p.name}.tzf" && (try std.sys.Fs.stat(path)) is .Ok(s) && s.len == p.raw_bytes {
+                l.stock.installed.push(p.name.clone())
+                whole = true
+            }
+        }
+        if !whole && (name.ends_with(".tzf") || name.ends_with(".part") || name.ends_with(".tmp")) { let _ = try std.sys.Fs.remove(path) }
+    }
+    l
+}
+
+/// The file with a language's pack; "" for the built-in one. `.None` when it is not here.
+pub fn Library.path_of(l: Library, code: str) -> Option<str> {
+    let .Some(name) = l.stock.pack_of(code) else { return .None }
+    .Some(if name == BUILT_IN { "" } else { l.file(name) })
+}
+
+priv fn Library.file(l: Library, name: str) -> str { std.path.join(l.dir, "$name.tzf") }
+
+/// The files of an attempt: packed, and unpacked but not in its place yet.
+priv fn Library.unfinished(l: Library, name: str, ending: str) -> str { std.path.join(l.dir, "$name-${l.attempt}.$ending") }
+
+/// Asks for a pack, once more after a failure. The work happens in `turn`.
+pub fn Library.want(mut l: Library, name: str) {
+    let known = false
+    for p in l.packs { known = known || p.name == name }
+    match l.stock.state(name) {
+        .Absent | .Failed(_) => {}
+        _ => return
+    }
+    if !known { return }
+    l.forgive(name)
+    l.stock.queue.push(name.clone())
+}
+
+pub fn Library.want_all(mut l: Library) { for p in wanted_packs() { l.want(p.name) } }
+
+/// Stops fetching `name`.
+pub fn Library.cancel(mut l: Library, name: str) needs { tinydictate.platform.Downloads } {
+    let queue: Vec<str> = []
+    for q in l.stock.queue { if q != name { queue.push(q.clone()) } }
+    l.stock.queue = queue
+    let .Some(a) = l.stock.arriving.clone() else { return }
+    if a.pack != name { return }
+    if a.unpacking {
+        l.dropped = true
+    } else {
+        tinydictate.platform.Downloads.cancel(l.id)
+        l.stock.arriving = .None
+    }
+}
+
+pub fn Library.cancel_all(mut l: Library) needs { tinydictate.platform.Downloads } {
+    l.stock.queue = []
+    if l.stock.arriving.clone() is .Some(a) { l.cancel(a.pack) }
+}
+
+/// Deletes a pack. False when the system refuses.
+pub fn Library.remove(mut l: Library, name: str) -> bool needs { std.sys.Fs } {
+    if name == BUILT_IN || !l.stock.has(name) { return true }
+    if (try std.sys.Fs.remove(l.file(name))).is_err() && ((try std.sys.Fs.exists(l.file(name))).ok() ?? true) { return false }
+    l.take_out(name)
+    true
+}
+
+/// The engine refused this pack although its sum was right: better gone than failing again and again.
+pub fn Library.reject(mut l: Library, path: str) needs { std.sys.Fs } {
+    for name in l.stock.installed.clone() {
+        if l.file(name) != path { continue }
+        let _ = l.remove(name)
+        l.stock.trouble.push(Trouble { pack: name.clone(), text: "This language could not be opened. Please download it again." })
+    }
+}
+
+priv fn Library.take_out(mut l: Library, name: str) {
+    let left: Vec<str> = []
+    for i in l.stock.installed { if i != name { left.push(i.clone()) } }
+    l.stock.installed = left
+}
+
+priv fn Library.forgive(mut l: Library, name: str) {
+    let left: Vec<Trouble> = []
+    for t in l.stock.trouble { if t.pack != name { left.push(t.clone()) } }
+    l.stock.trouble = left
+}
+
+/// Once a turn of the main loop. Returns the pack that has just arrived.
+pub fn Library.turn(mut l: Library, u: Unpacker) -> Option<str> needs { std.sys.Threads, std.sys.Fs, tinydictate.platform.Downloads } {
+    let .Some(a) = l.stock.arriving.clone() else {
+        l.begin_next()
+        return .None
+    }
+    let .Some(pack) = l.find(a.pack) else { return .None }
+    if a.unpacking { return l.settle(pack, u.poll(l.id)?) }
+    // A download nobody knows any more would otherwise block the queue for ever.
+    let d = tinydictate.platform.Downloads.poll(l.id) ?? tinydictate.platform.Download { done: true, problem: .Failed }
+    if !d.done {
+        l.stock.arriving = .Some(Arriving { percent: std.num.min(d.got * 100 / std.num.max(pack.gz_bytes, 1), 99), ..a })
+    } else if d.problem == .None {
+        l.stock.arriving = .Some(Arriving { percent: 100, unpacking: true, ..a })
+        l.dropped = false
+        l.id = u.start(UnpackJob { from: l.unfinished(pack.name, "part"), part: l.unfinished(pack.name, "tmp"), to: l.file(pack.name), pack })
+    } else {
+        l.fail_with(pack.name, download_trouble(d.problem), !(d.problem == .Failed || d.problem == .TooLarge))
+    }
+    .None
+}
+
+priv fn Library.find(l: Library, name: str) -> Option<Pack> {
+    for p in l.packs { if p.name == name { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn Library.begin_next(mut l: Library) needs { std.sys.Fs, tinydictate.platform.Downloads } {
+    if l.stock.queue.len() == 0 { return }
+    let name = l.stock.queue[0].clone()
+    let _ = (try l.stock.queue.remove(0)).ok()
+    let .Some(pack) = l.find(name) else { return }
+    if (try std.sys.Fs.make_dir_all(l.dir)).is_err() { l.fail_with(name, "The data folder can't be written.", true); return }
+    l.attempt += 1
+    l.id = tinydictate.platform.Downloads.start(pack.url(), l.unfinished(name, "part"), pack.gz_bytes)
+    l.stock.arriving = .Some(Arriving { pack: name })
+}
+
+priv fn Library.settle(mut l: Library, pack: Pack, problem: UnpackProblem) -> Option<str> needs { std.sys.Fs } {
+    match problem {
+        .None => {
+            l.stock.arriving = .None
+            l.stock.installed.push(pack.name.clone())
+            if l.dropped { let _ = l.remove(pack.name); return .None }
+            return .Some(pack.name.clone())
+        }
+        .Damaged => l.fail_with(pack.name, "The file arrived damaged. Please try again.", false)
+        .DiskFull => l.fail_with(pack.name, download_trouble(.DiskFull), true)
+        .NoFile => l.fail_with(pack.name, download_trouble(.NoFile), true)
+    }
+    if l.dropped { l.forgive(pack.name) }
+    .None
+}
+
+/// `for_all`: what stopped this one would stop the ones waiting too.
+priv fn Library.fail_with(mut l: Library, name: str, text: str, for_all: bool) {
+    l.stock.arriving = .None
+    l.forgive(name)
+    l.stock.trouble.push(Trouble { pack: name.clone(), text: text.clone() })
+    if for_all { l.stock.queue = [] }
+}
+
+priv fn download_trouble(problem: tinydictate.platform.WebProblem) -> str {
+    match problem {
+        .Offline | .NoAnswer => "There is no connection to the server. Check the internet and try again."
+        .Timeout => "The connection stalled. Please try again."
+        .DiskFull => "There is not enough space on the disk."
+        .NoFile => "The data folder can't be written."
+        .TooLarge => "The server sent another file than expected."
+        _ => tinydictate.platform.web_problem_text(problem)
+    }
+}

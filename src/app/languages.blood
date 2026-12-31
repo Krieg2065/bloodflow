@@ -1,0 +1,96 @@
+/// The languages on the dictation loop: which are here, which are wanted, and which packs are kept in memory.
+namespace tinydictate.app
+
+/// A language the user asked for; it is ticked when its pack arrives.
+pub fn App.fetch_language(mut a: App, code: str) {
+    let .Some(l) = tinydictate.lang.language(code) else { return }
+    a.awaited.push(code.clone())
+    a.library.want(l.pack)
+}
+
+pub fn App.stop_fetching(mut a: App, pack: str) needs { tinydictate.platform.Downloads } {
+    if pack == "" { a.library.cancel_all() } else { a.library.cancel(pack) }
+}
+
+/// Returns what to tell the user, or "".
+pub fn App.remove_pack(mut a: App, pack: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell }
+{
+    if a.busy() || a.phase == Phase.Meeting { return "Finish the dictation or recording first." }
+    if !a.library.remove(pack) { return "The language is in use. Take its tick away, then remove it." }
+    a.count_languages()
+    a.save_settings()
+    ""
+}
+
+/// Once a turn: moves downloads on and has the packs of the next dictation in memory before the key is pressed.
+pub fn App.tend_languages(mut a: App, r: tinydictate.core.Recognizer, u: tinydictate.lang.Unpacker)
+    needs { std.sys.Threads, std.sys.Fs, std.sys.Clock, tinydictate.platform.Downloads, tinydictate.platform.Shell }
+{
+    if a.library.turn(u) is .Some(pack) {
+        let arrived: Vec<str> = []
+        let waiting: Vec<str> = []
+        for code in std.mem.replace(mut a.awaited, []) {
+            if a.library.stock.pack_of(code) is .Some(_) { arrived.push(code.clone()) } else { waiting.push(code.clone()) }
+        }
+        a.awaited = waiting
+        a.count_languages()
+        for code in arrived { a.settings.tick(code, true) }
+        if arrived.len() > 0 { a.save_settings() }
+        // The window shows it by itself.
+        if !a.window && !a.library.stock.is_busy() { tinydictate.platform.Shell.notify("Language installed", names_of(pack)) }
+    }
+    a.warm_up(r)
+}
+
+priv fn names_of(pack: str) -> str {
+    let names: Vec<str> = []
+    for l in tinydictate.lang.languages_in(pack) { names.push(l.english.clone()) }
+    std.text.join(names, ", ")
+}
+
+/// Takes stock after a pack came or went.
+pub fn App.count_languages(mut a: App) {
+    a.languages = a.library.stock.codes()
+    a.settings.tidy(a.languages)
+}
+
+/// Has the recogniser load what the settings ask for. It frees everything else.
+priv fn App.warm_up(mut a: App, r: tinydictate.core.Recognizer) {
+    if a.phase != Phase.Idle || a.busy() { return }
+    let d = a.speech(false, tinydictate.asr.Hints {})
+    let packs: Vec<str> = [d.pack.clone()]
+    for t in d.among { if !packs.contains(t.pack) { packs.push(t.pack.clone()) } }
+    let detect = d.among.len() > 1
+    let wanted = "$detect ${std.text.join(packs.clone(), "\n")}"
+    if wanted == a.warm { return }
+    a.warm = wanted
+    r.prepare(packs, detect)
+}
+
+/// What the recogniser is asked for.
+pub fn App.speech(a: App, live: bool, move hints: tinydictate.asr.Hints) -> tinydictate.core.Dictation {
+    let lang = a.settings.language.clone()
+    let among: Vec<tinydictate.core.Tongue> = []
+    if a.settings.detect {
+        for code in a.settings.languages {
+            if a.library.path_of(code) is .Some(pack) { among.push(tinydictate.core.Tongue { lang: code.clone(), pack }) }
+        }
+    }
+    tinydictate.core.Dictation { pack: a.library.path_of(lang) ?? "", lang, among: if among.len() > 1 { among } else { [] }, live, hints }
+}
+
+/// The engine could not open a pack: it goes, and the user hears why.
+pub fn App.pack_refused(mut a: App, path: str, why: str) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell } {
+    a.log(.EngineError { reason: why.clone() })
+    a.library.reject(path)
+    a.count_languages()
+    a.warm = ""
+    a.save_settings()
+    tinydictate.platform.Shell.notify("A language could not be opened", "Please download it again in the Settings.")
+}
+
+/// The small letters on the indicator.
+pub fn App.show_language(a: App) needs { tinydictate.platform.Shell } {
+    tinydictate.platform.Shell.hud_label(tinydictate.lang.short_label(a.settings.language))
+}

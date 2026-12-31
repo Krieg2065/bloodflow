@@ -1,0 +1,200 @@
+/// The thread that owns the low-level hooks. Windows runs both callbacks on it, inside
+/// `GetMessageW`, so state needs no lock. Events leave through an I/O completion port, which is a
+/// thread-safe queue that needs no shared memory.
+///
+/// Privacy: a key is reduced to a `KeyClass` inside the callback. Which key it was is never
+/// stored, queued or logged.
+namespace tinydictate.win.input
+
+const CELL_STATE: u32 = 0
+const CELL_PORT: u32 = 1
+
+const WH_KEYBOARD_LL: i32 = 13
+const WH_MOUSE_LL: i32 = 14
+const LLKHF_UP: u32 = 0x80
+const LLKHF_EXTENDED: u32 = 0x1
+const WM_QUIT: u32 = 0x12
+const WM_TIMER: u32 = 0x113
+/// Posted by the callback to its own thread: the talk key went down.
+const WM_TALK_DOWN: u32 = 0x8001
+const TICK_MS: u32 = 100
+const PRIORITY_TIME_CRITICAL: i32 = 15
+
+/// Packet kinds on the port. Key events use the codes in `event_code`.
+pub const PACKET_READY: u32 = 100
+
+@target(os: "windows")
+shareable extern service HookProcs {
+    @c_symbol("td_keyboard_hook")
+    fn keyboard() -> std.ffi.CFn<fn(i32, u64, KbdHook) -> i64>
+    @c_symbol("td_mouse_hook")
+    fn mouse() -> std.ffi.CFn<fn(i32, u64, MouseHook) -> i64>
+    @c_symbol("td_hook_thread")
+    fn thread() -> std.ffi.CFn<fn(u64) -> u32>
+}
+
+pub fn event_code(e: tinydictate.platform.KeyEvent) -> u32 {
+    match e { .Pressed => 1, .Released => 2, .Interrupted => 3, .UserInput => 4 }
+}
+
+pub fn event_from_code(code: u32) -> Option<tinydictate.platform.KeyEvent> {
+    match code {
+        1 => .Some(.Pressed),
+        2 => .Some(.Released),
+        3 => .Some(.Interrupted),
+        4 => .Some(.UserInput),
+        _ => .None,
+    }
+}
+
+/// Applies one input and queues its event.
+priv fn feed(input: HookInput) -> Step needs { Kernel, HookSys } {
+    let s = unpack(HookSys.cell_get(CELL_STATE))
+    let r = step(s, input)
+    HookSys.cell_set(CELL_STATE, pack(r.next))
+    if r.event is .Some(e) {
+        let _ = Kernel.port_post(HookSys.cell_get(CELL_PORT), event_code(e), 0, .None)
+        if e == .Pressed { let _ = HookSys.post_thread(Kernel.thread_id(), WM_TALK_DOWN, 0, 0) }
+    }
+    r
+}
+
+priv fn is_down(vk: u32) -> bool needs { HookSys } { HookSys.async_key(vk.to_i32()) < 0 }
+
+/// Whether a modifier other than the talk key is held.
+priv fn chorded(key: tinydictate.platform.TalkKey) -> bool needs { HookSys } {
+    let own = talk_vk(key)
+    for vk in [VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN] {
+        // AltGr reports a LeftCtrl that nobody is holding.
+        let altgr = vk == VK_LCONTROL && own == VK_RMENU
+        if vk != own && !altgr && is_down(vk) { return true }
+    }
+    false
+}
+
+/// The keys of Ctrl + Win that Windows thinks are down, as `combo_bit`s.
+priv fn logical_members() -> u32 needs { HookSys } {
+    let out: u32 = 0
+    for vk in COMBO_VKS { if is_down(vk) { out = out | combo_bit(vk) } }
+    out
+}
+
+/// Whether any key or mouse button outside Ctrl + Win is down. Which one is not kept.
+priv fn others_down() -> bool needs { HookSys } {
+    for vk in 1u32..LAST_KEY {
+        // 0x10 to 0x12 repeat the left and right modifiers, Ctrl among them.
+        let ours = combo_bit(vk) != 0 || (vk >= VK_SHIFT && vk <= VK_MENU)
+        if !ours && is_down(vk) { return true }
+    }
+    false
+}
+
+/// Above this are codes that input methods send without a release.
+const LAST_KEY: u32 = 0xE5
+
+priv fn on_member(s: HookState, k: KbdHook, up: bool) -> bool needs { Kernel, HookSys } {
+    let bit = combo_bit(k.vk)
+    let logical = logical_members()
+    let fresh = !up && (if s.phase == .Idle { logical } else { s.members }) & bit == 0
+    feed(.Member { bit, down: !up, logical, chorded: fresh && others_down(), now: k.time }).swallow
+}
+
+/// Sent from inside the callback, so that the key's own release cannot overtake its press. If
+/// Windows refuses, the key passes plainly instead of vanishing.
+priv fn replay(members: u32, k: KbdHook) -> bool needs { HookSys } {
+    let keys = replay_keys(members, k.vk, k.scan, k.flags & LLKHF_EXTENDED != 0)
+    send_keys(keys).to_u64() == keys.len()
+}
+
+priv fn on_key(k: KbdHook) -> bool needs { Kernel, HookSys } {
+    let state = unpack(HookSys.cell_get(CELL_STATE))
+    let up = k.flags & LLKHF_UP != 0
+    let class = classify(state.key, k.vk, k.scan)
+    if k.extra == MARKER {
+        if up && class == .Talk { let _ = feed(.TalkLifted) }
+        return false
+    }
+    if class == .Talk && state.key == .CtrlWin { return on_member(state, k, up) }
+    let fresh = class == .Talk && !up && state.phase == .Idle
+    let r = feed(.Key { class, down: !up, chorded: fresh && chorded(state.key), now: k.time })
+    if r.replay != 0 { replay(r.replay, k) } else { r.swallow }
+}
+
+@c_fn("td_keyboard_hook")
+pub fn keyboard_hook(code: i32, msg: u64, k: KbdHook) -> i64 {
+    provide { Kernel, HookSys } {
+        if code == 0 && on_key(k) { return 1 }
+        HookSys.next_key(0, code, msg, k)
+    }
+}
+
+@c_fn("td_mouse_hook")
+pub fn mouse_hook(code: i32, msg: u64, m: MouseHook) -> i64 {
+    provide { Kernel, HookSys } {
+        // Left, right, middle and side buttons going down; moves return at once.
+        let press = msg == 0x201 || msg == 0x204 || msg == 0x207 || msg == 0x20B
+        if code == 0 && press && m.extra != MARKER { let _ = feed(.Click) }
+        HookSys.next_mouse(0, code, msg, m)
+    }
+}
+
+@c_fn("td_hook_thread")
+pub fn hook_thread(port: u64) -> u32 {
+    provide { Kernel, HookSys, HookProcs, FocusSys } {
+        let m = Msg.empty()
+        // Creates this thread's message queue before anyone may post to it.
+        let _ = HookSys.peek_message(mut m, 0, 0, 0, 0)
+        let _ = Kernel.set_thread_priority(Kernel.current_thread(), PRIORITY_TIME_CRITICAL)
+        let keyboard = HookSys.hook_keyboard(WH_KEYBOARD_LL, HookProcs.keyboard(), 0, 0)
+        let error = if keyboard == 0 { Kernel.last_error() } else { 0 }
+        let mouse = if keyboard == 0 { 0 } else { HookSys.hook_mouse(WH_MOUSE_LL, HookProcs.mouse(), 0, 0) }
+        let mouse_error = if keyboard != 0 && mouse == 0 { Kernel.last_error() } else { 0 }
+        let ok = keyboard != 0 && mouse != 0
+        let _ = Kernel.port_post(port, PACKET_READY, if ok { 0 } else { fail_code(error, mouse_error) }, .None)
+        if ok { pump() }
+        if mouse != 0 { let _ = HookSys.unhook(mouse) }
+        if keyboard != 0 { let _ = HookSys.unhook(keyboard) }
+        0
+    }
+}
+
+/// Never 0, which means success on the wire.
+priv fn fail_code(keyboard: u32, mouse: u32) -> u64 {
+    let code = if keyboard != 0 { keyboard } else { mouse }
+    if code == 0 { 1 } else { code.to_u64() }
+}
+
+priv fn pump() needs { Kernel, HookSys, FocusSys } {
+    let timer: u64 = 0
+    let m = Msg.empty()
+    while HookSys.get_message(mut m, 0, 0, 0) > 0 {
+        if m.message == WM_TALK_DOWN {
+            if timer == 0 { timer = HookSys.set_timer(0, 0, TICK_MS, 0) }
+            let key = unpack(HookSys.cell_get(CELL_STATE)).key
+            if needs_menu_mask(key) { let _ = send_keys(mask_tap()) }
+        } else if m.message == WM_TIMER {
+            check_real_state()
+            if unpack(HookSys.cell_get(CELL_STATE)).phase == .Idle {
+                let _ = HookSys.kill_timer(0, timer)
+                timer = 0
+            }
+        }
+    }
+    if timer != 0 { let _ = HookSys.kill_timer(0, timer) }
+}
+
+/// Runs only while the talk key is held, to catch a key-up that Windows never showed us.
+priv fn check_real_state() needs { Kernel, HookSys, FocusSys } {
+    let state = unpack(HookSys.cell_get(CELL_STATE))
+    let away = !input_desktop_is_ours() || !foreground_reachable()
+    let talk_down = is_down(talk_vk(state.key))
+    let _ = feed(.Tick { talk_down, away, now: Kernel.tick_ms().to_u32(), logical: logical_members() })
+}
+
+/// False on the lock screen and under a UAC prompt, whose desktop we may not open.
+priv fn input_desktop_is_ours() -> bool needs { HookSys } {
+    let h = HookSys.input_desktop(0, 0, 0x0001)
+    if h == 0 { return false }
+    let _ = HookSys.close_desktop(h)
+    true
+}

@@ -1,0 +1,395 @@
+/// Reading an iCalendar file: meetings between two moments, repeats and time zones worked out.
+///
+/// Repeats by day and by week are followed. Others (by month or year) show only their first meeting, and
+/// `Agenda.partly` counts them so that the page can say so.
+namespace tinydictate.flow
+
+@derive(Eq, Show)
+pub struct Event { uid: str, title: str, start_ms: i64, end_ms: i64, place: str, link: str }
+
+pub struct Agenda { events: Vec<Event> = [], partly: i64 = 0 }
+
+/// One "NAME;PARAM=x:value" line.
+priv struct Prop { name: str, params: str, value: str }
+
+/// A daylight-saving rule: from `month`, `nth` `weekday` (5 is the last) at `second` on, the clock is `offset` seconds
+/// ahead of UTC. `before` is the offset until then.
+@derive(Copy)
+priv struct TzRule { from_day: i64, month: u32, nth: i64, weekday: i64, second: i64, offset: i64, before: i64, yearly: bool }
+
+priv struct Tz { name: str, rules: Vec<TzRule> }
+
+/// A date and time as written: on the clock of `tz`, of UTC or of this computer.
+@derive(Copy, Eq)
+priv struct Stamp { day: i64, second: i64, utc: bool, whole_day: bool }
+
+priv struct Rule { days: i64, weekly: bool, on: Vec<i64>, count: i64, until: Option<i64>, known: bool }
+
+priv struct EventDraft {
+    uid: str = ""
+    title: str = ""
+    place: str = ""
+    about: str = ""
+    url: str = ""
+    start: Option<Stamp> = .None
+    end: Option<Stamp> = .None
+    length_ms: i64 = 0
+    tz: str = ""
+    end_tz: str = ""
+    rule: str = ""
+    skip: Vec<i64> = []
+    /// The moment this one replaces in a repeating meeting.
+    replaces: Option<i64> = .None
+    cancelled: bool = false
+}
+
+/// The meetings that end after `from_ms` and begin before `to_ms`, the first one first. Whole-day entries are no
+/// meetings and stay out. A broken file gives what can be read of it.
+pub fn read_calendar(text: str, here: Zone, from_ms: i64, to_ms: i64) -> Agenda {
+    let lines = unfolded(text)
+    let zones = read_zones(lines)
+    let drafts = read_events(lines, zones, here)
+    let out = Agenda {}
+    for d in drafts {
+        if d.cancelled { continue }
+        let .Some(start) = d.start else { continue }
+        if start.whole_day { continue }
+        let begin = moment_of(start, d.tz, zones, here)
+        let length = if d.end is .Some(e) { std.num.max(moment_of(e, d.end_tz, zones, here) - begin, 0) } else { d.length_ms }
+        let rule = read_rule(d.rule, start, d.tz, zones, here)
+        if !d.rule.is_empty() && !rule.known { out.partly += 1 }
+        for at in instances(rule, start, begin, d.tz, zones, here, from_ms - length, to_ms) {
+            if at + length <= from_ms || at >= to_ms || names_day(d.skip, at) { continue }
+            if d.replaces is .None && is_replaced(drafts, d.uid, at) { continue }
+            let title = d.title.trim()
+            out.events.push(Event {
+                uid: d.uid.clone(), title: if title.is_empty() { "Untitled meeting" } else { title }, start_ms: at, end_ms: at + length,
+                place: d.place.trim(), link: meeting_link(d),
+            })
+        }
+    }
+    out.events.sort_by { a, b => a.start_ms.cmp(b.start_ms) }
+    out
+}
+
+priv fn names_day(list: [i64], at: i64) -> bool {
+    for x in list { if x == at { return true } }
+    false
+}
+
+priv fn is_replaced(drafts: [EventDraft], uid: str, at: i64) -> bool {
+    for d in drafts { if d.uid == uid && d.replaces == .Some(at) { return true } }
+    false
+}
+
+// ---- Lines ----
+
+/// Long lines are folded: the rest follows after a line break and one blank.
+priv fn unfolded(text: str) -> Vec<Prop> {
+    let whole = std.text.replace(std.text.replace(std.text.replace(text, "\r\n", "\n"), "\n ", ""), "\n\t", "")
+    let out: Vec<Prop> = []
+    for line in whole.lines() {
+        // A colon inside quotes belongs to a parameter.
+        let quoted = false
+        let colon: Option<u64> = .None
+        for i in 0..line.len() {
+            let b = line.byte(i)
+            if b == 34 { quoted = !quoted }
+            if b == 58 && !quoted { colon = .Some(i); break }
+        }
+        let .Some(at) = colon else { continue }
+        let head = line[..at].clone()
+        let semi = head.find(";") ?? head.len()
+        out.push(Prop { name: std.text.upper(head[..semi].trim()), params: head[semi..].clone(), value: line[at + 1..].clone() })
+    }
+    out
+}
+
+/// The value of `;NAME=value` or `;NAME="value"`.
+priv fn Prop.param(p: Prop, name: str) -> str {
+    for part in std.text.split(p.params, ";") {
+        let eq = part.find("=") ?? continue
+        if std.text.upper(part[..eq].clone()) == name { return std.text.replace(part[eq + 1..].clone(), "\"", "") }
+    }
+    ""
+}
+
+priv fn plain(value: str) -> str {
+    let out = ""
+    let escaped = false
+    for c in value.chars() {
+        if escaped {
+            out.push(if c == 'n' || c == 'N' { "\n" } else { std.text.from_scalar(c) })
+            escaped = false
+        } else if c == '\\' { escaped = true } else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+priv fn calendar_number(text: str, from: u64, len: u64) -> Option<i64> {
+    if from + len > text.len() { return .None }
+    let n: i64 = 0
+    for i in from..from + len {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+        n = n * 10 + (b - 48).to_i64()
+    }
+    .Some(n)
+}
+
+/// "20260107T090000Z", "20260107T090000" or "20260107"
+priv fn read_stamp(value: str) -> Option<Stamp> {
+    let text = value.trim()
+    let year = calendar_number(text, 0, 4) ?? return .None
+    let month = calendar_number(text, 4, 2) ?? return .None
+    let day = calendar_number(text, 6, 2) ?? return .None
+    if year < 1900 || year > 2200 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let at = days_of(year, month, day)
+    if text.len() < 15 { return .Some(Stamp { day: at, second: 0, utc: false, whole_day: true }) }
+    let h = calendar_number(text, 9, 2) ?? return .None
+    let m = calendar_number(text, 11, 2) ?? return .None
+    let s = calendar_number(text, 13, 2) ?? return .None
+    .Some(Stamp { day: at, second: h * 3600 + m * 60 + s, utc: text.ends_with("Z"), whole_day: false })
+}
+
+/// Days from 1970 to a date, by the usual count in years that begin in March.
+priv fn days_of(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let of_era = y - era * 400
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+/// "PT1H30M", "P1D"
+priv fn duration_ms(value: str) -> i64 {
+    let total: i64 = 0
+    let n: i64 = 0
+    for c in value.trim().chars() {
+        if c >= '0' && c <= '9' { n = n * 10 + digit_of(c); continue }
+        total += match c { 'W' => n * 7 * DAY_MS, 'D' => n * DAY_MS, 'H' => n * HOUR_MS, 'M' => n * MINUTE_MS, 'S' => n * SECOND_MS, _ => 0 }
+        n = 0
+    }
+    if value.trim().starts_with("-") { 0 } else { total }
+}
+
+// ---- Time zones ----
+
+/// "+0130" in seconds
+priv fn offset_of(value: str) -> i64 {
+    let text = value.trim()
+    let seconds = (calendar_number(text, 1, 2) ?? 0) * 3600 + (calendar_number(text, 3, 2) ?? 0) * 60
+    if text.starts_with("-") { -seconds } else { seconds }
+}
+
+priv fn read_zones(lines: [Prop]) -> Vec<Tz> {
+    let out: Vec<Tz> = []
+    let zone: Option<Tz> = .None
+    let none = TzRule { from_day: 0, month: 0, nth: 0, weekday: 0, second: 0, offset: 0, before: 0, yearly: false }
+    let rule = none
+    let inside = false
+    for p in lines {
+        if p.name == "BEGIN" && p.value.trim() == "VTIMEZONE" { zone = .Some(Tz { name: "", rules: [] }) }
+        let .Some(z) = std.mem.replace(mut zone, .None) else { continue }
+        let part = p.value.trim() == "STANDARD" || p.value.trim() == "DAYLIGHT"
+        match p.name {
+            "BEGIN" => if part { rule = none; inside = true }
+            "TZID" => { z.name = p.value.trim() }
+            "TZOFFSETTO" => { rule.offset = offset_of(p.value) }
+            "TZOFFSETFROM" => { rule.before = offset_of(p.value) }
+            "DTSTART" => if inside && read_stamp(p.value) is .Some(s) {
+                rule.from_day = s.day
+                rule.second = s.second
+            }
+            "RRULE" => if inside && field_of(p.value, "FREQ") == "YEARLY" {
+                rule.month = (std.num.parse_u64(field_of(p.value, "BYMONTH")) ?? 0).to_u32()
+                let on = field_of(p.value, "BYDAY")
+                rule.weekday = weekday_in(on)
+                rule.nth = if on.starts_with("-") { 5 } else { calendar_number(on, 0, 1) ?? 1 }
+                rule.yearly = rule.month >= 1 && rule.month <= 12 && rule.weekday >= 0
+            }
+            "END" => {
+                if part && inside { z.rules.push(rule); inside = false }
+                if p.value.trim() == "VTIMEZONE" { out.push(move z); continue }
+            }
+            _ => {}
+        }
+        zone = .Some(move z)
+    }
+    out
+}
+
+/// "SU" in "-1SU" or "2SU"; -1 when there is none.
+priv fn weekday_in(text: str) -> i64 {
+    let names = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+    for i in 0..names.len() { if text.trim().ends_with(names[i]) { return i.to_i64() } }
+    -1
+}
+
+priv fn field_of(rule: str, name: str) -> str {
+    for part in std.text.split(rule.trim(), ";") {
+        let eq = part.find("=") ?? continue
+        if part[..eq] == name { return part[eq + 1..].trim() }
+    }
+    ""
+}
+
+/// The last moment at or before `wall_ms` (local, as if UTC) at which one of the rules set the clock.
+priv fn Tz.offset(z: Tz, wall_ms: i64) -> i64 {
+    let found: Option<i64> = .None
+    let latest: i64 = 0
+    let year = std.time.civil_from_days(std.num.clamp(wall_ms / DAY_MS, 0, 100_000)).year.to_i64()
+    for r in z.rules {
+        for y in year - 1..year + 1 {
+            let day = if r.yearly { yearly_day(r, y) } else { r.from_day }
+            if day < r.from_day { continue }
+            let at = day * DAY_MS + r.second * SECOND_MS
+            if at <= wall_ms && (found is .None || at > latest) {
+                found = .Some(r.offset)
+                latest = at
+            }
+        }
+    }
+    if found is .Some(o) { o } else if z.rules.len() > 0 { z.rules[0].before } else { 0 }
+}
+
+priv fn yearly_day(r: TzRule, year: i64) -> i64 {
+    let first = days_of(year, r.month.to_i64(), 1)
+    let at = first + (r.weekday - weekday_of(first) + 7) % 7 + (r.nth - 1) * 7
+    let next = if r.month == 12 { days_of(year + 1, 1, 1) } else { days_of(year, r.month.to_i64() + 1, 1) }
+    while at >= next { at -= 7 }
+    at
+}
+
+priv fn moment_of(s: Stamp, tz: str, zones: [Tz], here: Zone) -> i64 {
+    let wall = s.day * DAY_MS + s.second * SECOND_MS
+    if s.utc { return wall }
+    for z in zones { if !tz.is_empty() && z.name == tz { return wall - z.offset(wall) * SECOND_MS } }
+    // No zone, or one the file does not explain: the clock of this computer.
+    here.moment(s.day, s.second)
+}
+
+// ---- Events ----
+
+priv fn read_events(lines: [Prop], zones: [Tz], here: Zone) -> Vec<EventDraft> {
+    let out: Vec<EventDraft> = []
+    let open: Option<EventDraft> = .None
+    // An alarm inside an event has a description and a length of its own.
+    let nested: i64 = 0
+    let all_cancelled = false
+    for p in lines {
+        if p.name == "METHOD" && p.value.trim() == "CANCEL" { all_cancelled = true }
+        if p.name == "BEGIN" && p.value.trim() == "VEVENT" {
+            open = .Some(EventDraft { cancelled: all_cancelled })
+            nested = 0
+            continue
+        }
+        let .Some(d) = std.mem.replace(mut open, .None) else { continue }
+        if p.name == "BEGIN" { nested += 1 }
+        if p.name == "END" {
+            if nested == 0 { out.push(move d); continue }
+            nested -= 1
+        }
+        if nested == 0 { d.take(p, zones, here) }
+        open = .Some(move d)
+    }
+    out
+}
+
+priv fn EventDraft.take(mut d: EventDraft, p: Prop, zones: [Tz], here: Zone) {
+    match p.name {
+        "UID" => { d.uid = p.value.trim() }
+        "SUMMARY" => { d.title = plain(p.value) }
+        "LOCATION" => { d.place = plain(p.value) }
+        "DESCRIPTION" => { d.about = plain(p.value) }
+        "URL" | "X-GOOGLE-CONFERENCE" | "X-MICROSOFT-SKYPETEAMSMEETINGURL" => { d.url = p.value.trim() }
+        "STATUS" => { if p.value.trim() == "CANCELLED" { d.cancelled = true } }
+        "RRULE" => { d.rule = p.value.trim() }
+        "DTSTART" => { d.start = read_stamp(p.value); d.tz = p.param("TZID") }
+        "DTEND" => { d.end = read_stamp(p.value); d.end_tz = p.param("TZID") }
+        "DURATION" => { d.length_ms = duration_ms(p.value) }
+        "EXDATE" => for one in std.text.split(p.value, ",") {
+            if read_stamp(one) is .Some(s) { d.skip.push(moment_of(s, p.param("TZID"), zones, here)) }
+        }
+        "RECURRENCE-ID" => if read_stamp(p.value) is .Some(s) { d.replaces = .Some(moment_of(s, p.param("TZID"), zones, here)) }
+        _ => {}
+    }
+}
+
+/// Where to join: the event's own address, or the first one of a known meeting service in its text.
+priv fn meeting_link(d: EventDraft) -> str {
+    if d.url.starts_with("https://") { return d.url.clone() }
+    for text in [d.place.clone(), d.about.clone()] {
+        let at: u64 = 0
+        while at < text.len() {
+            let from = (try text.find_from("https://", at)).ok() ?? break
+            let end = from
+            while end < text.len() && text.byte(end) > 32 && text.byte(end) != 34 && text.byte(end) != 60 && text.byte(end) != 62 { end += 1 }
+            let link = text[from..end].clone()
+            for known in ["zoom.us/", "meet.google.com/", "teams.microsoft.com/", "teams.live.com/", "webex.com/", "whereby.com/", "meet.jit.si/"] {
+                if link.contains(known) { return link }
+            }
+            at = end
+        }
+    }
+    ""
+}
+
+// ---- Repeats ----
+
+priv fn read_rule(text: str, start: Stamp, tz: str, zones: [Tz], here: Zone) -> Rule {
+    let r = Rule { days: 0, weekly: false, on: [], count: 0, until: .None, known: false }
+    if text.is_empty() { return r }
+    let every = std.num.max(std.num.parse_u64(field_of(text, "INTERVAL")) ?? 1, 1).to_i64()
+    match field_of(text, "FREQ") {
+        "DAILY" => { r.days = every }
+        "WEEKLY" => { r.days = every * 7; r.weekly = true }
+        _ => return r,
+    }
+    for name in std.text.split(field_of(text, "BYDAY"), ",") {
+        let day = weekday_in(name)
+        if day >= 0 { r.on.push(day) }
+    }
+    if r.weekly && r.on.len() == 0 { r.on.push(weekday_of(start.day)) }
+    r.on.sort()
+    // Weeks that begin on a Sunday matter only when weeks are left out.
+    r.count = (std.num.parse_u64(field_of(text, "COUNT")) ?? 0).to_i64()
+    if read_stamp(field_of(text, "UNTIL")) is .Some(u) {
+        r.until = .Some(if u.whole_day { moment_of(Stamp { second: 86_399, whole_day: false, ..u }, tz, zones, here) } else { moment_of(u, tz, zones, here) })
+    }
+    r.known = field_of(text, "BYMONTH").is_empty() && field_of(text, "BYSETPOS").is_empty()
+    r
+}
+
+/// Enough for any repeat within a window of weeks, and a stop for nonsense.
+const MOST_INSTANCES: i64 = 1_000
+const MOST_STEPS: i64 = 40_000
+
+/// When the meeting begins, each time, from `from_ms` until `to_ms`.
+priv fn instances(r: Rule, start: Stamp, begin: i64, tz: str, zones: [Tz], here: Zone, from_ms: i64, to_ms: i64) -> Vec<i64> {
+    if !r.known { return [begin] }
+    let out: Vec<i64> = []
+    let base = if r.weekly { start.day - weekday_of(start.day) } else { start.day }
+    let step: i64 = 0
+    // Without a count nothing depends on the instances long gone.
+    if r.count == 0 { step = std.num.max((from_ms / DAY_MS - 2 - base) / r.days - 1, 0) }
+    let seen: i64 = 0
+    let steps: i64 = 0
+    while steps < MOST_STEPS && out.len().to_i64() < MOST_INSTANCES {
+        steps += 1
+        let period = base + step * r.days
+        step += 1
+        let days: Vec<i64> = []
+        if r.weekly { for d in r.on { days.push(period + d) } } else if r.on.len() == 0 || names_day(r.on, weekday_of(period)) { days.push(period) }
+        for day in days {
+            if day < start.day { continue }
+            let at = moment_of(Stamp { day, ..start }, tz, zones, here)
+            seen += 1
+            if r.count > 0 && seen > r.count { return out }
+            if r.until is .Some(u) { if at > u { return out } }
+            if at >= to_ms { return out }
+            if at >= from_ms { out.push(at) }
+        }
+    }
+    out
+}

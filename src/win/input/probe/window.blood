@@ -1,0 +1,107 @@
+/// A throwaway edit window that belongs to the probe, and the only thing it ever types into.
+namespace tinydictate.win.input.probe
+
+pub extern service WindowSys {
+    fn create(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, module: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn destroy(hwnd: u64) -> i32 = "DestroyWindow"
+    fn to_front(hwnd: u64) -> i32 = "SetForegroundWindow"
+    fn focus(hwnd: u64) -> u64 = "SetFocus"
+    fn translate(m: tinydictate.win.input.Msg) -> i32 = "TranslateMessage"
+    fn dispatch(m: tinydictate.win.input.Msg) -> i64 = "DispatchMessageW"
+    fn key_state(vk: i32) -> i16 = "GetKeyState"
+    fn last_input(mut info: LastInput) -> i32 = "GetLastInputInfo"
+    fn create_station(name: u64, flags: u32, access: u32, security: u64) -> u64 = "CreateWindowStationW"
+    fn use_station(station: u64) -> i32 = "SetProcessWindowStation"
+    fn create_desktop(@ptr name: [u16], device: u64, mode: u64, flags: u32, access: u32, security: u64) -> u64 = "CreateDesktopW"
+    fn use_desktop(desktop: u64) -> i32 = "SetThreadDesktop"
+    fn clipboard_data(format: u32) -> u64 = "GetClipboardData"
+    fn read_text(@ptr mut to: [u16], from: Option<tinydictate.win.input.Addr>, bytes: u64) = "RtlMoveMemory"
+    fn mem_size(mem: u64) -> u64 = "GlobalSize"
+}
+
+@repr(C) @derive(Copy)
+pub struct LastInput { size: u32, time: u32 }
+
+const WS_WINDOW: u32 = 0x10CF_0000
+const ES_MULTILINE: u32 = 0x4
+const ES_PASSWORD: u32 = 0x20
+const WS_EX_TOPMOST: u32 = 0x8
+const WM_CHAR: u32 = 0x102
+const VK_CONTROL: i32 = 0x11
+const IDLE_MS: u32 = 2000
+const IDLE_WAIT_MS: u64 = 15000
+
+@derive(Copy)
+pub struct Sheet { hwnd: u64 }
+
+/// What the window's own message loop saw.
+@derive(Copy)
+pub struct Seen { chars: u64 = 0, chars_with_ctrl: u64 = 0 }
+
+/// Opens the window once the user has paused, so that their own keys do not land in it.
+pub fn Sheet.open(password: bool) -> Sheet needs { WindowSys, tinydictate.win.input.HookSys, tinydictate.win.input.Kernel, tinydictate.win.input.FocusSys } fails { Wrong } {
+    wait_for_pause()?
+    let style = WS_WINDOW | (if password { ES_PASSWORD } else { ES_MULTILINE })
+    let hwnd = WindowSys.create(
+        WS_EX_TOPMOST, tinydictate.win.input.wide("EDIT"), tinydictate.win.input.wide(""),
+        style, 200, 200, 520, 160, 0, 0, 0, 0,
+    )
+    if hwnd == 0 { fail Wrong { why: "could not create the test window" } }
+    let _ = WindowSys.to_front(hwnd)
+    let _ = WindowSys.focus(hwnd)
+    let _ = pump(300)
+    let s = Sheet { hwnd }
+    s.guard() catch { e => {
+        s.close()
+        fail e
+    } }
+    s
+}
+
+pub fn Sheet.close(s: Sheet) needs { WindowSys, tinydictate.win.input.HookSys, tinydictate.win.input.Kernel } {
+    let _ = WindowSys.destroy(s.hwnd)
+    let _ = pump(50)
+}
+
+/// Must pass right before every send.
+pub fn Sheet.guard(s: Sheet) needs { tinydictate.win.input.FocusSys } fails { Wrong } {
+    let f = tinydictate.win.input.current_focus()
+    if f.window != s.hwnd || f.control != s.hwnd { fail Wrong { why: "the test window does not have the focus; nothing was sent" } }
+}
+
+pub fn Sheet.content(s: Sheet) -> str needs { tinydictate.win.input.FocusSys } {
+    let units: Vec<u16> = Vec.filled(1024, 0)
+    let _ = tinydictate.win.input.FocusSys.window_text(s.hwnd, mut units, 1024)
+    tinydictate.win.input.from_wide(units)
+}
+
+priv fn wait_for_pause() needs { WindowSys, tinydictate.win.input.Kernel } fails { Wrong } {
+    let begin = tinydictate.win.input.Kernel.tick_ms()
+    loop {
+        let info = LastInput { size: 8, time: 0 }
+        let _ = WindowSys.last_input(mut info)
+        let now = tinydictate.win.input.Kernel.tick_ms()
+        if now.to_u32().wrapping_sub(info.time) >= IDLE_MS { return }
+        if now - begin > IDLE_WAIT_MS { fail Wrong { why: "the PC is in use; try again later" } }
+        tinydictate.win.input.Kernel.sleep(100)
+    }
+}
+
+/// Runs the window's message loop for `ms`.
+pub fn pump(ms: u64) -> Seen needs { WindowSys, tinydictate.win.input.HookSys, tinydictate.win.input.Kernel } {
+    let seen = Seen {}
+    let end = tinydictate.win.input.Kernel.tick_ms() + ms
+    let m = tinydictate.win.input.Msg.empty()
+    while tinydictate.win.input.Kernel.tick_ms() < end {
+        while tinydictate.win.input.HookSys.peek_message(mut m, 0, 0, 0, 1) != 0 {
+            if m.message == WM_CHAR {
+                seen.chars += 1
+                if WindowSys.key_state(VK_CONTROL) < 0 { seen.chars_with_ctrl += 1 }
+            }
+            let _ = WindowSys.translate(m)
+            let _ = WindowSys.dispatch(m)
+        }
+        tinydictate.win.input.Kernel.sleep(5)
+    }
+    seen
+}

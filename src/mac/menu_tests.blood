@@ -1,0 +1,24 @@
+namespace tinydictate.mac
+
+priv fn row(id: u32, depth: u32) -> tinydictate.platform.MenuItem {
+    tinydictate.platform.MenuItem { id, label: "x", depth }
+}
+
+test "parents open, headers do not, and choices can be chosen" {
+    let rows = plan_menu([row(0, 0), row(5, 1), row(0, 0), row(6, 0)])
+    assert rows[0] == MenuRow { depth: 0, enabled: true }
+    assert rows[1] == MenuRow { depth: 1, enabled: true }
+    assert rows[2] == MenuRow { depth: 0, enabled: false }
+    assert rows[3] == MenuRow { depth: 0, enabled: true }
+}
+
+test "a disabled item stays disabled" {
+    let off = tinydictate.platform.MenuItem { enabled: false, ..row(5, 0) }
+    assert !plan_menu([off])[0].enabled
+}
+
+test "depth never skips a level or enters a separator" {
+    let line = tinydictate.platform.MenuItem { separator: true, ..row(0, 0) }
+    let rows = plan_menu([row(1, 3), row(2, 5), line, row(3, 1)])
+    assert rows[0].depth == 0 && rows[1].depth == 1 && rows[2].depth == 0 && rows[3].depth == 0
+}

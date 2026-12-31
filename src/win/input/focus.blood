@@ -1,0 +1,139 @@
+/// Who has the keyboard focus, and whether Windows lets us type there.
+namespace tinydictate.win.input
+
+const PROCESS_QUERY_LIMITED: u32 = 0x1000
+const TOKEN_QUERY: u32 = 0x8
+const TOKEN_INTEGRITY: i32 = 25
+const TITLE_MAX: u64 = 512
+
+/// `TOKEN_MANDATORY_LABEL` followed by its SID, which the API writes behind it.
+@repr(C) @derive(Copy)
+pub struct IntegrityLabel { sid: u64, attributes: u32, pad: u32, bytes: [u8; 40] }
+
+pub shareable extern service FocusSys {
+    fn foreground() -> u64 = "GetForegroundWindow"
+    fn window_thread(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    fn gui_info(thread: u32, @ptr mut info: [u64]) -> i32 = "GetGUIThreadInfo"
+    fn window_text(hwnd: u64, @ptr mut out: [u16], max: i32) -> i32 = "GetWindowTextW"
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn process_image(process: u64, flags: u32, @ptr mut out: [u16], mut chars: u32) -> i32 = "QueryFullProcessImageNameW"
+    fn child_window(parent: u64, after: u64, @ptr class: [u16], @ptr title: Option<[u16]>) -> u64 = "FindWindowExW"
+    fn open_token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken"
+    fn token_info(token: u64, class: i32, mut label: IntegrityLabel, size: u32, mut used: u32) -> i32 = "GetTokenInformation"
+}
+
+pub fn current_focus() -> tinydictate.platform.FocusId needs { FocusSys } {
+    let window = FocusSys.foreground()
+    if window == 0 { return tinydictate.platform.FocusId { window: 0, control: 0, process: 0 } }
+    let pid: u32 = 0
+    let thread = FocusSys.window_thread(window, mut pid)
+    let control = gui_thread_info(thread)[GUI_FOCUS]
+    tinydictate.platform.FocusId { window, control, process: pid.to_u64() }
+}
+
+const GUI_WORDS: u64 = 9
+const GUI_BYTES: u64 = 72
+/// Word of `GUITHREADINFO` that holds the focused control. Word 0 is the size, then the flags.
+const GUI_FOCUS: u64 = 2
+
+/// `GUITHREADINFO` as 64-bit words, all zero after the first when Windows will not say.
+pub fn gui_thread_info(thread: u32) -> Vec<u64> needs { FocusSys } {
+    let words: Vec<u64> = Vec.filled(GUI_WORDS, 0)
+    words[0] = GUI_BYTES
+    // Thread 0 would mean "whichever is in front", which may have changed by now.
+    if thread != 0 { let _ = FocusSys.gui_info(thread, mut words) }
+    words
+}
+
+/// Windows keeps this text itself, so an unresponsive app cannot block us.
+pub fn foreground_title() -> str needs { FocusSys } {
+    let window = FocusSys.foreground()
+    if window == 0 { return "" }
+    let units: Vec<u16> = Vec.filled(TITLE_MAX, 0)
+    let n = FocusSys.window_text(window, mut units, TITLE_MAX.to_i32())
+    if n <= 0 { return "" }
+    std.utf16.utf16_to_utf8_lossy(units.view_of()[0..n.to_u64()])
+}
+
+const PATH_CHARS: u64 = 1024
+/// Holds the window of every Store app; the app itself is the process of the window inside.
+const STORE_FRAME: str = "applicationframehost.exe"
+
+/// The program in front, by its file name. Works for programs run as administrator too: Windows allows this
+/// one question about any process of the same user.
+pub fn foreground_app() -> tinydictate.platform.FrontApp needs { Kernel, FocusSys } {
+    let window = FocusSys.foreground()
+    if window == 0 { return tinydictate.platform.FrontApp {} }
+    let path = program_of(window)
+    if std.text.ascii_lower_str(file_name(path)) == STORE_FRAME {
+        let inner = FocusSys.child_window(window, 0, wide("Windows.UI.Core.CoreWindow"), .None)
+        if inner != 0 { path = program_of(inner) }
+    }
+    app_at(path)
+}
+
+/// Full path of the program that owns `window`, or "".
+priv fn program_of(window: u64) -> str needs { Kernel, FocusSys } {
+    let pid: u32 = 0
+    let _ = FocusSys.window_thread(window, mut pid)
+    if pid == 0 { return "" }
+    let process = FocusSys.open_process(PROCESS_QUERY_LIMITED, 0, pid)
+    if process == 0 { return "" }
+    let units: Vec<u16> = Vec.filled(PATH_CHARS, 0)
+    let chars = PATH_CHARS.to_u32()
+    let ok = FocusSys.process_image(process, 0, mut units, mut chars) != 0
+    let _ = Kernel.close_handle(process)
+    if ok { from_wide(units) } else { "" }
+}
+
+/// After the last backslash.
+pub fn file_name(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '\\' { from = i + 1 } }
+    path[from..].clone()
+}
+
+/// `C:\Apps\Notes.exe` is Notes, known as notes.exe.
+pub fn app_at(path: str) -> tinydictate.platform.FrontApp {
+    let file = file_name(path)
+    let id = std.text.ascii_lower_str(file)
+    let name = if id.ends_with(".exe") { file[..(file.len() - 4)].clone() } else { file.clone() }
+    tinydictate.platform.FrontApp { name, id }
+}
+
+/// False for a window of higher privilege. Windows hides its keys from our hook and silently
+/// drops ours, so typing there would look like success.
+pub fn foreground_reachable() -> bool needs { Kernel, FocusSys } {
+    let window = FocusSys.foreground()
+    // Nothing has the focus for a moment during every window switch.
+    if window == 0 { return true }
+    let pid: u32 = 0
+    let _ = FocusSys.window_thread(window, mut pid)
+    if pid == 0 || pid == Kernel.process_id() { return true }
+    let .Some(theirs) = integrity(pid) else { return false }
+    let .Some(ours) = integrity(Kernel.process_id()) else { return false }
+    theirs <= ours
+}
+
+/// Integrity level, such as 0x2000 for a normal app and 0x3000 for an administrator one.
+priv fn integrity(pid: u32) -> Option<u32> needs { Kernel, FocusSys } {
+    let process = FocusSys.open_process(PROCESS_QUERY_LIMITED, 0, pid)
+    if process == 0 { return .None }
+    let token: u64 = 0
+    let opened = FocusSys.open_token(process, TOKEN_QUERY, mut token) != 0
+    let _ = Kernel.close_handle(process)
+    if !opened { return .None }
+    let label = IntegrityLabel { sid: 0, attributes: 0, pad: 0, bytes: [0; 40] }
+    let used: u32 = 0
+    let ok = FocusSys.token_info(token, TOKEN_INTEGRITY, mut label, 56, mut used) != 0
+    let _ = Kernel.close_handle(token)
+    if ok { .Some(sid_level(label.bytes)) } else { .None }
+}
+
+/// The last sub-authority of a SID: byte 1 holds their count, and they start at byte 8.
+pub fn sid_level(sid: [u8]) -> u32 {
+    let count = sid[1].to_u64()
+    if count == 0 || count > 15 { return 0 }
+    let at = 4 + count * 4
+    sid[at].to_u32() | sid[at + 1].to_u32() << 8 | sid[at + 2].to_u32() << 16 | sid[at + 3].to_u32() << 24
+}

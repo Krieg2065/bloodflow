@@ -1,0 +1,85 @@
+/// `Mic` on Windows.
+///
+/// To lose nothing at the end of a dictation, call `close()` and then `read()` once more: closing
+/// stops the microphone, and that last read returns the part-filled buffer and the filter's tail.
+/// `open()` discards whatever was not read.
+///
+/// `open()` itself only checks the privacy settings and the device; the driver starts on another
+/// thread. Until it runs `read()` returns 0, and a driver error comes out of `read()`.
+namespace tinydictate.win.input
+
+/// Closing during a start has to wait for the driver, but not forever.
+const DRIVER_LIMIT_MS: u32 = 5000
+
+priv struct MicState {
+    opening: Option<Opening> = .None
+    capture: Option<Capture> = .None
+    resampler: tinydictate.core.Resampler
+    /// Converted samples left over from `close()`.
+    tail: Vec<f32> = []
+}
+
+pub layer WinMic: tinydictate.platform.Mic needs { WaveSys, RegSys, Kernel, OpeningProcs } {
+    let state: std.sync.Shared<std.sync.Mutex<MicState>> =
+        std.sync.Shared.new_mutex(MicState { resampler: tinydictate.core.Resampler.new(tinydictate.core.TARGET_RATE) })
+    defer mic_drop(state)
+    fn devices() -> Vec<tinydictate.platform.MicDevice> fails { tinydictate.platform.PlatformError } { list_mics() }
+    fn open(device_id: str) fails { tinydictate.platform.PlatformError } {
+        std.sync.Shared.with_mutex(state) { mut s => mic_open(mut s, device_id)? }
+    }
+    fn read(mut into: Vec<f32>) -> u64 fails { tinydictate.platform.PlatformError } {
+        std.sync.Shared.with_mutex(state) { mut s => mic_read(mut s, mut into)? }
+    }
+    fn close() {
+        std.sync.Shared.with_mutex(state) { mut s => mic_close(mut s) }
+    }
+}
+
+priv fn mic_open(mut s: MicState, device_id: str) needs { WaveSys, RegSys, Kernel, OpeningProcs } fails { tinydictate.platform.PlatformError } {
+    mic_close(mut s)
+    s.tail = []
+    s.opening = .Some(Opening.begin(choose_mic(device_id)?)?)
+}
+
+/// Takes over the microphone once its thread has started it.
+priv fn mic_settle(mut s: MicState, wait_ms: u32) needs { Kernel } fails { tinydictate.platform.PlatformError } {
+    let .Some(o) = s.opening else { return }
+    s.opening = .None
+    if o.poll(wait_ms)? is .Some(c) {
+        s.resampler = tinydictate.core.Resampler.new(c.rate)
+        s.capture = .Some(c)
+    } else {
+        s.opening = .Some(o)
+    }
+}
+
+priv fn mic_read(mut s: MicState, mut into: Vec<f32>) -> u64 needs { WaveSys, Kernel } fails { tinydictate.platform.PlatformError } {
+    mic_settle(mut s, 0)?
+    let before = into.len()
+    if s.capture is .Some(open) {
+        let c = open
+        let raw = c.take()?
+        s.capture = .Some(c)
+        s.resampler.push(raw, mut into)
+    } else {
+        into.append_copy(s.tail)
+        s.tail = []
+    }
+    into.len() - before
+}
+
+priv fn mic_close(mut s: MicState) needs { WaveSys, Kernel } {
+    // A driver that failed to start has nothing to stop.
+    mic_settle(mut s, DRIVER_LIMIT_MS) catch { tinydictate.platform.PlatformError { .. } => { s.opening = .None } }
+    let .Some(c) = s.capture else { return }
+    s.capture = .None
+    let raw = c.finish()
+    let tail: Vec<f32> = []
+    s.resampler.push(raw, mut tail)
+    s.resampler.finish(mut tail)
+    s.tail = move tail
+}
+
+priv fn mic_drop(state: std.sync.Shared<std.sync.Mutex<MicState>>) needs { WaveSys, Kernel } {
+    std.sync.Shared.with_mutex(state) { mut s => mic_close(mut s) }
+}

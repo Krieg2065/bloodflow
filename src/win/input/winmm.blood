@@ -1,0 +1,41 @@
+/// Raw `waveIn` bindings.
+///
+/// Why waveIn and not WASAPI: WASAPI is COM, so every call would need raw vtable reads through
+/// `std.Unsafe` on the main thread. waveIn is a flat C API over the same Windows audio engine,
+/// and it hands over whole buffers in order, which makes "no lost samples" easy to show.
+namespace tinydictate.win.input
+
+@repr(C) @derive(Copy)
+pub struct WaveFormat { tag: u16, channels: u16, rate: u32, bytes_per_sec: u32, frame: u16, bits: u16, extra: u16, pad: u16 }
+
+@repr(C) @derive(Copy)
+pub struct WaveHeader { data: u64, length: u32, recorded: u32, user: u64, flags: u32, loops: u32, next: u64, reserved: u64 }
+
+pub const WAVE_HEADER_BYTES: u32 = 48
+pub const WHDR_DONE: u32 = 1
+/// The device id that means "whatever Windows calls the default microphone".
+pub const WAVE_MAPPER: u32 = 0xFFFF_FFFF
+/// `WAVEINCAPSW` as 16-bit units; the 32-unit name follows two ids and a version.
+const WAVE_CAPS_UNITS: u64 = 40
+const WAVE_CAPS_NAME: u64 = 4
+
+pub shareable extern service WaveSys {
+    fn count() -> u32 = "waveInGetNumDevs"
+    fn caps(id: u64, @ptr mut caps: [u16], bytes: u32) -> u32 = "waveInGetDevCapsW"
+    fn message_size(id: u64, msg: u32, mut bytes: u32, p2: u64) -> u32 = "waveInMessage"
+    fn message_text(id: u64, msg: u32, @ptr mut out: [u16], bytes: u64) -> u32 = "waveInMessage"
+    fn open(mut h: u64, id: u32, format: WaveFormat, callback: u64, instance: u64, flags: u32) -> u32 = "waveInOpen"
+    fn prepare(h: u64, header: Option<Addr>, bytes: u32) -> u32 = "waveInPrepareHeader"
+    fn unprepare(h: u64, header: Option<Addr>, bytes: u32) -> u32 = "waveInUnprepareHeader"
+    fn add(h: u64, header: Option<Addr>, bytes: u32) -> u32 = "waveInAddBuffer"
+    fn start(h: u64) -> u32 = "waveInStart"
+    fn stop(h: u64) -> u32 = "waveInStop"
+    fn reset(h: u64) -> u32 = "waveInReset"
+    fn close(h: u64) -> u32 = "waveInClose"
+    fn heap() -> u64 = "GetProcessHeap"
+    fn alloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
+    fn free(heap: u64, flags: u32, p: u64) -> i32 = "HeapFree"
+    fn put_header(to: Option<Addr>, from: WaveHeader, bytes: u64) = "RtlMoveMemory"
+    fn get_header(mut to: WaveHeader, from: Option<Addr>, bytes: u64) = "RtlMoveMemory"
+    fn get_samples(@ptr mut to: [i16], from: Option<Addr>, bytes: u64) = "RtlMoveMemory"
+}

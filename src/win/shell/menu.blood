@@ -1,0 +1,123 @@
+/// The tray menu: a native popup menu, so keyboard, screen readers and themes work by themselves.
+namespace tinydictate.win.shell
+
+priv const MF_GRAYED: u32 = 0x1
+priv const MF_CHECKED: u32 = 0x8
+priv const MF_POPUP: u32 = 0x10
+priv const MF_SEPARATOR: u32 = 0x800
+/// Return the chosen id, either button chooses, open upwards.
+priv const TPM_FLAGS: u32 = 0x1A2
+const WM_NULL: u32 = 0
+priv const GW_HWNDNEXT: u32 = 2
+priv const GWL_EXSTYLE: i32 = -20
+/// TOOLWINDOW or NOACTIVATE.
+priv const EX_NEVER_ACTIVE: i64 = 0x0800_0080
+priv const DWMWA_CLOAKED: u32 = 14
+priv const MAX_WINDOWS: u64 = 1000
+/// The menu opens with what it had if the main loop takes longer than this to rebuild it.
+priv const REBUILD_MS: u32 = 400
+
+/// `&` marks a shortcut letter and a tab a second column; labels mean neither.
+pub fn menu_label(label: str) -> str { label.replace("&", "&&").replace("\t", " ") }
+
+priv fn item_flags(item: tinydictate.platform.MenuItem) -> u32 {
+    (if item.enabled { 0 } else { MF_GRAYED }) | (if item.checked { MF_CHECKED } else { 0 })
+}
+
+/// Builds the items from `at` that are at least `depth` deep, and says where it stopped.
+/// The caller destroys the menu, which destroys its submenus.
+pub fn build_menu(items: [tinydictate.platform.MenuItem], at: u64, depth: u32) -> (u64, u64) needs { User } {
+    let menu = User.create_menu()
+    let i = at
+    while i < items.len() && items[i].depth >= depth {
+        let item = items[i]
+        i += 1
+        if item.separator {
+            let _ = User.append_menu(menu, MF_SEPARATOR, 0, wide(""))
+        } else if i < items.len() && items[i].depth > item.depth {
+            let (sub, next) = build_menu(items, i, item.depth + 1)
+            let _ = User.append_menu(menu, item_flags(item) | MF_POPUP, sub, wide(menu_label(item.label)))
+            i = next
+        } else {
+            let _ = User.append_menu(menu, item_flags(item), item.id.to_u64(), wide(menu_label(item.label)))
+        }
+    }
+    (menu, i)
+}
+
+/// The icon was clicked: asks the main loop for fresh items, which open the menu when they come.
+pub fn tray_clicked(owner: u64, anchor: Pos, by_keyboard: bool) needs { User, Kernel } {
+    let dialog = with_ui(owner) { mut u => u.dialog } ?? 0
+    if dialog != 0 {
+        bring_forward(owner, dialog)
+        return
+    }
+    let first = with_ui(owner) { mut u =>
+        let first = !u.menu_wanted && !u.menu_open
+        if first {
+            u.menu_wanted = true
+            u.anchor = anchor
+            u.by_keyboard = by_keyboard
+        }
+        first
+    } ?? false
+    if !first { return }
+    // Taken now, while the click still allows it: a menu closes on an outside click only when
+    // its owner is in the foreground.
+    bring_forward(owner, owner)
+    tell_main(owner, EVENT_MENU_OPENING, 0)
+    let _ = User.set_timer(owner, TIMER_MENU, REBUILD_MS, 0)
+}
+
+pub fn menu_items_changed(owner: u64, move items: Vec<tinydictate.platform.MenuItem>) needs { Os } {
+    let wanted = with_ui(owner) { mut u =>
+        u.items = items.clone()
+        u.menu_wanted
+    } ?? false
+    if wanted { let _ = User.post(owner, UI_OPEN_MENU, 0, 0) }
+}
+
+/// Shows the menu and waits for a choice. Windows keeps dispatching messages meanwhile, so the
+/// HUD still animates, and the main thread is not involved at all.
+pub fn open_menu(owner: u64) needs { Os } {
+    let _ = User.kill_timer(owner, TIMER_MENU)
+    let ready = with_ui(owner) { mut u =>
+        let go = !u.menu_open && u.dialog == 0 && u.menu_wanted
+        u.menu_wanted = false
+        u.menu_open = go
+        go
+    } ?? false
+    if !ready { return }
+    let .Some((items, at, by_keyboard)) = with_ui(owner) { mut u => (u.items.clone(), u.anchor, u.by_keyboard) } else { return }
+    let (menu, _) = build_menu(items, 0, 0)
+    bring_forward(owner, owner)
+    let chosen = User.track_menu(menu, TPM_FLAGS, at.x, at.y, owner, 0)
+    let _ = User.destroy_menu(menu)
+    let _ = with_ui(owner) { mut u => u.menu_open = false }
+    // Documented for notification area menus: completes the switch to another task.
+    let _ = User.post(owner, WM_NULL, 0, 0)
+    if chosen > 0 { tell_main(owner, EVENT_MENU, chosen.to_u32()) }
+    if is_quiet(owner) { return }
+    if chosen == 0 && by_keyboard { focus_tray(owner) } else { give_back_foreground(owner) }
+}
+
+priv fn can_be_active(hwnd: u64) -> bool needs { Os } {
+    let cloaked: u32 = 0
+    let _ = Sys.read_attribute(hwnd, DWMWA_CLOAKED, mut cloaked, 4)
+    User.is_visible(hwnd) != 0 && cloaked == 0 && (User.get_long(hwnd, GWL_EXSTYLE) & EX_NEVER_ACTIVE) == 0 && User.window_text_length(hwnd) > 0
+}
+
+/// Our hidden owner window took the foreground to open the menu. Returns it to the window the
+/// user was in, or the next dictation would have nowhere to type.
+priv fn give_back_foreground(owner: u64) needs { Os } {
+    if User.foreground() != owner { return }
+    let next = User.next_window(owner, GW_HWNDNEXT)
+    for _ in 0..MAX_WINDOWS {
+        if next == 0 { return }
+        if can_be_active(next) {
+            let _ = User.set_foreground(next)
+            return
+        }
+        next = User.next_window(next, GW_HWNDNEXT)
+    }
+}

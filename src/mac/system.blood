@@ -1,0 +1,151 @@
+/// The Mac layers for `platform/system.blood`, over native/system.m and native/web.m.
+namespace tinydictate.mac
+
+@target(os: "macos")
+pub extern service DeskSys {
+    fn open_file(title: [u8], endings: [u8], mut out: [u8], mut out_len: u64) -> bool = "td_mac_open_file"
+    fn save_file(title: [u8], name: [u8], mut out: [u8], mut out_len: u64) -> bool = "td_mac_save_file"
+    fn open(place: [u8], is_folder: bool) -> bool = "td_mac_open"
+    fn ask_secret(title: [u8], message: [u8], mut out: [u8], mut out_len: u64) -> bool = "td_mac_ask_secret"
+    fn vault_read(name: [u8], mut out: [u8], mut detail: i64) -> i64 = "td_mac_vault_read"
+    fn vault_write(name: [u8], secret: [u8], mut detail: i64) -> bool = "td_mac_vault_write"
+    fn vault_remove(name: [u8], mut detail: i64) -> bool = "td_mac_vault_remove"
+    fn chords_clear() = "td_mac_chords_clear"
+    fn chord_add(index: u32, mods: u32, key: u32) -> bool = "td_mac_chord_add"
+    fn chord_next(mut index: u32) -> bool = "td_mac_chord_next"
+    fn clip_stamp() -> i64 = "td_mac_clip_stamp"
+    fn clip_text(mut out: [u8]) -> u64 = "td_mac_clip_text"
+    fn clip_keep() -> bool = "td_mac_clip_keep"
+    fn clip_put_back() = "td_mac_clip_put_back"
+    fn clip_put(text: [u8]) -> bool = "td_mac_clip_put"
+    fn press(ch: u32) -> bool = "td_mac_press"
+    fn web_start(url: [u8], post: bool, headers: [u8], body: [u8], timeout_ms: u32, limit: u64) -> u64 = "td_mac_web_start"
+    fn web_done(id: u64, mut status: u32, mut problem: u32, mut length: u64) -> bool = "td_mac_web_done"
+    fn web_take(id: u64, mut out: [u8]) = "td_mac_web_take"
+    fn web_cancel(id: u64) = "td_mac_web_cancel"
+    fn download_start(url: [u8], path: [u8], limit: u64, idle_ms: u32, keep: bool, spare: bool, mut problem: u32) -> u64 = "td_mac_download_start"
+    fn download_poll(id: u64, mut got: u64, mut done: bool, mut status: u32, mut problem: u32) -> bool = "td_mac_download_poll"
+    fn download_cancel(id: u64) = "td_mac_download_cancel"
+    fn free_space(dir: [u8]) -> u64 = "td_mac_free_space"
+}
+
+priv const PATH_CAP: u64 = 4096
+priv const SECRET_CAP: u64 = 4096
+/// Handed out for a request that never started, so that `poll` can say why.
+priv const BAD_REQUEST: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pub layer DialogsLive: tinydictate.platform.Dialogs needs { DeskSys } {
+    fn open_file(title: str, endings: [str]) -> Option<str> fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        let path: Vec<u8> = Vec.filled(PATH_CAP, 0)
+        let len: u64 = 0
+        if DeskSys.open_file(title, std.text.join(endings.to_vec(), ","), mut path, mut len) { .Some(text_of(path, len)) } else { .None }
+    }
+    fn save_file(title: str, name: str) -> Option<str> fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        let path: Vec<u8> = Vec.filled(PATH_CAP, 0)
+        let len: u64 = 0
+        if DeskSys.save_file(title, name, mut path, mut len) { .Some(text_of(path, len)) } else { .None }
+    }
+    fn open_url(url: str) fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        if !tinydictate.platform.may_open(url) || !DeskSys.open(url, false) { fail status_error(FAILED, "open this address", 0) }
+    }
+    fn open_folder(path: str) fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        if !DeskSys.open(path, true) { fail status_error(FAILED, "open the folder", 0) }
+    }
+    fn ask_secret(title: str, message: str) -> Option<str> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let secret: Vec<u8> = Vec.filled(SECRET_CAP, 0)
+        let len: u64 = 0
+        if DeskSys.ask_secret(title, message, mut secret, mut len) { .Some(text_of(secret, len)) } else { .None }
+    }
+}
+
+pub layer VaultLive: tinydictate.platform.Vault needs { DeskSys } {
+    fn read(name: str) -> Option<str> fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        let secret: Vec<u8> = Vec.filled(SECRET_CAP, 0)
+        let detail: i64 = 0
+        let len = DeskSys.vault_read(name, mut secret, mut detail)
+        if len < 0 { fail status_error(FAILED, "read the key from the Keychain", detail) }
+        if len == 0 { .None } else { .Some(text_of(secret, len.to_u64())) }
+    }
+    fn write(name: str, secret: str) fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        let detail: i64 = 0
+        if !DeskSys.vault_write(name, secret, mut detail) { fail status_error(FAILED, "save the key in the Keychain", detail) }
+    }
+    fn remove(name: str) fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        let detail: i64 = 0
+        if !DeskSys.vault_remove(name, mut detail) { fail status_error(FAILED, "remove the key from the Keychain", detail) }
+    }
+}
+
+pub fn web_problem(code: u32) -> tinydictate.platform.WebProblem {
+    match code {
+        0 => .None, 1 => .Offline, 2 => .NoAnswer, 3 => .Timeout, 4 => .TooLarge, 5 => .Certificate, 6 => .BadAddress, 8 => .DiskFull,
+        9 => .NoFile, _ => .Failed,
+    }
+}
+
+pub layer WebLive: tinydictate.platform.Web needs { DeskSys } {
+    fn start(request: tinydictate.platform.WebRequest) -> u64 {
+        if !(std.os.target() is .MacOs) || tinydictate.platform.url_problem(request.url) != "" { return BAD_REQUEST }
+        let headers = tinydictate.platform.header_lines(request.headers, "\n")
+        let id = DeskSys.web_start(request.url, request.method == "POST", headers, request.body, request.timeout_ms, request.max_bytes)
+        if id == 0 { BAD_REQUEST } else { id }
+    }
+    fn poll(id: u64) -> Option<tinydictate.platform.WebReply> {
+        if id == BAD_REQUEST { return .Some(tinydictate.platform.WebReply { problem: .BadAddress }) }
+        if !(std.os.target() is .MacOs) { return .None }
+        let status: u32 = 0
+        let problem: u32 = 0
+        let length: u64 = 0
+        if !DeskSys.web_done(id, mut status, mut problem, mut length) { return .None }
+        let body: Vec<u8> = Vec.filled(length, 0)
+        DeskSys.web_take(id, mut body)
+        .Some(tinydictate.platform.WebReply { status, body: text_of(body, length), problem: web_problem(problem) })
+    }
+    fn cancel(id: u64) {
+        if std.os.target() is .MacOs { DeskSys.web_cancel(id) }
+    }
+}
+
+pub layer ClipLive: tinydictate.platform.Clip needs { DeskSys } {
+    fn stamp() -> u64 { if std.os.target() is .MacOs { DeskSys.clip_stamp().to_u64() } else { 0 } }
+    fn text() -> Option<str> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let text: Vec<u8> = Vec.filled(tinydictate.platform.MAX_CLIP_BYTES, 0)
+        let len = DeskSys.clip_text(mut text)
+        if len == 0 { .None } else { .Some(text_of(text, len)) }
+    }
+    fn keep() -> bool { if std.os.target() is .MacOs { DeskSys.clip_keep() } else { false } }
+    fn put_back() { if std.os.target() is .MacOs { DeskSys.clip_put_back() } }
+    fn put(text: str) fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        if !DeskSys.clip_put(text) { fail status_error(FAILED, "use the clipboard", 0) }
+    }
+    fn press(keys: tinydictate.platform.ClipKeys) fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        let ch: u32 = match keys { .Copy => 'c', .Paste => 'v', .Undo => 'z' }
+        if !DeskSys.press(ch) { fail status_error(NEEDS_PERMISSION, "", 0) }
+    }
+}
+
+pub layer ChordsLive: tinydictate.platform.Chords needs { DeskSys } {
+    fn set(chords: [tinydictate.platform.Chord]) -> Vec<bool> {
+        if !(std.os.target() is .MacOs) { return Vec.filled(chords.len(), false) }
+        DeskSys.chords_clear()
+        let taken: Vec<bool> = []
+        for i in 0..chords.len() { taken.push(DeskSys.chord_add(i.to_u32(), chords[i].mods, chords[i].key)) }
+        taken
+    }
+    fn poll() -> Option<u64> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let index: u32 = 0
+        if DeskSys.chord_next(mut index) { .Some(index.to_u64()) } else { .None }
+    }
+}

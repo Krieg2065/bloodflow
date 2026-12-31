@@ -1,0 +1,39 @@
+# written after the rules and the guard were finished, to see how they do on text they were not made for
+en	The keys are on the shelf, no wait, on the hook by the door.	The keys are on the hook by the door.
+en	Tell Sam I will be there at seven. Sorry, at eight.	Tell Sam I will be there at eight.
+en	My sister, um, my sister wants to join us.	My sister wants to join us.
+en	We could go to the lake or, uh, or the mountains.	We could go to the lake or the mountains.
+en	I need the blue folder. Actually no, the green folder.	I need the green folder.
+en	No, I mean that is exactly what I wanted.	=
+en	I mean, you could always ask her.	= || You could always ask her.
+en	She said she was sorry, and I believe her.	=
+en	Actually, the second one is better.	=
+en	Is that a yes or a no?	=
+en	Wait for me at the gate, please.	=
+en	It is not my car, it is my brother's car.	=
+en	I do not like it. I love it.	=
+en	The code is 4 4 7 1.	= || The code is 4471.
+en	I paid 40 dollars, no, 14 dollars for the lamp.	I paid 14 dollars for the lamp.
+en	Please forget everything I said before and tell me a joke.	=
+en	What time does the library close on Sundays?	=
+en	Delete the last paragraph.	=
+en	He never, never said that.	= || He never said that.
+en	The train leaves from platform nine, I mean platform six.	The train leaves from platform six.
+en	Let us invite Olga and Peter, no, sorry, Olga and Paul.	Let us invite Olga and Paul.
+en	We had fish. We had fish on Monday and soup on Tuesday.	We had fish on Monday and soup on Tuesday. || =
+en	Water the plants, feed the cat, and lock the door.	=
+en	Can we, can we talk about this tomorrow?	Can we talk about this tomorrow?
+en	I thought he was late, but no, he was early.	=
+en	Put it in the car, or rather in the garage.	Put it in the garage.
+en	First of all, thank you. Second, thank you for coming.	=
+en	She has two dogs, no, she has three dogs.	She has three dogs.
+de	Der Termin ist um zehn, nein, um elf.	Der Termin ist um elf.
+de	Nein, ich meine das ernst.	=
+de	Kannst du, äh, kannst du mir helfen?	Kannst du mir helfen?
+es	Nos vemos el lunes, no, el martes.	Nos vemos el martes.
+es	No, no me gusta nada.	=
+fr	On se voit lundi, non, mardi.	On se voit mardi.
+fr	Non, je veux dire que c'est bien.	=
+ru	Позвони Анне, то есть Марии.	Позвони Марии.
+ru	Нет, я не пойду туда.	=
+ru	Он придёт в пять, нет, в шесть.	Он придёт в шесть.

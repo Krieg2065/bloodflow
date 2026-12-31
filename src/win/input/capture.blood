@@ -1,0 +1,201 @@
+/// One open microphone: a ring of buffers that Windows fills in order.
+///
+/// The buffers live in `HeapAlloc` memory because the driver writes to them between our calls,
+/// which no Blood value may allow.
+namespace tinydictate.win.input
+
+@derive(Copy)
+pub struct Capture {
+    pub handle: u64
+    pub block: u64
+    pub format: u64
+    priv channels: u32
+    pub rate: u32
+    /// The buffer that Windows completes next.
+    priv next: u64
+    /// When audio last arrived, or when recording started.
+    priv heard: u64
+    priv started: bool
+    /// The error that ended recording; 0 while all is well.
+    priv broken: u32
+}
+
+const BUFFER_MS: u32 = 20
+/// Three seconds of slack if the main thread stalls.
+const BUFFERS: u64 = 150
+const HEADER: u64 = 48
+/// Every candidate format fits: 20 ms of 48 kHz stereo is 3840 bytes.
+const SLOT: u64 = 48 + 3840
+/// Silence from the driver, not silent audio. Bluetooth headsets are slow to start.
+const START_LIMIT_MS: u64 = 4000
+const STALL_LIMIT_MS: u64 = 1500
+
+const MMSYSERR_BADDEVICEID: i64 = 2
+const MMSYSERR_NOMEM: u32 = 7
+const ERROR_ACCESS_DENIED: i64 = 5
+
+/// Which step of starting a microphone went wrong, small enough to cross threads in a packet.
+@derive(Copy)
+pub struct StartError { pub stage: u32, pub code: u32 }
+
+pub const STAGE_OPEN: u32 = 1
+pub const STAGE_MEMORY: u32 = 2
+pub const STAGE_START: u32 = 3
+
+pub fn stage_text(stage: u32) -> str {
+    match stage {
+        1 => "open the microphone",
+        2 => "reserve microphone buffers",
+        _ => "start the microphone",
+    }
+}
+
+/// The quick checks, made before any driver is touched. Returns the waveIn index.
+pub fn choose_mic(device_id: str) -> u32 needs { WaveSys, RegSys } fails { tinydictate.platform.PlatformError } {
+    if mic_blocked() { fail blocked_error() }
+    if WaveSys.count() == 0 {
+        fail tinydictate.platform.PlatformError { what: "find any microphone", code: MMSYSERR_BADDEVICEID }
+    }
+    let .Some(index) = mic_index(device_id) else {
+        fail tinydictate.platform.PlatformError { what: "find the chosen microphone; is it plugged in?", code: MMSYSERR_BADDEVICEID }
+    }
+    index
+}
+
+/// Opens the device and starts recording. Some drivers need most of a second for this.
+pub fn Capture.start(index: u32) -> Capture needs { WaveSys } fails { StartError } {
+    let c = open_best_format(index)?
+    c.begin() catch { e => {
+        c.release()
+        fail e
+    } }
+    c
+}
+
+/// The formats to try, best first; 48 kHz is what nearly all hardware runs at.
+pub const FORMATS: [(u32, u32); 5] = [(48000, 2), (48000, 1), (44100, 2), (44100, 1), (16000, 1)]
+
+priv fn open_best_format(index: u32) -> Capture needs { WaveSys } fails { StartError } {
+    let code: u32 = 0
+    for i in 0..FORMATS.len() {
+        let handle: u64 = 0
+        code = WaveSys.open(mut handle, index, pcm16(FORMATS[i].0, FORMATS[i].1), 0, 0, 0)
+        if code == 0 { return Capture.of(handle, 0, i) }
+    }
+    fail StartError { stage: STAGE_OPEN, code }
+}
+
+/// `format` is an index into `FORMATS`.
+pub fn Capture.of(handle: u64, block: u64, format: u64) -> Capture {
+    let f = FORMATS[format]
+    Capture { handle, block, format, channels: f.1, rate: f.0, next: 0, heard: 0, started: false, broken: 0 }
+}
+
+priv fn pcm16(rate: u32, channels: u32) -> WaveFormat {
+    WaveFormat {
+        tag: 1, channels: channels.to_u16(), rate, bytes_per_sec: rate * channels * 2,
+        frame: (channels * 2).to_u16(), bits: 16, extra: 0, pad: 0,
+    }
+}
+
+priv fn Capture.begin(mut c: Capture) needs { WaveSys } fails { StartError } {
+    c.block = WaveSys.alloc(WaveSys.heap(), 0x8, BUFFERS * SLOT)
+    if c.block == 0 { fail StartError { stage: STAGE_MEMORY, code: MMSYSERR_NOMEM } }
+    let length = c.rate / 1000 * BUFFER_MS * c.channels * 2
+    for i in 0..BUFFERS {
+        let at = c.block + i * SLOT
+        let header = WaveHeader { data: at + HEADER, length, recorded: 0, user: 0, flags: 0, loops: 0, next: 0, reserved: 0 }
+        WaveSys.put_header(addr(at), header, HEADER)
+        start_ok(WaveSys.prepare(c.handle, addr(at), WAVE_HEADER_BYTES))?
+        start_ok(WaveSys.add(c.handle, addr(at), WAVE_HEADER_BYTES))?
+    }
+    start_ok(WaveSys.start(c.handle))?
+}
+
+priv fn start_ok(code: u32) fails { StartError } { if code != 0 { fail StartError { stage: STAGE_START, code } } }
+
+/// Starts the clock that notices a silent device.
+pub fn Capture.listen(mut c: Capture) needs { Kernel } { c.heard = Kernel.tick_ms() }
+
+/// Mono samples at `c.rate` from every buffer completed since the last call.
+pub fn Capture.take(mut c: Capture) -> Vec<f32> needs { WaveSys, Kernel } fails { tinydictate.platform.PlatformError } {
+    wave_ok(c.broken, "keep recording; was the microphone unplugged?")?
+    let out: Vec<f32> = []
+    for _ in 0..BUFFERS {
+        let .Some(samples) = c.next_done() else { break }
+        out.append_copy(samples)
+        // Reported by the next call, so that this one can still deliver what was heard.
+        c.broken = WaveSys.add(c.handle, addr(c.slot()), WAVE_HEADER_BYTES)
+        c.next = (c.next + 1) % BUFFERS
+        if c.broken != 0 { break }
+    }
+    let now = Kernel.tick_ms()
+    if out.len() > 0 {
+        c.heard = now
+        c.started = true
+    } else if now - c.heard > (if c.started { STALL_LIMIT_MS } else { START_LIMIT_MS }) {
+        fail tinydictate.platform.PlatformError { what: "keep recording; the microphone stopped sending audio", code: 0 }
+    }
+    out
+}
+
+/// Stops recording and returns everything not yet taken, with the part-filled last buffer.
+pub fn Capture.finish(move c: Capture) -> Vec<f32> needs { WaveSys } {
+    let _ = WaveSys.stop(c.handle)
+    // Hands back every buffer that is still queued, so that all of them read as done.
+    let _ = WaveSys.reset(c.handle)
+    let out: Vec<f32> = []
+    for _ in 0..BUFFERS {
+        let .Some(samples) = c.next_done() else { break }
+        out.append_copy(samples)
+        c.next = (c.next + 1) % BUFFERS
+    }
+    c.release()
+    out
+}
+
+priv fn Capture.slot(c: Capture) -> u64 { c.block + c.next * SLOT }
+
+priv fn Capture.next_done(c: Capture) -> Option<Vec<f32>> needs { WaveSys } {
+    let header = WaveHeader { data: 0, length: 0, recorded: 0, user: 0, flags: 0, loops: 0, next: 0, reserved: 0 }
+    WaveSys.get_header(mut header, addr(c.slot()), HEADER)
+    if header.flags & WHDR_DONE == 0 { return .None }
+    let bytes = std.num.min(header.recorded.to_u64(), SLOT - HEADER)
+    let raw: Vec<i16> = Vec.filled(bytes / 2, 0)
+    if bytes >= 2 { WaveSys.get_samples(mut raw, addr(c.slot() + HEADER), bytes / 2 * 2) }
+    .Some(to_mono(raw, c.channels.to_u64()))
+}
+
+priv fn Capture.release(c: Capture) needs { WaveSys } {
+    let _ = WaveSys.reset(c.handle)
+    if c.block != 0 {
+        for i in 0..BUFFERS { let _ = WaveSys.unprepare(c.handle, addr(c.block + i * SLOT), WAVE_HEADER_BYTES) }
+    }
+    // If the driver refuses to close, it may still write to the block: leak it instead.
+    if WaveSys.close(c.handle) == 0 && c.block != 0 { let _ = WaveSys.free(WaveSys.heap(), 0, c.block) }
+}
+
+priv fn wave_ok(code: u32, what: str) fails { tinydictate.platform.PlatformError } {
+    if code != 0 { fail tinydictate.platform.PlatformError { what: what.clone(), code: code.to_i64() } }
+}
+
+pub fn blocked_error() -> tinydictate.platform.PlatformError {
+    tinydictate.platform.PlatformError {
+        what: "use the microphone: Windows blocks it. Turn on Settings > Privacy & security > Microphone > Let desktop apps access your microphone",
+        code: ERROR_ACCESS_DENIED,
+        needs_permission: true,
+    }
+}
+
+/// Interleaved 16-bit frames to mono floats. An incomplete last frame is dropped.
+pub fn to_mono(frames: [i16], channels: u64) -> Vec<f32> {
+    if channels == 0 { return [] }
+    let n = frames.len() / channels
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let sum: i32 = 0
+        for c in 0..channels { sum += frames[i * channels + c].to_i32() }
+        out.push(sum.to_f32() / (32768.0 * channels.to_f32()))
+    }
+    out
+}

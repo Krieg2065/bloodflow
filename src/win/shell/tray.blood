@@ -1,0 +1,108 @@
+/// The notification area icon and its notifications.
+namespace tinydictate.win.shell
+
+priv const NIM_ADD: u32 = 0
+priv const NIM_MODIFY: u32 = 1
+priv const NIM_DELETE: u32 = 2
+priv const NIM_SETFOCUS: u32 = 3
+priv const NIM_SETVERSION: u32 = 4
+priv const VERSION_4: u32 = 4
+/// MESSAGE, ICON, TIP, SHOWTIP: version 4 hides the tooltip unless asked.
+priv const NIF_BASIC: u32 = 0x87
+priv const NIF_INFO: u32 = 0x10
+/// Our own large icon, without a sound: the app has its own cues.
+priv const NIIF_OURS: u32 = 0x34
+priv const TRAY_ID: u32 = 1
+priv const SM_CXICON: i32 = 11
+priv const SM_CXSMICON: i32 = 49
+priv const ICON_FORMAT: u32 = 0x0003_0000
+priv const RETRY_MS: u32 = 2000
+
+/// An `HICON` drawn from `c`, owned by the caller.
+pub fn make_icon(c: Canvas) -> u64 needs { User } {
+    let image = icon_image(c)
+    User.icon_from_bytes(image, image.len().to_u32(), 1, ICON_FORMAT, c.width.to_i32(), c.height.to_i32(), 0)
+}
+
+/// The app icon at the size `metric` names for `dpi`.
+pub fn make_app_icon(small: bool, dpi: u32) -> u64 needs { User } {
+    make_icon(draw_app_icon(User.metric(if small { SM_CXSMICON } else { SM_CXICON }, dpi).to_u64()))
+}
+
+priv fn taskbar_dpi() -> u32 needs { User } {
+    let dpi = User.window_dpi(User.find_window(wide("Shell_TrayWnd"), .None))
+    if dpi == 0 { 96 } else { dpi }
+}
+
+priv fn tip_field(s: str) -> [u16; 128] {
+    let out: [u16; 128] = [0; 128]
+    let units = wide_field(s, out.len())
+    for i in 0..units.len() { out[i] = units[i] }
+    out
+}
+
+priv fn info_field(s: str) -> [u16; 256] {
+    let out: [u16; 256] = [0; 256]
+    let units = wide_field(s, out.len())
+    for i in 0..units.len() { out[i] = units[i] }
+    out
+}
+
+priv fn title_field(s: str) -> [u16; 64] {
+    let out: [u16; 64] = [0; 64]
+    let units = wide_field(s, out.len())
+    for i in 0..units.len() { out[i] = units[i] }
+    out
+}
+
+/// Puts the icon in the notification area, or updates the one there. Explorer may not be up yet
+/// at sign-in, so a failure is retried.
+pub fn show_tray(owner: u64) needs { Os } {
+    let .Some((app, old, stopping)) = with_ui(owner) { mut u => (u.app.clone(), u.tray_icon, u.stopping) } else { return }
+    if stopping { return }
+    let size = User.metric(SM_CXSMICON, taskbar_dpi()).to_u64()
+    let icon = make_icon(draw_tray_icon(size, taskbar_is_light()))
+    let data = NotifyIcon { hwnd: owner, id: TRAY_ID, flags: NIF_BASIC, callback: UI_TRAY, icon, version: VERSION_4, tip: tip_field(app) }
+    let shown = Sys.notify_icon(NIM_MODIFY, data) != 0 || Sys.notify_icon(NIM_ADD, data) != 0
+    if shown {
+        let _ = Sys.notify_icon(NIM_SETVERSION, data)
+        let _ = User.kill_timer(owner, TIMER_TRAY)
+    } else {
+        let _ = User.set_timer(owner, TIMER_TRAY, RETRY_MS, 0)
+    }
+    let _ = with_ui(owner) { mut u => u.tray_icon = icon }
+    if old != 0 { let _ = User.destroy_icon(old) }
+}
+
+pub fn remove_tray(owner: u64) needs { Os } {
+    let _ = Sys.notify_icon(NIM_DELETE, NotifyIcon { hwnd: owner, id: TRAY_ID, flags: 0 })
+    let _ = User.kill_timer(owner, TIMER_TRAY)
+    let icon = with_ui(owner) { mut u => std.mem.replace(mut u.tray_icon, 0) } ?? 0
+    if icon != 0 { let _ = User.destroy_icon(icon) }
+}
+
+/// Whether the icon is in the notification area right now.
+pub fn tray_is_shown(owner: u64) -> bool needs { Sys } {
+    Sys.notify_icon(NIM_MODIFY, NotifyIcon { hwnd: owner, id: TRAY_ID, flags: 0 }) != 0
+}
+
+/// Returns keyboard focus to the notification area after Escape.
+pub fn focus_tray(owner: u64) needs { Sys } {
+    let _ = Sys.notify_icon(NIM_SETFOCUS, NotifyIcon { hwnd: owner, id: TRAY_ID, flags: 0 })
+}
+
+/// A Windows notification. Focus Assist and full-screen apps can hold it back.
+pub fn show_notification(owner: u64, title: str, body: str) needs { Os } {
+    let icon = make_app_icon(false, taskbar_dpi())
+    let _ = Sys.notify_icon(NIM_MODIFY, NotifyIcon {
+        hwnd: owner
+        id: TRAY_ID
+        flags: NIF_INFO
+        info: info_field(body)
+        info_title: title_field(title)
+        info_flags: NIIF_OURS
+        balloon_icon: icon
+    })
+    // Explorer has copied the icon by the time the call returns.
+    let _ = User.destroy_icon(icon)
+}

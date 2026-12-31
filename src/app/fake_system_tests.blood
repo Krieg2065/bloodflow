@@ -1,0 +1,186 @@
+/// The rest of the desktop in memory: files, stored keys, the web, the clipboard with a selection, and shortcuts.
+namespace tinydictate.app
+
+pub struct FakeSystemState {
+    /// What the next file dialogs and secret prompts answer; "" cancels.
+    paths: Vec<str> = []
+    secrets: Vec<str> = []
+    opened: Vec<str> = []
+    vault: Vec<(str, str)> = []
+    vault_broken: bool = false
+    sent: Vec<tinydictate.platform.WebRequest> = []
+    /// Answers for `sent`, in order. Without one a request keeps waiting.
+    answers: Vec<tinydictate.platform.WebReply> = []
+    cancelled: Vec<u64> = []
+    /// Selected in the focused program. Copying nothing leaves the clipboard alone.
+    selection: str = ""
+    stamp: u64 = 1
+    kept: Option<str> = .None
+    unkeepable: bool = false
+    pressed: Vec<tinydictate.platform.ClipKeys> = []
+    chords: Vec<tinydictate.platform.Chord> = []
+    /// Shortcuts another program already has.
+    taken: Vec<tinydictate.platform.Chord> = []
+    chord_presses: Vec<u64> = []
+}
+
+pub service FakeSystem {
+    fn look() -> FakeSystemState
+    fn set(state: FakeSystemState)
+}
+
+pub layer FakeSystemLive: FakeSystem {
+    let state: std.sync.Shared<std.sync.Mutex<FakeSystemState>> = std.sync.Shared.new_mutex<FakeSystemState>(FakeSystemState {})
+    fn look() -> FakeSystemState { std.sync.Shared.with_mutex<FakeSystemState, FakeSystemState>(state, { mut s => s.clone() }) }
+    fn set(next: FakeSystemState) { std.sync.Shared.with_mutex<FakeSystemState, ()>(state, { mut s => { s = next.clone() } }) }
+}
+
+pub layer DesktopSystem = { FakeSystemLive, FakeDialogs, FakeVault, FakeWeb, FakeClip, FakeChords, tinydictate.lang.FakeNetLive, tinydictate.lang.FakeDownloads }
+
+priv fn next_path() -> Option<str> needs { FakeSystem } {
+    let s = FakeSystem.look()
+    let path = (try s.paths.remove(0)).ok() ?? ""
+    FakeSystem.set(s)
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+priv fn opened(what: str) needs { FakeSystem } {
+    let s = FakeSystem.look()
+    s.opened.push(what.clone())
+    FakeSystem.set(s)
+}
+
+pub layer FakeDialogs: tinydictate.platform.Dialogs needs { FakeSystem } {
+    fn open_file(_title: str, _endings: [str]) -> Option<str> { next_path() }
+    fn save_file(_title: str, _name: str) -> Option<str> { next_path() }
+    fn open_url(url: str) { opened(url) }
+    fn open_folder(path: str) { opened(path) }
+    fn ask_secret(_title: str, _message: str) -> Option<str> {
+        let s = FakeSystem.look()
+        let secret = (try s.secrets.remove(0)).ok() ?? ""
+        FakeSystem.set(s)
+        if secret.is_empty() { .None } else { .Some(secret) }
+    }
+}
+
+priv fn without(vault: [(str, str)], name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (n, secret) in vault { if n != name { out.push((n.clone(), secret.clone())) } }
+    out
+}
+
+pub layer FakeVault: tinydictate.platform.Vault needs { FakeSystem } {
+    fn read(name: str) -> Option<str> fails { tinydictate.platform.PlatformError } {
+        let s = FakeSystem.look()
+        if s.vault_broken { fail tinydictate.platform.PlatformError { what: "The key could not be read.", code: 7 } }
+        for (n, secret) in s.vault { if n == name { return .Some(secret.clone()) } }
+        .None
+    }
+    fn write(name: str, secret: str) fails { tinydictate.platform.PlatformError } {
+        let s = FakeSystem.look()
+        if s.vault_broken { fail tinydictate.platform.PlatformError { what: "The key could not be saved.", code: 7 } }
+        let next = without(s.vault, name)
+        next.push((name.clone(), secret.clone()))
+        s.vault = next
+        FakeSystem.set(s)
+    }
+    fn remove(name: str) {
+        let s = FakeSystem.look()
+        s.vault = without(s.vault, name)
+        FakeSystem.set(s)
+    }
+}
+
+pub layer FakeWeb: tinydictate.platform.Web needs { FakeSystem } {
+    fn start(request: tinydictate.platform.WebRequest) -> u64 {
+        let s = FakeSystem.look()
+        s.sent.push(request.clone())
+        FakeSystem.set(s)
+        s.sent.len()
+    }
+    fn poll(id: u64) -> Option<tinydictate.platform.WebReply> {
+        let s = FakeSystem.look()
+        for c in s.cancelled { if c == id { return .None } }
+        if id == 0 || id > s.answers.len() { return .None }
+        .Some(s.answers[id - 1].clone())
+    }
+    fn cancel(id: u64) {
+        let s = FakeSystem.look()
+        s.cancelled.push(id)
+        FakeSystem.set(s)
+    }
+}
+
+pub layer FakeClip: tinydictate.platform.Clip needs { Fake, FakeSystem } {
+    fn stamp() -> u64 { FakeSystem.look().stamp }
+    fn text() -> Option<str> {
+        let text = Fake.peek().clipboard.clone()
+        if text.is_empty() { .None } else { .Some(text) }
+    }
+    fn keep() -> bool {
+        let s = FakeSystem.look()
+        if s.unkeepable { return false }
+        s.kept = .Some(Fake.peek().clipboard.clone())
+        FakeSystem.set(s)
+        true
+    }
+    fn put_back() {
+        let s = FakeSystem.look()
+        let .Some(text) = s.kept.clone() else { return }
+        s.kept = .None
+        s.stamp += 1
+        FakeSystem.set(s)
+        clipboard(text)
+    }
+    fn put(text: str) {
+        clipboard(text)
+        let s = FakeSystem.look()
+        s.stamp += 1
+        FakeSystem.set(s)
+    }
+    fn press(keys: tinydictate.platform.ClipKeys) {
+        let s = FakeSystem.look()
+        s.pressed.push(keys)
+        match keys {
+            .Copy => if !s.selection.is_empty() {
+                clipboard(s.selection)
+                s.stamp += 1
+            }
+            .Paste => {
+                let d = Fake.peek()
+                d.document = if s.selection.is_empty() { "${d.document}${d.clipboard}" } else { d.document.replace(s.selection, d.clipboard) }
+                Fake.poke(d)
+                s.selection = ""
+            }
+            .Undo => {}
+        }
+        FakeSystem.set(s)
+    }
+}
+
+priv fn clipboard(text: str) needs { Fake } {
+    let d = Fake.peek()
+    d.clipboard = text.clone()
+    Fake.poke(d)
+}
+
+pub layer FakeChords: tinydictate.platform.Chords needs { FakeSystem } {
+    fn set(chords: [tinydictate.platform.Chord]) -> Vec<bool> {
+        let s = FakeSystem.look()
+        s.chords = chords.to_vec()
+        FakeSystem.set(s)
+        let out: Vec<bool> = []
+        for c in chords {
+            let free = true
+            for t in s.taken { if t == c { free = false } }
+            out.push(free)
+        }
+        out
+    }
+    fn poll() -> Option<u64> {
+        let s = FakeSystem.look()
+        let .Some(index) = (try s.chord_presses.remove(0)).ok() else { return .None }
+        FakeSystem.set(s)
+        .Some(index)
+    }
+}

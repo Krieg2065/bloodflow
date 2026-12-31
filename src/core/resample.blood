@@ -1,0 +1,118 @@
+/// Streaming sample-rate conversion to 16 kHz with a Kaiser-windowed sinc low-pass filter, so
+/// that sound above 8 kHz is removed instead of folding down into speech.
+namespace tinydictate.core
+
+pub const TARGET_RATE: u32 = 16000
+/// Middle of the filter's 7 to 8 kHz slope.
+const CUTOFF_HZ: f64 = 7500.0
+/// The same place for a source below 16 kHz, as a share of the highest pitch it can hold. Without it, sound from
+/// 8 kHz telephone recordings would come out a second time, mirrored.
+const CUTOFF_SHARE: f64 = 0.9375
+/// Filter length in seconds; 240 taps at 48 kHz gives about 80 dB of rejection.
+const FILTER_SECONDS: f64 = 0.005
+const KAISER_BETA: f64 = 7.86
+
+pub struct Resampler {
+    /// Output rate over input rate in lowest terms is `up / down`.
+    priv up: u64
+    priv down: u64
+    /// Coefficients per phase; 0 means the input is already 16 kHz.
+    priv taps: u64
+    priv bank: Vec<f32>
+    /// Input not yet fully used, starting `taps / 2 - 1` samples before the next output.
+    priv pending: Vec<f32>
+    priv phase: u64
+}
+
+pub fn Resampler.new(rate: u32) -> Resampler {
+    if rate == TARGET_RATE || rate == 0 {
+        return Resampler { up: 1, down: 1, taps: 0, bank: [], pending: [], phase: 0 }
+    }
+    let g = gcd(rate.to_u64(), TARGET_RATE.to_u64())
+    let up = TARGET_RATE.to_u64() / g
+    let half = std.f64.round(rate.to_f64() * FILTER_SECONDS / 2.0).to_u64()
+    let taps = std.num.max(half, 8) * 2
+    Resampler {
+        up, down: rate.to_u64() / g, taps, bank: filter_bank(rate, up, taps),
+        pending: Vec.filled(taps / 2 - 1, 0.0), phase: 0,
+    }
+}
+
+/// Appends the 16 kHz samples that `input` completes.
+pub fn Resampler.push(mut r: Resampler, input: [f32], mut out: Vec<f32>) {
+    if r.taps == 0 {
+        for x in input { out.push(x) }
+        return
+    }
+    for x in input { r.pending.push(x) }
+    let at: u64 = 0
+    while at + r.taps <= r.pending.len() {
+        out.push(dot(r.bank.view_of()[r.phase * r.taps..(r.phase + 1) * r.taps], r.pending.view_of()[at..at + r.taps]))
+        let ahead = r.phase + r.down
+        at += ahead / r.up
+        r.phase = ahead % r.up
+    }
+    r.pending = r.pending.view_of()[std.num.min(at, r.pending.len())..].to_vec()
+}
+
+/// Appends the last few samples, which still waited for input to their right.
+pub fn Resampler.finish(mut r: Resampler, mut out: Vec<f32>) {
+    if r.taps == 0 { return }
+    let silence: Vec<f32> = Vec.filled(r.taps / 2, 0.0)
+    r.push(silence, mut out)
+}
+
+priv fn dot(a: [f32], b: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..a.len() { sum += a[i] * b[i] }
+    sum
+}
+
+/// One row of `taps` coefficients for each of the `up` positions between two input samples.
+priv fn filter_bank(rate: u32, up: u64, taps: u64) -> Vec<f32> {
+    let bank: Vec<f32> = Vec.with_capacity(up * taps)
+    let half = taps.to_f64() / 2.0
+    let scale = std.num.min(2.0 * CUTOFF_HZ / rate.to_f64(), CUTOFF_SHARE)
+    for phase in 0..up {
+        let row: Vec<f64> = Vec.with_capacity(taps)
+        let sum: f64 = 0.0
+        for k in 0..taps {
+            let d = k.to_f64() - (half - 1.0) - phase.to_f64() / up.to_f64()
+            let c = sinc(d * scale) * kaiser(d / half)
+            row.push(c)
+            sum += c
+        }
+        // Exactly unity gain at every phase, or a steady level would ripple.
+        for c in row { bank.push((c / sum).to_f32()) }
+    }
+    bank
+}
+
+priv fn sinc(x: f64) -> f64 {
+    if std.f64.abs(x) < 0.000000001 { return 1.0 }
+    let a = x * PI
+    std.f64.sin(a) / a
+}
+
+const PI: f64 = 3.141592653589793
+
+/// `x` runs from -1 to 1 across the window.
+priv fn kaiser(x: f64) -> f64 {
+    let inside = 1.0 - x * x
+    if inside <= 0.0 { return 0.0 }
+    bessel_i0(KAISER_BETA * std.f64.sqrt(inside)) / bessel_i0(KAISER_BETA)
+}
+
+priv fn bessel_i0(x: f64) -> f64 {
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    for n in 1..=40 {
+        let q = x / (2.0 * n.to_f64())
+        term = term * q * q
+        sum += term
+        if term < sum * 0.000000000001 { break }
+    }
+    sum
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 { if b == 0 { a } else { gcd(b, a % b) } }

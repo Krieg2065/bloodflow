@@ -1,0 +1,108 @@
+/// Where everything goes in the prompt and confirm dialog, and its in-memory template.
+namespace tinydictate.win.shell
+
+pub const ID_OK: u32 = 1
+pub const ID_CANCEL: u32 = 2
+pub const ID_EDIT: u32 = 100
+pub const ID_MESSAGE: u32 = 101
+
+// In 1/96 inch.
+priv const CLIENT_WIDTH: i32 = 400
+priv const MARGIN: i32 = 20
+priv const GAP: i32 = 12
+priv const EDIT_HEIGHT: i32 = 26
+priv const BUTTON_WIDTH: i32 = 90
+priv const BUTTON_HEIGHT: i32 = 30
+priv const BUTTON_GAP: i32 = 8
+
+pub struct DialogLayout { pub client: Extent, pub message: Rect, pub edit: Rect, pub ok: Rect, pub cancel: Rect }
+
+pub fn scaled(units: i32, dpi: u32) -> i32 { (units * dpi.to_i32() + 48) / 96 }
+
+/// How wide the message text may be, in pixels.
+pub fn message_width(dpi: u32) -> i32 { scaled(CLIENT_WIDTH - 2 * MARGIN, dpi) }
+
+priv fn at(left: i32, top: i32, width: i32, height: i32) -> Rect { Rect { left, top, right: left + width, bottom: top + height } }
+
+pub fn dialog_layout(dpi: u32, message_height: i32, has_edit: bool) -> DialogLayout {
+    let margin = scaled(MARGIN, dpi)
+    let gap = scaled(GAP, dpi)
+    let width = scaled(CLIENT_WIDTH, dpi)
+    let message = at(margin, margin, message_width(dpi), message_height)
+    let edit_height = if has_edit { scaled(EDIT_HEIGHT, dpi) } else { 0 }
+    let edit = at(margin, message.bottom + gap, message_width(dpi), edit_height)
+    let above = if has_edit { edit.bottom } else { message.bottom }
+    let top = above + scaled(MARGIN, dpi)
+    let button = scaled(BUTTON_WIDTH, dpi)
+    let cancel = at(width - margin - button, top, button, scaled(BUTTON_HEIGHT, dpi))
+    let ok = at(cancel.left - scaled(BUTTON_GAP, dpi) - button, top, button, scaled(BUTTON_HEIGHT, dpi))
+    DialogLayout { client: Extent { cx: width, cy: ok.bottom + margin }, message, edit, ok, cancel }
+}
+
+/// POPUP, CAPTION, SYSMENU, SETFONT, MODALFRAME.
+pub const DIALOG_STYLE: u32 = 0x80C8_00C0
+/// CONTROLPARENT.
+pub const DIALOG_EX_STYLE: u32 = 0x0001_0000
+priv const CHILD_VISIBLE: u32 = 0x5000_0000
+priv const TAB_STOP: u32 = 0x0001_0000
+/// Message text is literal: `&` underlines nothing.
+priv const SS_NOPREFIX: u32 = 0x80
+priv const ES_AUTOHSCROLL: u32 = 0x80
+priv const WS_BORDER: u32 = 0x0080_0000
+priv const BS_DEFAULT: u32 = 1
+priv const CLASS_BUTTON: u16 = 0x80
+priv const CLASS_EDIT: u16 = 0x81
+priv const CLASS_STATIC: u16 = 0x82
+priv const FONT_POINTS: u16 = 9
+priv const FONT_FACE: str = "Segoe UI"
+
+priv fn push_text(mut out: std.bytes.Bytes, s: str) {
+    for u in wide(s) { out.push_u16_le(u) }
+}
+
+/// A control without a place: `WM_INITDIALOG` lays them out in pixels.
+priv fn push_control(mut out: std.bytes.Bytes, class: u16, style: u32, id: u32, text: str) {
+    while out.len() % 4 != 0 { out.push_byte(0) }
+    out.push_u32_le(CHILD_VISIBLE | style)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u16_le(id.to_u16())
+    out.push_u16_le(0xFFFF)
+    out.push_u16_le(class)
+    push_text(mut out, text)
+    out.push_u16_le(0)
+}
+
+/// A DLGTEMPLATE. The message comes right before the edit box, which is how screen readers
+/// find the box's label.
+pub fn dialog_template(title: str, message: str, initial: Option<str>) -> Vec<u32> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(DIALOG_STYLE)
+    out.push_u32_le(DIALOG_EX_STYLE)
+    out.push_u16_le(if initial.is_some() { 4 } else { 3 })
+    for _ in 0..4 { out.push_u16_le(0) }
+    out.push_u32_le(0)
+    push_text(mut out, title)
+    out.push_u16_le(FONT_POINTS)
+    push_text(mut out, FONT_FACE)
+    push_control(mut out, CLASS_STATIC, SS_NOPREFIX, ID_MESSAGE, message)
+    if initial is .Some(text) { push_control(mut out, CLASS_EDIT, ES_AUTOHSCROLL | WS_BORDER | TAB_STOP, ID_EDIT, text) }
+    push_control(mut out, CLASS_BUTTON, BS_DEFAULT | TAB_STOP, ID_OK, "OK")
+    push_control(mut out, CLASS_BUTTON, TAB_STOP, ID_CANCEL, "Cancel")
+    as_words(out)
+}
+
+/// The template has to start on a 4-byte boundary, which a `Vec<u32>` does.
+priv fn as_words(bytes: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..(bytes.len() + 3) / 4 {
+        let word: u32 = 0
+        for b in 0..4 {
+            let from = i * 4 + b
+            if from < bytes.len() { word = word | (bytes[from].to_u32() << (b.to_u32() * 8)) }
+        }
+        out.push(word)
+    }
+    out
+}

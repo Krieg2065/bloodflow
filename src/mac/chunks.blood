@@ -1,0 +1,51 @@
+/// Splits text for keyboard events. macOS drops the end of a longer string in one event, and a pair of
+/// events must not cut a surrogate pair or, where avoidable, a letter from its accents.
+namespace tinydictate.mac
+
+pub const MAX_UNITS: u64 = 16
+
+/// UTF-16 pieces of at most `MAX_UNITS` units that join to exactly `s`.
+pub fn typing_chunks(s: str) -> Vec<Vec<u16>> {
+    let out: Vec<Vec<u16>> = []
+    let chunk: Vec<u16> = []
+    let start: u64 = 0
+    while start < s.len() {
+        let end = cluster_end(s, start)
+        let cluster: Vec<u16> = std.utf16.utf8_to_utf16(s[start..end])
+        if chunk.len() > 0 && chunk.len() + cluster.len() > MAX_UNITS {
+            out.push(std.mem.take(mut chunk))
+        }
+        for unit in cluster {
+            // Only a cluster longer than a whole chunk gets here with a full one.
+            let splits = chunk.len() == MAX_UNITS || (chunk.len() == MAX_UNITS - 1 && std.utf16.is_high_surrogate(unit))
+            if splits { out.push(std.mem.take(mut chunk)) }
+            chunk.push(unit)
+        }
+        start = end
+    }
+    if chunk.len() > 0 { out.push(move chunk) }
+    out
+}
+
+/// The byte after the scalar at `start` and everything that attaches to it.
+priv fn cluster_end(s: str, start: u64) -> u64 {
+    let first = std.text.decode_char(s, start)
+    let end = start + first.len
+    let joiner = false
+    while end < s.len() {
+        let next = std.text.decode_char(s, end)
+        let c: u32 = next.c
+        if !joiner && !attaches(c) { break }
+        joiner = c == 0x200D
+        end += next.len
+    }
+    end
+}
+
+/// Combining marks, variation selectors, skin tones and the zero-width joiner.
+priv fn attaches(c: u32) -> bool {
+    (c >= 0x300 && c <= 0x36F) || (c >= 0x483 && c <= 0x489) || (c >= 0x1AB0 && c <= 0x1AFF)
+        || (c >= 0x1DC0 && c <= 0x1DFF) || (c >= 0x20D0 && c <= 0x20FF) || (c >= 0xFE00 && c <= 0xFE0F)
+        || (c >= 0xFE20 && c <= 0xFE2F) || (c >= 0x1F3FB && c <= 0x1F3FF) || (c >= 0xE0100 && c <= 0xE01EF)
+        || c == 0x200D
+}

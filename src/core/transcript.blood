@@ -1,0 +1,109 @@
+/// Live session events as plain text: committed words, the open partial that each update replaces,
+/// and the paragraph model's full replacement at the end.
+namespace tinydictate.core
+
+/// Written without spaces between words.
+pub fn writes_no_spaces(lang: str) -> bool {
+    match std.text.ascii_lower_str(tinydictate.lang.base(lang)) {
+        "zh" | "yue" | "ja" | "th" | "lo" | "km" | "my" => true,
+        _ => false,
+    }
+}
+
+pub struct Transcript {
+    priv no_space: bool
+    priv committed: str
+    priv open: str
+    priv replaced: Option<str>
+}
+
+pub fn Transcript.new(lang: str) -> Transcript {
+    Transcript { no_space: writes_no_spaces(lang), committed: "", open: "", replaced: .None }
+}
+
+/// What to show now, open words included.
+pub fn Transcript.text(t: Transcript) -> str {
+    if t.replaced is .Some(r) { return r.clone() }
+    if t.committed.is_empty() { return t.open.clone() }
+    if t.open.is_empty() { return t.committed.clone() }
+    if t.no_space { "${t.committed}${t.open}" } else { "${t.committed} ${t.open}" }
+}
+
+/// What is certain. A provisional tail is never final.
+pub fn Transcript.final_text(t: Transcript) -> str {
+    if t.replaced is .Some(r) { r.clone() } else { t.committed.clone() }
+}
+
+/// Applies one JSON array of session events. Returns false, changing nothing, when it isn't one.
+/// Unknown event types, among them `eou`, carry no text and are ignored.
+pub fn Transcript.apply(mut t: Transcript, events_json: str) -> bool {
+    if events_json.is_empty() { return true }
+    let .Ok(events) = (try std.json.Value.parse(events_json)) else { return false }
+    if !events.is_array() { return false }
+    for i in 0..events.len() {
+        if events.at_view(i) is .Some(event) { t.apply_event(event) }
+    }
+    true
+}
+
+priv fn Transcript.apply_event(mut t: Transcript, event: std.json.Value) {
+    match text_field(event, "type") {
+        "commit" => {
+            t.commit(join_words(event, "words", "", t.no_space))
+            t.open = ""
+        }
+        "partial" => {
+            let head = join_words(event, "open", "", t.no_space)
+            t.open = join_words(event, "tail", head, t.no_space)
+        }
+        "replace" => {
+            t.replaced = .Some(join_words(event, "words", "", t.no_space))
+            t.open = ""
+        }
+        _ => {}
+    }
+}
+
+priv fn Transcript.commit(mut t: Transcript, piece: str) {
+    if piece.is_empty() { return }
+    if !t.committed.is_empty() && !t.no_space { t.committed.push(" ") }
+    t.committed.push(piece)
+}
+
+priv fn text_field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(field) { field.as_str() ?? "" } else { "" }
+}
+
+/// `before` followed by the words of `event[key]`. A word with `"join": true` takes no space.
+priv fn join_words(event: std.json.Value, key: str, before: str, no_space: bool) -> str {
+    let out = before.clone()
+    let .Some(words) = event.get_view(key) else { return out }
+    for i in 0..words.len() {
+        if words.at_view(i) is .Some(word) { push_word(mut out, word, no_space) }
+    }
+    out
+}
+
+priv fn push_word(mut out: str, word: std.json.Value, no_space: bool) {
+    let text = text_field(word, "text")
+    if text.is_empty() { return }
+    if !out.is_empty() && !joins(word) && !no_space { out.push(" ") }
+    out.push(text)
+}
+
+/// Korean comes syllable by syllable, and Chinese character by character.
+priv fn joins(word: std.json.Value) -> bool { if word.get_view("join") is .Some(j) { j.as_bool() ?? false } else { false } }
+
+/// Joins the pieces `Model.transcribe` returns.
+pub fn recording_text(pieces: [str], lang: str) -> str {
+    let no_space = writes_no_spaces(lang)
+    let out = ""
+    for piece in pieces {
+        let .Ok(words) = (try std.json.Value.parse(piece)) else { continue }
+        for i in 0..words.len() {
+            let .Some(word) = words.at_view(i) else { continue }
+            push_word(mut out, word, no_space)
+        }
+    }
+    out.trim()
+}

@@ -1,0 +1,46 @@
+/// Typing an older dictation again. It was asked for in our own window, so it waits until the user has
+/// clicked into another program and stayed there for a moment.
+namespace tinydictate.app
+
+const LOOK_NS: i64 = 100_000_000
+const SETTLE_NS: i64 = 400_000_000
+const GIVE_UP_NS: i64 = 30_000_000_000
+
+pub struct Insert {
+    text: str
+    /// The program the request came from: this one.
+    home: u64
+    seen: tinydictate.platform.FocusId
+    /// When the focus last changed, when to look again, and when to give up.
+    since_ns: i64
+    next_ns: i64
+    until_ns: i64
+}
+
+pub fn App.insert_later(mut a: App, text: str) needs { std.sys.Clock, tinydictate.platform.Typer } {
+    let now = std.sys.Clock.wall().ns
+    let here = tinydictate.platform.Typer.focus()
+    a.insert = .Some(Insert { text: text.clone(), home: here.process, seen: here, since_ns: now, next_ns: now, until_ns: now + GIVE_UP_NS })
+}
+
+/// Once a turn.
+pub fn App.try_insert(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer } {
+    let .Some(i) = a.insert.clone() else { return }
+    let now = std.sys.Clock.wall().ns
+    if a.busy() || now > i.until_ns { a.insert = .None; return }
+    if now < i.next_ns { return }
+    i.next_ns = now + LOOK_NS
+    let here = tinydictate.platform.Typer.focus()
+    if here != i.seen || here.process == i.home || here.process == 0 {
+        i.seen = here
+        i.since_ns = now
+    }
+    if now - i.since_ns < SETTLE_NS { a.insert = .Some(i); return }
+    a.insert = .None
+    if tinydictate.platform.Typer.is_secure() {
+        tinydictate.platform.Shell.notify("Not inserted", "Text is never typed into password fields.")
+        return
+    }
+    a.joins.clear()
+    try { tinydictate.platform.Typer.text(i.text)? } catch { e => a.trouble(.Typing, "Could not type here", e) }
+}

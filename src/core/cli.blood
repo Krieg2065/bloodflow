@@ -1,0 +1,221 @@
+/// `transcribe FILE.wav`: the text goes to stdout, timings to stderr. `--live` and `--once` go
+/// through the app's worker, with and without text while speaking; `--realtime` feeds the audio at
+/// the speed of speech, which shows the wait after the last word. `--lang en,de,ar` finds out which of them is
+/// spoken, beginning with the first; `--packs DIR` holds the packs of languages that don't come with the app, as
+/// `service-probe packs DIR PACK...` fetches them. `--meeting` plays the file as both voices of a
+/// meeting, a second apart, and prints the lines.
+namespace tinydictate.cli
+
+const USAGE: str = "usage: transcribe FILE.wav [--lang CODE[,CODE...]] [--live | --once | --meeting] [--realtime] [--models DIR] [--packs DIR] [--words TERM[,TERM...]] [--threads N] [--beam N]"
+const CHUNK: u64 = 1_600
+
+priv struct UsageError { what: str }
+
+priv struct Options {
+    file: str = ""
+    lang: str = "en"
+    live: bool = false
+    once: bool = false
+    meeting: bool = false
+    realtime: bool = false
+    models: str = "assets/models"
+    packs: str = ""
+    /// Dictionary words for the recogniser to prefer.
+    words: Vec<str> = []
+    threads: u32 = tinydictate.asr.DEFAULT_THREADS
+    beam: u32 = tinydictate.asr.DEFAULT_BEAM
+}
+
+/// Exit codes: 0 done, 1 failed, 2 wrong arguments.
+pub fn main() -> u8 needs { std.sys.Threads } {
+    provide { std.sys.Host, tinydictate.asr.Engine } {
+        try { run()? } catch {
+            UsageError { what } => {
+                std.sys.Stdio.eprintln("$what\n$USAGE")
+                return 2
+            }
+            tinydictate.core.WavError { what } | tinydictate.asr.AsrError { what } => {
+                std.sys.Stdio.eprintln("error: $what")
+                return 1
+            }
+            std.sys.IoError { path, kind, .. } => {
+                std.sys.Stdio.eprintln("error: $path: ${std.sys.IoKind.message(kind)}")
+                return 1
+            }
+        }
+        0
+    }
+}
+
+priv fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads, tinydictate.asr.Engine }
+    fails { UsageError, tinydictate.core.WavError, tinydictate.asr.AsrError, std.sys.IoError }
+{
+    let o = parse_args(std.os.args())?
+    let audio = tinydictate.core.parse_wav(std.sys.Fs.read(o.file)?)?
+    std.sys.Stdio.eprintln("audio ${audio.len() / 16} ms")
+    let text = if o.meeting { transcribe_meeting(o, audio)? } else if o.live || o.once { transcribe_live(o, audio)? } else { transcribe_file(o, audio)? }
+    std.sys.Stdio.write_out("$text\n")?
+}
+
+priv fn parse_args(args: [str]) -> Options fails { UsageError } {
+    if args.len() == 0 || args[0] != "transcribe" { fail UsageError { what: "expected the command `transcribe`" } }
+    let o = Options {}
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "--live" => { o.live = true }
+            "--once" => { o.once = true }
+            "--meeting" => { o.meeting = true }
+            "--realtime" => { o.realtime = true }
+            "--lang" | "--models" | "--packs" | "--words" | "--threads" | "--beam" => {
+                i += 1
+                if i >= args.len() { fail UsageError { what: "$arg needs a value" } }
+                if arg == "--lang" { o.lang = args[i].clone() }
+                if arg == "--models" { o.models = args[i].clone() }
+                if arg == "--packs" { o.packs = args[i].clone() }
+                if arg == "--words" { for w in args[i].split(",") { o.words.push(w.clone()) } }
+                if arg == "--threads" { o.threads = small_number(arg, args[i])? }
+                if arg == "--beam" { o.beam = small_number(arg, args[i])? }
+            }
+            _ => {
+                if arg.starts_with("--") || !o.file.is_empty() { fail UsageError { what: "unexpected argument $arg" } }
+                o.file = arg.clone()
+            }
+        }
+        i += 1
+    }
+    if o.file.is_empty() { fail UsageError { what: "no file given" } }
+    o
+}
+
+priv fn small_number(option: str, s: str) -> u32 fails { UsageError } {
+    let n = std.num.parse_u64(s) ?? 0
+    if n == 0 || n > 64 { fail UsageError { what: "$option takes a number from 1 to 64" } }
+    n.to_u32()
+}
+
+priv fn model_config(o: Options) -> tinydictate.asr.ModelConfig {
+    tinydictate.asr.ModelConfig {
+        asr_path: std.path.join(o.models, "en-ru-uk.tzf"),
+        vad_path: std.path.join(o.models, "silero_vad.onnx"),
+        para_path: std.path.join(o.models, "tinypar.tpar"),
+        lid_path: std.path.join(o.models, "tinylid.bin"),
+        threads: o.threads,
+        beam: o.beam,
+    }
+}
+
+/// What was asked for, for the worker.
+priv fn dictation(o: Options) -> tinydictate.core.Dictation needs { std.sys.Fs } fails { UsageError } {
+    let library = tinydictate.lang.Library.open(o.packs, tinydictate.lang.all_packs())
+    let among: Vec<tinydictate.core.Tongue> = []
+    for code in o.lang.split(",") {
+        // Unknown languages go to the engine, which knows best what to say.
+        let pack = library.path_of(code) ?? (if tinydictate.lang.language(code) is .Some(_) { fail UsageError { what: "the pack of $code is not in --packs" } } else { "" })
+        among.push(tinydictate.core.Tongue { lang: code.clone(), pack })
+    }
+    let first = among[0].clone()
+    tinydictate.core.Dictation { lang: first.lang.clone(), pack: first.pack.clone(), among: if among.len() > 1 { among } else { [] }, live: o.live, hints: tinydictate.asr.Hints { vocabulary: o.words.clone() } }
+}
+
+priv fn ms_since(start_ns: u64) -> u64 { (std.perf.now_ns() - start_ns) / 1_000_000 }
+
+/// The whole recording in one go, on this thread.
+priv fn transcribe_file(o: Options, audio: [f32]) -> str
+    needs { std.sys.Fs, std.sys.Stdio, tinydictate.asr.Engine } fails { UsageError, tinydictate.asr.AsrError }
+{
+    let d = dictation(o)?
+    let config = model_config(o)
+    if d.pack != "" { config.asr_path = d.pack.clone() }
+    let loading = std.perf.now_ns()
+    let model = tinydictate.asr.Model.load(config)?
+    defer tinydictate.asr.Model.close(move model)
+    std.sys.Stdio.eprintln("models loaded in ${ms_since(loading)} ms")
+    warn_para(model.para_error())
+    let started = std.perf.now_ns()
+    let pieces = model.transcribe(audio, d.lang, d.hints)?
+    std.sys.Stdio.eprintln("transcribed in ${ms_since(started)} ms")
+    tinydictate.core.recording_text(pieces, d.lang)
+}
+
+priv fn warn_para(why: str) needs { std.sys.Stdio } {
+    if !why.is_empty() { std.sys.Stdio.eprintln("no paragraphs: $why") }
+}
+
+/// Through the worker, as the app does, but as fast as the worker takes it.
+priv fn transcribe_live(o: Options, audio: [f32]) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Threads, tinydictate.asr.Engine } fails { UsageError, tinydictate.asr.AsrError, std.sys.IoError }
+{
+    let d = dictation(o)?
+    let r = tinydictate.core.Recognizer.open_with(model_config(o), d.pack)?
+    defer tinydictate.core.Recognizer.close(move r)
+    r.start(d)
+    let at: u64 = 0
+    while at < audio.len() {
+        let to = std.num.min(at + CHUNK, audio.len())
+        r.push(audio[at..to])
+        at = to
+        if o.realtime { std.sys.Clock.sleep(std.time.millis(100)) }
+    }
+    r.finish()
+    let started = std.perf.now_ns()
+    loop {
+        let .Some(event) = r.wait(1_000) else { continue }
+        match event.update {
+            .Ready { load_ms, para_error, .. } => {
+                std.sys.Stdio.eprintln("models loaded in $load_ms ms")
+                warn_para(para_error)
+                started = std.perf.now_ns()
+            }
+            .Speaks(lang) => std.sys.Stdio.eprintln("  === $lang"),
+            .Refused { pack, why } => std.sys.Stdio.eprintln("$pack: $why"),
+            .Text(text) => std.sys.Stdio.eprintln("  ... $text"),
+            .Final { text, decode_ms } => {
+                std.sys.Stdio.eprintln("transcribed in ${ms_since(started)} ms, of which $decode_ms ms after the last audio")
+                return text.clone()
+            }
+            .Failed(what) | .Unavailable(what) => fail tinydictate.asr.AsrError { what: what.clone() },
+            _ => {}
+        }
+    }
+}
+
+/// Sound the worker may be behind with, so that a long file does not pile up in its queue.
+const AHEAD_MS: i64 = 30_000
+
+priv fn transcribe_meeting(o: Options, audio: [f32]) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Threads, tinydictate.asr.Engine } fails { UsageError, tinydictate.asr.AsrError, std.sys.IoError }
+{
+    let d = dictation(o)?
+    let r = tinydictate.core.Recognizer.open_with(model_config(o), d.pack)?
+    defer tinydictate.core.Recognizer.close(move r)
+    r.start_meeting(d)
+    r.push_voice(.Others, tinydictate.asr.silence(16_000))
+    let out = ""
+    let at: u64 = 0
+    let taken: i64 = 0
+    let ended = false
+    let started = std.perf.now_ns()
+    loop {
+        while at < audio.len() && (at / 16).to_i64() < taken + AHEAD_MS {
+            let to = std.num.min(at + CHUNK, audio.len())
+            r.push_voice(.Me, audio[at..to])
+            r.push_voice(.Others, audio[at..to])
+            at = to
+            if o.realtime { std.sys.Clock.sleep(std.time.millis(100)) }
+        }
+        if at >= audio.len() && !ended { r.finish(); ended = true }
+        let .Some(event) = r.wait(1_000) else { continue }
+        match event.update {
+            .Heard(lines) => { for l in lines { out.push("${l.voice} ${l.at_ms} ${l.end_ms} ${l.text}\n") } }
+            .Taken { ms, .. } => taken = ms
+            .MeetingOver => {
+                std.sys.Stdio.eprintln("two voices in ${ms_since(started)} ms")
+                return out
+            }
+            .Failed(what) | .Unavailable(what) => fail tinydictate.asr.AsrError { what: what.clone() },
+            _ => {}
+        }
+    }
+}

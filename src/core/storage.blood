@@ -1,0 +1,76 @@
+/// Small JSON files in the app's data folder.
+namespace tinydictate.core
+
+/// How a stored file was found, for the log. Whatever it is, the caller has usable values.
+@derive(Copy, Eq, Show)
+pub enum LoadStatus {
+    Loaded
+    /// First run.
+    Missing
+    /// Not what we wrote: set aside as `<name>.bad`, so that saving can't destroy it.
+    Corrupt
+    /// The system wouldn't let us read the file, or set a corrupt one aside.
+    Unreadable
+}
+
+const FOLDER: str = "BloodFlow"
+/// The folder's name before version 0.2.
+const OLD_FOLDER: str = "TinyDictate"
+
+/// `%APPDATA%\BloodFlow`, or `~/Library/Application Support/BloodFlow`. `.None` when the
+/// system names no such folder. Nothing is created until something is saved.
+pub fn data_dir() -> Option<str> needs { std.sys.Env } { .Some(std.path.join(data_root()?, FOLDER)) }
+
+priv fn data_root() -> Option<str> needs { std.sys.Env } {
+    if std.os.target() is .Windows { return std.sys.Env.var_non_empty("APPDATA") }
+    .Some(std.path.join(std.sys.Env.var_non_empty("HOME")?, "Library/Application Support"))
+}
+
+/// Takes over the settings and history of an older version. False when they are there but cannot be moved, most
+/// likely because that version is still running: starting empty would look as if everything were lost.
+pub fn adopt_old_data() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let root = data_root() ?? return true
+    let old = std.path.join(root, OLD_FOLDER)
+    let new = std.path.join(root, FOLDER)
+    if (try std.sys.Fs.exists(new)).ok() ?? false { return true }
+    if !((try std.sys.Fs.exists(old)).ok() ?? false) { return true }
+    (try std.sys.Fs.rename(old, new)).is_ok()
+}
+
+priv struct Stored { status: LoadStatus, value: std.json.Value }
+
+/// Reads `dir/name`. Anything but a JSON object comes back as `.Null` with the reason.
+priv fn read_object(dir: str, name: str) -> Stored needs { std.sys.Fs } {
+    let path = std.path.join(dir, name)
+    let status: LoadStatus = .Loaded
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            status = if kind is .NotFound | .NotDir { .Missing } else { .Unreadable }
+            ""
+        }
+        std.Malformed { .. } => {
+            status = .Corrupt
+            ""
+        }
+    }
+    if status == .Loaded {
+        if (try std.json.Value.parse(text)).ok() is .Some(value) && value.is_object() {
+            return Stored { status, value: value.clone() }
+        }
+        status = .Corrupt
+    }
+    if status == .Corrupt && !set_aside(path) { status = .Unreadable }
+    Stored { status, value: .Null }
+}
+
+priv fn set_aside(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.rename(path, "$path.bad")).is_ok()
+}
+
+/// Writes `dir/name`, creating the folder. `Fs.write` goes through a temporary file next to it, a
+/// flush and a rename, so a crash leaves either the old file or the new one.
+priv fn write_json(dir: str, name: str, json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let pretty = std.json.format_pretty(json) ?? json.clone()
+    std.sys.Fs.write(std.path.join(dir, name), std.bytes.of_str("$pretty\n"))?
+}

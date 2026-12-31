@@ -1,0 +1,213 @@
+/// Models from Hugging Face: what the user may type, and what the site says about a model. Nothing here is trusted: a
+/// name that could mean something in a path or an address is refused.
+namespace tinydictate.clean
+
+pub struct Link {
+    /// "owner/name"
+    repo: str
+    /// "main", a branch or a commit.
+    revision: str = "main"
+    /// "" when the link is for the whole model.
+    file: str = ""
+}
+
+pub struct HubError { why: str }
+
+pub struct HubFile { name: str, bytes: u64, sha256: str }
+
+pub struct Repo {
+    name: str
+    /// The commit all of this is true for.
+    revision: str
+    /// As the owner wrote it; "" when they did not.
+    license: str
+    files: Vec<HubFile>
+    /// Files that come in several parts, which are not offered.
+    split: u64 = 0
+}
+
+/// Everything needed to fetch a model and to know it is the right one.
+pub struct Wanted {
+    name: str
+    /// "owner/name@commit", or "" for the user's own file.
+    source: str
+    url: str
+    bytes: u64
+    sha256: str
+    license: str
+}
+
+const HOST: str = "https://huggingface.co/"
+const LINK_HELP: str = "Paste the address of a model on huggingface.co, or its name, like owner/model."
+
+/// Spokenly Cleanup 1. Made smaller on this computer after the download.
+pub const BUILTIN_NAME: str = "Spokenly Cleanup 1"
+pub const BUILTIN_REPO: str = "spokenly/cleanup-1-gguf"
+const BUILTIN_REVISION: str = "79936c95e5c0ea9162ae7a435e64cb3127020e36"
+const BUILTIN_FILE: str = "cleanup-1-q8_0.gguf"
+const BUILTIN_SHA256: str = "66509e0fe1578d2ac4b0773c79a6c83e8d6f218618dfe11e4532beacd999b6e8"
+/// What the helper makes of it.
+const BUILTIN_SMALL_SHA256: str = "c9f30a959f016c9ccd979ad190678ebf130cacfad2363cc8130a5ec46ee8819f"
+pub const BUILTIN_BYTES: u64 = 639_442_784
+/// About as large as it is afterwards.
+pub const BUILTIN_SMALL_BYTES: u64 = 396_706_368
+
+pub fn builtin() -> Wanted {
+    Wanted {
+        name: BUILTIN_NAME, source: "$BUILTIN_REPO@$BUILTIN_REVISION", url: file_url(BUILTIN_REPO, BUILTIN_REVISION, BUILTIN_FILE),
+        bytes: BUILTIN_BYTES, sha256: BUILTIN_SHA256, license: "apache-2.0",
+    }
+}
+
+pub fn is_builtin(sha256: str) -> bool { sha256 == BUILTIN_SHA256 || sha256 == BUILTIN_SMALL_SHA256 }
+
+/// Known by what is in the file, not by its name.
+pub fn speech_of(sha256: str) -> Speech { if is_builtin(sha256) { .Cleanup1 } else { .Chat } }
+
+fn file_url(repo: str, revision: str, file: str) -> str { "$HOST$repo/resolve/$revision/$file" }
+
+fn is_plain_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 120 || name.starts_with(".") || name.contains("..") { return false }
+    for b in std.bytes.of_str(name) {
+        let letter = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+        if !letter && b != '.' && b != '_' && b != '-' && b != '+' { return false }
+    }
+    true
+}
+
+fn is_plain_path(path: str) -> bool {
+    let parts: u64 = 0
+    for part in path.split("/") {
+        parts += 1
+        if !is_plain_name(part) || parts > 4 { return false }
+    }
+    path.len() <= 240
+}
+
+fn is_hex(text: str, len: u64) -> bool {
+    if text.len() != len { return false }
+    for b in std.bytes.of_str(text) { if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false } }
+    true
+}
+
+/// `owner/name`, or an address on huggingface.co with or without a file.
+pub fn read_link(typed: str) -> Link fails { HubError } {
+    let text = std.text.trim(typed).clone()
+    if text.is_empty() { fail HubError { why: LINK_HELP } }
+    let low = std.text.ascii_lower_str(text)
+    if low.starts_with("http://") { fail HubError { why: "The address must start with https://." } }
+    if low.starts_with("https://") { text = text[8..].clone() }
+    for host in ["huggingface.co/", "www.huggingface.co/"] {
+        if std.text.ascii_lower_str(text).starts_with(host) { text = text[host.len()..].clone(); break }
+        if low.starts_with("https://") && host.starts_with("www") { fail HubError { why: "Only models on huggingface.co can be added by address. For others, download the file and use “Choose a file”." } }
+    }
+    for mark in ["?", "#"] { if (try text.find(mark)).ok() is .Some(at) { text = text[..at].clone() } }
+    while text.ends_with("/") { text = text[..(text.len() - 1)].clone() }
+    let parts: Vec<str> = []
+    for part in text.split("/") { parts.push(part.clone()) }
+    if parts.len() < 2 || !is_plain_name(parts[0]) || !is_plain_name(parts[1]) { fail HubError { why: LINK_HELP } }
+    if parts[0] == "datasets" || parts[0] == "spaces" { fail HubError { why: "This is not a model. $LINK_HELP" } }
+    let link = Link { repo: "${parts[0]}/${parts[1]}" }
+    if parts.len() == 2 { return link }
+    let kind = parts[2].clone()
+    if parts.len() < 4 || kind != "tree" && kind != "blob" && kind != "resolve" || !is_plain_name(parts[3]) { fail HubError { why: LINK_HELP } }
+    link.revision = parts[3].clone()
+    if kind == "tree" { return link }
+    let file = std.text.join(parts[4..].to_vec(), "/")
+    if !is_plain_path(file) || !is_model_file(file) { fail HubError { why: "This file is not a GGUF model. $LINK_HELP" } }
+    link.file = file
+    link
+}
+
+fn is_model_file(name: str) -> bool { std.text.ascii_lower_str(name).ends_with(".gguf") }
+
+/// Where the site describes the model, with the sizes and digests of its files.
+pub fn describe_url(link: Link) -> str { "${HOST}api/models/${link.repo}/revision/${link.revision}?blobs=true" }
+
+/// One of several parts, as in "big-00001-of-00004.gguf".
+fn is_split(name: str) -> bool {
+    let .Some(at) = (try name.rfind("-of-")).ok() else { return false }
+    at >= 5 && at + 9 <= name.len() && is_digits(name[(at - 5)..at]) && is_digits(name[(at + 4)..(at + 9)])
+}
+
+fn is_digits(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// Kinds of models that cannot rewrite a text.
+fn is_no_writer(kind: str) -> bool {
+    match kind {
+        "clip" | "bert" | "nomic-bert" | "nomic-bert-moe" | "jina-bert-v2" | "jina-bert-v3" | "modern-bert" | "neo-bert" | "gemma-embedding" | "t5encoder" | "whisper" | "wavtokenizer-dec" | "flux" | "sd1" | "sdxl" | "sd3" | "wan" => true
+        _ => false
+    }
+}
+
+/// What the site answered for `link`.
+pub fn read_repo(link: Link, reply: tinydictate.platform.WebReply) -> Repo fails { HubError } {
+    if reply.problem != .None { fail HubError { why: tinydictate.platform.web_problem_text(reply.problem) } }
+    match reply.status {
+        200 => {}
+        401 | 403 | 404 => fail HubError { why: "There is no public model “${link.repo}” on Hugging Face. It may be private, or the name is wrong." }
+        429 => fail HubError { why: "Hugging Face is receiving too many requests. Try again later." }
+        _ => fail HubError { why: "Hugging Face answered with error ${reply.status}. Try again later." }
+    }
+    let v = (try std.json.Value.parse(reply.body)).ok() ?? std.json.Value.Null
+    let revision = text_of(v, "sha")
+    if !is_hex(revision, 40) { fail HubError { why: "Hugging Face sent an answer BloodFlow does not understand." } }
+    if is_true(v, "private") || is_true(v, "gated") || text_of(v, "gated") != "" {
+        fail HubError { why: "The owner wants you to sign in and accept terms first, which BloodFlow cannot do. You can download the file in your browser and use “Choose a file”." }
+    }
+    let repo = Repo { name: link.repo.clone(), revision, license: "", files: [] }
+    if v.get_view("cardData") is .Some(card) { repo.license = tinydictate.flow.shorten(text_of(card, "license"), 40) }
+    if v.get_view("gguf") is .Some(about) && is_no_writer(text_of(about, "architecture")) { fail HubError { why: "This model does not write text, so it cannot clean up yours." } }
+    if v.get_view("siblings") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(f) = all.at_view(i) else { continue }
+            let name = text_of(f, "rfilename")
+            let low = std.text.ascii_lower_str(name)
+            if !is_model_file(name) || !is_plain_path(name) || low.contains("mmproj") || low.contains("imatrix") { continue }
+            if is_split(name) { repo.split += 1; continue }
+            let sha256 = if f.get_view("lfs") is .Some(lfs) { text_of(lfs, "sha256") } else { "" }
+            let bytes = number_at(f, "size")
+            if bytes == 0 || !is_hex(sha256, 64) { continue }
+            if link.file == "" || link.file == name { repo.files.push(HubFile { name, bytes, sha256 }) }
+        }
+    }
+    if repo.files.len() == 0 {
+        fail HubError { why: if link.file != "" { "This file is not in “${link.repo}”." }
+            else if repo.split > 0 { "This model comes in several parts, which BloodFlow cannot use. Look for a smaller version in one file." }
+            else { "There is no GGUF file in “${link.repo}”. Look for a version of the model with “GGUF” in its name." } }
+    }
+    repo
+}
+
+pub fn wanted(repo: Repo, file: HubFile) -> Wanted {
+    Wanted {
+        name: nice_name(file.name), source: "${repo.name}@${repo.revision}", url: file_url(repo.name, repo.revision, file.name),
+        bytes: file.bytes, sha256: file.sha256.clone(), license: repo.license.clone(),
+    }
+}
+
+/// The file's name without folders and ending.
+pub fn nice_name(path: str) -> str {
+    let name = path.clone()
+    for mark in ["/", "\\"] { if (try name.rfind(mark)).ok() is .Some(at) { name = name[(at + 1)..].clone() } }
+    if is_model_file(name) { name[..(name.len() - 5)].clone() } else { name }
+}
+
+/// "397 MB", "4.7 GB"
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1_000_000_000 { return "${(bytes + 500_000) / 1_000_000} MB" }
+    let tenths = (bytes + 50_000_000) / 100_000_000
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+/// What a model of this size means for this computer, and whether that is a warning. `memory` 0 is unknown.
+pub fn memory_hint(bytes: u64, memory: u64) -> (str, bool) {
+    let needs = bytes + 300_000_000
+    let text = "needs about ${size_text(needs)} of memory while in use"
+    if memory == 0 || needs * 4 <= memory { return (text, false) }
+    if needs * 10 > memory * 7 { return ("too large for this computer, which has ${memory / 1_073_741_824} GB of memory", true) }
+    ("$text, a lot for this computer. It will be slow", true)
+}

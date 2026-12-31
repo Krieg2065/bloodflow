@@ -1,0 +1,149 @@
+namespace tinydictate.flow
+
+priv fn pairs(list: [(str, str)]) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for (from, to) in list { out.push(Pair { from: from.clone(), to: to.clone() }) }
+    out
+}
+
+priv fn replaced(text: str, list: [(str, str)]) -> str { Rules { replacements: pairs(list) }.apply(text, .Other) }
+
+priv fn cleaned(text: str) -> str { cleaned_in(text, "en") }
+
+priv fn cleaned_in(text: str, lang: str) -> str { Rules { cleanup: true }.apply_in(text, .Other, lang) }
+
+test "without rules the text is untouched" {
+    let odd = "  um the  the , hello.. i\n\tÉ "
+    assert Rules {}.apply(odd, .Email) == odd
+    assert Rules {}.apply("", .Email) == ""
+}
+
+test "replacements take whole words in any case and keep the punctuation around" {
+    let btw = [("btw", "by the way")]
+    assert replaced("ok, BTW, it works", btw) == "ok, by the way, it works"
+    assert replaced("(btw)", btw) == "(by the way)"
+    assert replaced("btws abtw btw", btw) == "btws abtw by the way"
+    assert replaced("Btw it works. Btw!", btw) == "By the way it works. By the way!"
+    assert replaced("Iphone is here", [("iphone", "iPhone")]) == "iPhone is here"
+    assert replaced("it's it", [("it", "that")]) == "it's that"
+    assert replaced("use c++ now", [("c++", "Rust")]) == "use Rust now"
+    assert replaced("a.com and com", [("com", "X")]) == "a.com and X"
+}
+
+test "Russian and Ukrainian words, accents and apostrophes match" {
+    assert replaced("Привет, СПБ!", [("спб", "Санкт-Петербург")]) == "Привет, Санкт-Петербург!"
+    assert replaced("кто-то и кто", [("кто", "он")]) == "кто-то и он"
+    assert replaced("моє ім’я тут", [("ім'я", "Імʼя")]) == "моє Імʼя тут"
+    // й written as и with a breve.
+    assert replaced("мой дом", [("мои\u{306}", "твой")]) == "твой дом"
+    assert replaced("Київ і їжак", [("ЇЖАК", "кіт")]) == "Київ і кіт"
+}
+
+test "the longest phrase wins, and results are not matched again" {
+    let list = [("new", "old"), ("new york", "NYC"), ("nyc", "wrong"), ("a", "b"), ("b", "a")]
+    assert replaced("new york, new york city, new", list) == "NYC, NYC city, old"
+    assert replaced("new   york", list) == "NYC"
+    assert replaced("a b a", list) == "b a b"
+}
+
+test "snippets are typed as saved, also under cleanup and style" {
+    let r = Rules { snippets: pairs([("my address", "um 1 the the St.\n  Town"), ("sign", "Best.")]), cleanup: true, other: .VeryCasual }
+    assert r.apply("Send it to my address.", .Other) == "send it to um 1 the the St.\n  Town"
+    assert r.apply("My address", .Other) == "um 1 the the St.\n  Town"
+    let both = Rules { snippets: pairs([("sig", "Snippet")]), replacements: pairs([("sig", "Replacement"), ("x", "sig")]) }
+    assert both.apply("sig x", .Other) == "Snippet sig"
+    assert Rules { snippets: pairs([("sign", "Best.")]) }.apply("sign.", .Other) == "Best."
+}
+
+test "cleanup drops fillers and their commas" {
+    assert cleaned("Um, I think, uh, we should go.") == "I think, we should go."
+    assert cleaned("um so we go, er. Next") == "So we go. Next"
+    assert cleaned("I uh think") == "I think"
+    assert cleaned("Uh.") == ""
+    assert cleaned_in("Ну, эээ, пойдём, эм.", "ru") == "Ну, пойдём."
+    assert cleaned_in("Ем, я тут", "uk") == "Я тут"
+    assert cleaned("The ER is open, to err is human, 5 mm, uh-huh") == "The ER is open, to err is human, 5 mm, uh-huh"
+}
+
+test "cleanup joins words said twice, but not on purpose" {
+    assert cleaned("The the cat sat on on the mat") == "The cat sat on the mat"
+    assert cleaned("I I I, well, go") == "I, well, go"
+    assert cleaned("и и мы пошли в в дом") == "И мы пошли в дом"
+    assert cleaned("I had had that that, very very good, 5 5 five five") == "I had had that that, very very good, 5 5 five five"
+    assert cleaned("yes, sir, sir") == "Yes, sir, sir"
+}
+
+test "cleanup knows the fillers of each language" {
+    assert cleaned_in("Ähm, er kommt um, äh, drei.", "de") == "Er kommt um drei."
+    assert cleaned_in("Euh, on y va.", "fr") == "On y va."
+    assert cleaned_in("Um, er kommt", "de") == "Um, er kommt"
+    assert cleaned_in("Nein, ich meine meine Katze.", "de") == "Nein, ich meine meine Katze."
+    assert cleaned("The plan is, uh, ready, um, today.") == "The plan is ready, today."
+}
+
+test "a sentence or phrase said twice stays once, the last one" {
+    assert cleaned("Can you send me the file? Can you send me the file?") == "Can you send me the file?"
+    assert cleaned("I want to go. I want to go to the park.") == "I want to go to the park."
+    assert cleaned("We should we should leave early.") == "We should leave early."
+    assert cleaned("It was, it was really cold.") == "It was really cold."
+    assert cleaned("Hi. I am here. I am here. I am here.") == "Hi. I am here."
+    assert cleaned_in("Я уже еду. Я уже еду.", "ru") == "Я уже еду."
+    let meant = ["Again and again and again.", "I think it was good. It was good for us.", "Yes, yes, yes, yes.", "One two one two.", "The cat is black. The dog is black.", "He said “no way” no way.", "First we eat, then we talk, then we decide."]
+    for t in meant { assert cleaned(t) == t }
+}
+
+test "a correction without any doubt is applied" {
+    assert cleaned("Oh, I need to bring my dog. No, I mean my cat.") == "I need to bring my cat."
+    assert cleaned("I need to bring my dog, no, I mean my cat.") == "I need to bring my cat."
+    assert cleaned("Let's meet on Tuesday, wait no, on Wednesday.") == "Let's meet on Wednesday."
+    assert cleaned("We need three chairs, no sorry, four chairs.") == "We need four chairs."
+    assert cleaned("Order the red one, I mean the blue one, for the office.") == "Order the blue one, for the office."
+    assert cleaned("I will take the train. Scratch that. I will take the bus.") == "I will take the bus."
+    let unsure = ["No, I mean it. This has to stop.", "What I mean is this.", "I told him. No, I mean it.", "He said no, and then he left.", "Scratch the surface.", "It is due on Friday. Scratch that, it is due on Monday.",
+        "On Wednesday, no wait, on Thursday we meet.", "I like it. I mean, who does not?", "Oh, that is great news.", "We could wait. No, wait for me."]
+    for t in unsure { assert cleaned(t) == t }
+}
+
+test "cleanup fixes spacing and capitals" {
+    assert cleaned("hello   world , it works .  yes!  really? ok") == "Hello world, it works. Yes! Really? Ok"
+    assert cleaned("  see e.g. this\nnew line ") == "See e.g. this\nNew line"
+    assert cleaned("iPhone is out. example.com too") == "iPhone is out. example.com too"
+    assert cleaned("привет. как дела") == "Привет. Как дела"
+}
+
+test "each style does what its name says" {
+    let said = "Hi, are you free? I'm at the USA office. see you there."
+    assert in_style(said, .Off) == said
+    assert in_style(said, .Formal) == "Hi, are you free? I'm at the USA office. See you there."
+    assert in_style(said, .Casual) == "Hi, are you free? I'm at the USA office. See you there"
+    assert in_style(said, .VeryCasual) == "hi, are you free? i'm at the USA office. see you there"
+    assert in_style("ok i will", .Formal) == "Ok I will."
+    assert in_style("Really?", .Casual) == "Really?"
+    assert in_style("write to me@a.com", .Formal) == "Write to me@a.com"
+    assert in_style("Wait...", .VeryCasual) == "wait..."
+    assert in_style("Привет, Анна.", .VeryCasual) == "привет, Анна"
+    assert in_style("", .Formal) == ""
+}
+
+test "styles go by the kind of app, and spare the user's own terms" {
+    let r = Rules { personal: .VeryCasual, email: .Formal, terms: [Term { text: "Caliper", added_s: 0 }], replacements: pairs([("btw", "by the way")]) }
+    assert r.apply("Hello there.", .Personal) == "hello there"
+    assert r.apply("hello there", .Email) == "Hello there."
+    assert r.apply("hello there", .Work) == "hello there"
+    assert r.apply("Caliper is on.", .Personal) == "Caliper is on"
+    assert r.apply("btw", .Email) == "By the way."
+}
+
+test "rules come from the database, and only the cleanup is on at first" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let none = Rules.load()?
+        assert none.cleanup && none.other == WritingStyle.Off && none.replacements.len() == 0
+        let _ = sql"INSERT INTO dictionary(phrase, replacement, created_ms) VALUES('btw', 'by the way', 1), ('Caliper', NULL, 5000)".exec()?
+        let _ = sql"INSERT INTO snippets(phrase, body, created_ms) VALUES('sig', 'Best', 1)".exec()?
+        put_setting("cleanup.enabled", "1")?
+        put_setting("style.work", "formal")?
+        let r = Rules.load()?
+        assert r.apply("um, btw sig", .Work) == "By the way Best"
+        assert r.terms.len() == 1 && r.terms[0].text == "Caliper" && r.terms[0].added_s == 5
+    }
+}

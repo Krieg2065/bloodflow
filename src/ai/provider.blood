@@ -1,0 +1,128 @@
+/// Asks a language model to work on a text: a program on this computer (Ollama) or a service the user has chosen.
+/// Off until it is set up. Request and answer formats follow each provider's API reference.
+namespace tinydictate.ai
+
+@derive(Copy, Eq)
+pub enum Provider { Off, Ollama, Anthropic, OpenAi, OpenRouter }
+
+pub const PROVIDERS: [Provider; 5] = [.Off, .Ollama, .Anthropic, .OpenAi, .OpenRouter]
+
+/// Everything but the key, which stays in the system's key store.
+pub struct Config {
+    provider: Provider = Provider.Off
+    /// Empty means the suggested one.
+    model: str = ""
+    /// For Ollama and OpenAI-compatible services; empty means the usual address.
+    base: str = ""
+}
+
+/// Written for people. Never holds a key.
+pub struct AiError { why: str }
+
+/// How it is stored in the database.
+pub fn Provider.name(p: Provider) -> str {
+    match p { .Off => "", .Ollama => "ollama", .Anthropic => "anthropic", .OpenAi => "openai", .OpenRouter => "openrouter" }
+}
+
+pub fn provider_named(name: str) -> Provider {
+    for p in PROVIDERS { if p.name() == name { return p } }
+    .Off
+}
+
+pub fn Provider.title(p: Provider) -> str {
+    match p { .Off => "Off", .Ollama => "Ollama", .Anthropic => "Anthropic", .OpenAi => "OpenAI-compatible", .OpenRouter => "OpenRouter" }
+}
+
+pub fn Provider.suggested_model(p: Provider) -> str {
+    match p {
+        .Off => ""
+        .Ollama => "gemma4"
+        .Anthropic => "claude-haiku-5-5"
+        .OpenAi => "gpt-6-luna"
+        .OpenRouter => "anthropic/claude-haiku-5.5"
+    }
+}
+
+pub fn Provider.usual_base(p: Provider) -> str {
+    match p {
+        .Off => ""
+        .Ollama => "http://localhost:11434"
+        .Anthropic => "https://api.anthropic.com"
+        .OpenAi => "https://api.openai.com/v1"
+        .OpenRouter => "https://openrouter.ai/api/v1"
+    }
+}
+
+/// Whether the user may type another address.
+pub fn Provider.own_base(p: Provider) -> bool { p == .Ollama || p == .OpenAi }
+
+/// Ollama has no key. An OpenAI-compatible server on this computer may do without one.
+pub fn Config.needs_key(c: Config) -> bool {
+    match c.provider {
+        .Off | .Ollama => false
+        .OpenAi => !c.stays_here()
+        .Anthropic | .OpenRouter => true
+    }
+}
+
+/// The key's name in the key store.
+pub fn Provider.key_name(p: Provider) -> str { "ai.${p.name()}" }
+
+pub fn Config.model_name(c: Config) -> str {
+    let typed = std.text.trim(c.model).clone()
+    if typed.is_empty() { c.provider.suggested_model() } else { typed }
+}
+
+pub fn Config.base_url(c: Config) -> str {
+    let typed = std.text.trim(c.base).clone()
+    if typed.is_empty() || !c.provider.own_base() { return c.provider.usual_base() }
+    while typed.ends_with("/") { typed = typed[..(typed.len() - 1)].clone() }
+    typed
+}
+
+/// Where the text goes, for people: a host name.
+pub fn Config.host(c: Config) -> str {
+    match tinydictate.platform.split_url(c.base_url()) { .Some(parts) => parts.host.clone(), .None => "" }
+}
+
+/// The text does not leave this computer.
+pub fn Config.stays_here(c: Config) -> bool { tinydictate.platform.is_this_computer(c.host()) }
+
+/// "" when it can be used, apart from the key.
+pub fn Config.problem(c: Config) -> str {
+    if c.provider == .Off { return "No AI provider is set up. Choose one in Settings." }
+    tinydictate.platform.url_problem(c.base_url())
+}
+
+/// "" or why this cannot be a key. Anything but plain printable characters could change the request.
+pub fn key_problem(key: str) -> str {
+    if key.is_empty() { return "The key is empty." }
+    if key.len() > 1000 { return "This is too long for a key." }
+    for b in std.bytes.of_str(key) { if b <= 32 || b >= 127 { return "A key has no spaces or special characters." } }
+    ""
+}
+
+/// Starts asking. `poll` has the answer later; `tinydictate.platform.Web.cancel` ends it early.
+pub fn start(c: Config, system: str, text: str) -> u64 needs { tinydictate.platform.Vault, tinydictate.platform.Web } fails { AiError } {
+    let problem = c.problem()
+    if problem != "" { fail AiError { why: problem } }
+    let key = if c.provider == .Ollama { "" } else {
+        (tinydictate.platform.Vault.read(c.provider.key_name()) catch { e => fail AiError { why: e.what.clone() } }) ?? ""
+    }
+    if key.is_empty() && c.needs_key() { fail AiError { why: "There is no key for ${c.provider.title()} yet. Add it in Settings." } }
+    tinydictate.platform.Web.start(request(c, key, system, text))
+}
+
+pub struct Answer {
+    text: str = ""
+    /// "" when there is a text.
+    problem: str = ""
+}
+
+pub fn poll(c: Config, id: u64) -> Option<Answer> needs { tinydictate.platform.Web } {
+    let .Some(reply) = tinydictate.platform.Web.poll(id) else { return .None }
+    match (try read_answer(c, reply)) {
+        .Ok(text) => .Some(Answer { text })
+        .Err(e) => .Some(Answer { problem: e.why.clone() })
+    }
+}

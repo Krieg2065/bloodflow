@@ -1,0 +1,90 @@
+/// Auto cleanup: filler words, words said twice, spacing, capitals. What is said twice or taken back is in `spoken.blood`.
+namespace tinydictate.flow
+
+/// Sounds people make while thinking. Not here: anything that is also a word or a unit in that language, such as "err",
+/// "mm" or "ну", or "um" in German.
+priv fn is_filler(core: str, lang: str) -> bool {
+    // ER and UM in capitals are abbreviations.
+    let c = std.text.scalar_at(core, 0)
+    if core.len() > width_of(c) && std.text.upper(core) == core { return false }
+    let w = std.text.lower(core)
+    if lang == "" { tinydictate.clean.is_filler(w, "en") || tinydictate.clean.is_filler(w, "ru") } else { tinydictate.clean.is_filler(w, lang) }
+}
+
+/// Words that are often said twice on purpose, or mean something twice, like digits.
+priv fn may_repeat(core: str) -> bool {
+    for c in core.chars() { if is_slot(c) || !std.text.is_alphabetic(c) && !is_apostrophe(c) && !is_mark(c) { return true } }
+    match std.text.lower(core) {
+        "had" | "that" | "very" | "really" | "so" | "no" | "yes" | "yeah" | "bye" | "ha" | "go" | "well" | "there" | "now" | "many" | "much" => true,
+        // "ich meine meine Katze"
+        "meine" => true,
+        "zero" | "oh" | "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "ten" => true,
+        "да" | "нет" | "очень" | "так" | "ха" | "пока" | "еле" | "чуть" | "ні" | "дуже" | "ледь" | "ось" | "вот" | "ну" => true,
+        "ноль" | "один" | "два" | "три" | "четыре" | "пять" | "шесть" | "семь" | "восемь" | "девять" | "десять" => true,
+        "нуль" | "чотири" | "п'ять" | "п’ять" | "шість" | "сім" | "вісім" | "дев'ять" | "дев’ять" => true,
+        _ => false,
+    }
+}
+
+priv fn ends_a_sentence(tail: str) -> bool { tail.contains(".") || tail.contains("!") || tail.contains("?") || tail.contains("…") }
+
+/// Only commas and stops, which a filler may take along when it goes. Quotes and brackets have a partner.
+priv fn is_light(punctuation: str) -> bool {
+    for c in punctuation.chars() {
+        let u: u32 = c
+        if u != ',' && u != '.' && u != '!' && u != '?' && u != ';' && u != ':' && u != 0x2026 { return false }
+    }
+    true
+}
+
+/// Gives the word before a removed one its end of sentence, in place of a comma.
+priv fn hand_back(mut kept: Vec<Word>, tail: str) {
+    let n = kept.len()
+    if n == 0 || !ends_a_sentence(tail) || ends_a_sentence(kept[n - 1].tail) || !is_light(kept[n - 1].tail) { return }
+    kept[n - 1].tail = tail.clone()
+}
+
+priv fn tidy_line(line: str, lang: str) -> str {
+    let kept: Vec<Word> = []
+    for run in runs_of(line) {
+        if is_blank_run(run) { continue }
+        let w = word_of(run)
+        let n = kept.len()
+        if w.core.is_empty() {
+            // A comma or stop that stands alone belongs to the word before it, but French has a space there.
+            if n > 0 && is_at_home(lang) && is_light(w.lead) { kept[n - 1].tail.push(w.lead) } else { kept.push(w) }
+            continue
+        }
+        if w.lead.is_empty() && is_light(w.tail) && is_filler(w.core, lang) {
+            hand_back(mut kept, w.tail)
+            // "the plan is, uh, ready": both commas belonged to the filler.
+            if n > 0 && kept[n - 1].tail == "," && w.tail == "," && tinydictate.clean.is_small_word(phrase_key(kept[n - 1].core)) { kept[n - 1].tail = "" }
+            continue
+        }
+        // "Nous nous levons" is right, and "wenn er er selbst ist".
+        if n > 0 && is_at_home(lang) && w.lead.is_empty() && kept[n - 1].tail.is_empty() && !may_repeat(w.core) && !tinydictate.clean.may_repeat(std.text.lower(w.core)) && phrase_key(kept[n - 1].core) == phrase_key(w.core) {
+            kept[n - 1].tail = w.tail.clone()
+            continue
+        }
+        kept.push(w)
+    }
+    kept = drop_oh(move kept, lang)
+    kept = apply_corrections(drop_doubled(move kept), lang)
+    let out = ""
+    for w in kept {
+        if !out.is_empty() { out.push(" ") }
+        out.push(word_text(w))
+    }
+    out
+}
+
+/// In a language nobody made lists for only sentence starts are touched: "er" is German for he, "um" for around,
+/// "nous nous" and "die die" are right, and other scripts have their own spacing.
+priv fn tidy(mut d: Draft) {
+    if !tinydictate.core.has_capitals(d.lang) { return }
+    if !is_at_home(d.lang) && !tinydictate.clean.is_known_language(d.lang) { return capitalise_sentences(mut d) }
+    let lines: Vec<str> = []
+    for line in d.text.split("\n") { lines.push(tidy_line(line, tinydictate.lang.base(d.lang))) }
+    d.text = std.text.join(lines, "\n")
+    capitalise_sentences(mut d)
+}

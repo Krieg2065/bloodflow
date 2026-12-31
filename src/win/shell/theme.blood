@@ -1,0 +1,75 @@
+/// Light and dark: which one Windows uses for the taskbar and for apps, and dark menus.
+namespace tinydictate.win.shell
+
+pub const HKCU: u64 = 0xFFFF_FFFF_8000_0001
+priv const PERSONALIZE: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+priv const REG_DWORD_ONLY: u32 = 0x10
+priv const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042
+priv const SEARCH_SYSTEM32: u32 = 0x800
+/// Dark menus arrived in Windows 10 1809.
+priv const DARK_MENU_BUILD: u32 = 17763
+priv const ORDINAL_ALLOW_WINDOW: u64 = 133
+priv const ORDINAL_SET_APP_MODE: u64 = 135
+priv const ORDINAL_FLUSH_MENUS: u64 = 136
+priv const APP_MODE_ALLOW_DARK: i32 = 1
+priv const DWMWA_CLOAK: u32 = 13
+priv const DWMWA_DARK_MODE: u32 = 20
+
+/// A DWORD under the Personalize key, or `missing`.
+priv fn personalize(name: str, missing: u32) -> u32 needs { Sys } {
+    let data: [u32; 1] = [0]
+    let bytes: u32 = 4
+    if Sys.reg_get(HKCU, wide(PERSONALIZE), wide(name), REG_DWORD_ONLY, 0, mut data, mut bytes) != 0 { return missing }
+    data[0]
+}
+
+/// The taskbar has its own setting. Windows without it had a dark taskbar.
+pub fn taskbar_is_light() -> bool needs { Sys } { personalize("SystemUsesLightTheme", 0) != 0 }
+
+pub fn apps_are_dark() -> bool needs { Sys } { personalize("AppsUseLightTheme", 1) == 0 }
+
+/// "Animation effects" is off in the accessibility settings.
+pub fn motion_is_reduced() -> bool needs { User } {
+    let on: i32 = 1
+    let _ = User.setting_bool(SPI_GETCLIENTAREAANIMATION, 0, mut on, 0)
+    on == 0
+}
+
+priv fn windows_build() -> u32 needs { Kernel } {
+    let major: u32 = 0
+    let minor: u32 = 0
+    let build: u32 = 0
+    Kernel.version(mut major, mut minor, mut build)
+    build & 0xFFFF
+}
+
+/// The address of a nameless uxtheme function, 0 where this Windows cannot have it.
+priv fn theme_function(ordinal: u64) -> u64 needs { Kernel } {
+    if windows_build() < DARK_MENU_BUILD { return 0 }
+    let library = Kernel.load_library(wide("uxtheme.dll"), 0, SEARCH_SYSTEM32)
+    if library == 0 { 0 } else { Kernel.proc_by_ordinal(library, ordinal) }
+}
+
+/// Lets this process's menus follow the dark app setting, and applies a change of it.
+pub fn follow_dark_menus() needs { Kernel, DarkMenus } {
+    let set_mode = theme_function(ORDINAL_SET_APP_MODE)
+    if set_mode != 0 { let _ = DarkMenus.set_app_mode(set_mode, APP_MODE_ALLOW_DARK) }
+    let flush = theme_function(ORDINAL_FLUSH_MENUS)
+    if flush != 0 { DarkMenus.flush_menus(flush) }
+}
+
+/// Keeps a shown window off the screen until it has painted, so a dark one does not flash white.
+pub fn cloak_window(hwnd: u64, on: bool) needs { Sys } {
+    let _ = Sys.window_attribute(hwnd, DWMWA_CLOAK, [if on { 1 } else { 0 }], 4)
+}
+
+/// Dark title bar and, for a control, the dark version of its visual style.
+pub fn darken_window(hwnd: u64) needs { Sys } {
+    let _ = Sys.window_attribute(hwnd, DWMWA_DARK_MODE, [1], 4)
+}
+
+pub fn darken_control(hwnd: u64, style: str) needs { Kernel, Sys, DarkMenus } {
+    let allow = theme_function(ORDINAL_ALLOW_WINDOW)
+    if allow != 0 { let _ = DarkMenus.allow_window(allow, hwnd, 1) }
+    let _ = Sys.set_theme(hwnd, wide(style), 0)
+}

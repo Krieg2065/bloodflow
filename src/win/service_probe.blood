@@ -1,0 +1,8 @@
+/// The checks of `src/probe/services.blood` with the Windows layers.
+namespace tinydictate.win.service_probe
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, tinydictate.win.input.WinInput, tinydictate.win.shell.Os, tinydictate.win.shell.WinSystem } {
+        tinydictate.probe.run()
+    }
+}

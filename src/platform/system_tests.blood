@@ -1,0 +1,27 @@
+namespace tinydictate.platform
+
+test "only https leaves the computer" {
+    assert url_problem("https://api.example.com/v1") == ""
+    assert url_problem("HTTPS://API.example.com") == ""
+    for local in ["http://localhost:11434", "http://127.0.0.1:8080/v1", "http://[::1]:9/x"] { assert url_problem(local) == "" }
+    for bad in ["http://example.com", "http://localhost.example.com", "http://localhost@example.com", "https://me:pw@example.com",
+        "ftp://x.org", "file:///etc/hosts", "", "https://", "https://a b", "http://localhost\\@example.com", "https://x:0", "https://x:99999"] {
+        assert url_problem(bad) != ""
+    }
+}
+
+test "an address comes apart" {
+    let p = split_url("https://Example.com:8443/v1/chat?x=1#top") ?? UrlParts { secure: false, host: "", port: 0, path: "" }
+    assert p.secure && p.host == "example.com" && p.port == 8443 && p.path == "/v1/chat?x=1"
+    let q = split_url("http://localhost?a") ?? UrlParts { secure: true, host: "", port: 0, path: "" }
+    assert !q.secure && q.host == "localhost" && q.port == 80 && q.path == "/?a"
+}
+
+test "only web and mail addresses are opened" {
+    assert may_open("https://example.com") && may_open("mailto:a@example.com")
+    assert !may_open("file:///Applications") && !may_open("calculator:") && !may_open("")
+    // Of the system's settings only the pages for the microphone and the computer's sound.
+    assert !may_open("x-apple.systempreferences:com.apple.preference.security") && !may_open("ms-settings:windowsupdate")
+    assert privacy_page(.Microphone) == "" || may_open(privacy_page(.Microphone))
+    if std.os.target() is .MacOs { assert privacy_page(.SystemSound).ends_with("?Privacy_AudioCapture") && may_open(privacy_page(.SystemSound)) }
+}

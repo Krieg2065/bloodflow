@@ -1,0 +1,60 @@
+/// Launch at login: one value under the user's Run key, which needs no administrator rights.
+namespace tinydictate.win.shell
+
+pub const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+/// Where Task Manager keeps "disabled" for a Run value; removing it lets ours start again.
+priv const APPROVED_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+priv const REG_SZ: u32 = 1
+priv const RRF_TEXT: u32 = 2
+priv const NOT_FOUND: i32 = 2
+priv const MAX_PATH_UNITS: u64 = 32768
+
+/// The running exe's full path.
+pub fn exe_path() -> str needs { Kernel } {
+    let units: Vec<u16> = Vec.filled<u16>(MAX_PATH_UNITS, 0)
+    let got = Kernel.module_path(0, mut units, MAX_PATH_UNITS.to_u32())
+    units.truncate(got.to_u64())
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// Quoted, or Windows would try to run `C:\Program` for a path with spaces.
+pub fn run_command(path: str) -> str { "\"$path\"" }
+
+priv fn check(status: i32, what: str) fails { tinydictate.platform.PlatformError } {
+    if status != 0 { fail tinydictate.platform.PlatformError { what: what.clone(), code: status.to_i64() } }
+}
+
+/// Writes or removes the value `name` under `key`. Removing one that is not there is fine.
+pub fn set_run_value(key: str, name: str, command: Option<str>) needs { Sys } fails { tinydictate.platform.PlatformError } {
+    if command is .Some(line) {
+        let data = wide(line)
+        check(Sys.reg_set_text(HKCU, wide(key), wide(name), REG_SZ, data, (data.len() * 2).to_u32()), "write launch at login")?
+    } else {
+        let status = Sys.reg_delete_value(HKCU, wide(key), wide(name))
+        if status != NOT_FOUND { check(status, "remove launch at login")? }
+    }
+}
+
+pub fn run_value(key: str, name: str) -> Option<str> needs { Sys } {
+    let units: Vec<u16> = Vec.filled<u16>(MAX_PATH_UNITS, 0)
+    let bytes = (MAX_PATH_UNITS * 2).to_u32()
+    if Sys.reg_get_text(HKCU, wide(key), wide(name), RRF_TEXT, 0, mut units, mut bytes) != 0 { return .None }
+    units.truncate(bytes.to_u64() / 2 - 1)
+    .Some(std.utf16.utf16_to_utf8_lossy(units))
+}
+
+pub fn set_autostart(app: str, on: bool) needs { Sys, Kernel } fails { tinydictate.platform.PlatformError } {
+    set_run_value(RUN_KEY, app, if on { .Some(run_command(exe_path())) } else { .None })?
+    let _ = Sys.reg_delete_value(HKCU, wide(APPROVED_KEY), wide(app))
+}
+
+/// Whether this exe is set to launch at login. `Shell` has no question for it; the menu's check
+/// mark can ask here.
+pub fn launches_at_login(app: str) -> bool needs { Sys, Kernel } {
+    if run_value(RUN_KEY, app) is .Some(line) { line == run_command(exe_path()) } else { false }
+}
+
+/// The folder this program runs from, with `/` separators as `std.path` expects.
+pub fn exe_dir() -> str needs { Kernel } { folder_of(exe_path()) }
+
+pub fn folder_of(path: str) -> str { std.path.parent(path.replace("\\", "/")) ?? "." }

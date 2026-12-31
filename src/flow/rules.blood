@@ -1,0 +1,111 @@
+/// What happens to recognised text before it is typed. Plain data and pure functions: the dictation loop
+/// must never wait for the database. Whoever changes the tables behind it calls `Flow.reload_rules`.
+///
+/// recognised > replacements, snippets and the user's spellings > cleanup > style. Finished text takes part in none of the later
+/// steps: each match becomes a slot, one private character, until the end.
+namespace tinydictate.flow
+
+/// What the focused program is for; it chooses the writing style.
+@derive(Copy, Eq, Show)
+pub enum AppKind { Personal, Work, Email, Prompt, Document, Other }
+
+@derive(Copy, Eq, Show)
+pub enum WritingStyle {
+    Off
+    /// Capitals and a full stop at the end.
+    Formal
+    /// Capitals, no full stop at the end.
+    Casual
+    /// No capitals at the start of sentences, no full stop at the end.
+    VeryCasual
+}
+
+/// Anything unknown, and "", is `Off`.
+pub fn style_from_name(name: str) -> WritingStyle {
+    match name { "formal" => .Formal, "casual" => .Casual, "very_casual" => .VeryCasual, _ => .Off }
+}
+
+pub struct Pair { from: str, to: str }
+
+/// A dictionary entry without a replacement: a spelling for the recogniser to prefer.
+pub struct Term { text: str, added_s: i64 }
+
+pub struct Rules {
+    /// Grows with every reload, so that others can tell whether their copy is old.
+    rev: u64 = 0
+    replacements: Vec<Pair> = []
+    snippets: Vec<Pair> = []
+    terms: Vec<Term> = []
+    cleanup: bool = false
+    personal: WritingStyle = WritingStyle.Off
+    work: WritingStyle = WritingStyle.Off
+    email: WritingStyle = WritingStyle.Off
+    other: WritingStyle = WritingStyle.Off
+}
+
+@derive(sql.Row)
+priv struct PairRow { phrase: str, body: str }
+
+@derive(sql.Row)
+priv struct TermRow { phrase: str, created_ms: i64 }
+
+pub fn Rules.load() -> Rules needs { sql.Db } fails { sql.Error } {
+    let r = Rules { rev: 1 }
+    for row in sql"SELECT phrase, replacement AS body FROM dictionary WHERE replacement IS NOT NULL".query_as<PairRow>()? {
+        r.replacements.push(Pair { from: row.phrase.clone(), to: row.body.clone() })
+    }
+    for row in sql"SELECT phrase, body FROM snippets".query_as<PairRow>()? {
+        r.snippets.push(Pair { from: row.phrase.clone(), to: row.body.clone() })
+    }
+    for row in sql"SELECT phrase, created_ms FROM dictionary WHERE replacement IS NULL".query_as<TermRow>()? {
+        r.terms.push(Term { text: row.phrase.clone(), added_s: row.created_ms / 1000 })
+    }
+    r.cleanup = clean_mode()? != .Off
+    r.personal = style_from_name(setting("style.personal")?)
+    r.work = style_from_name(setting("style.work")?)
+    r.email = style_from_name(setting("style.email")?)
+    r.other = style_from_name(setting("style.other")?)
+    r
+}
+
+/// What the user says for something else to be typed: snippets first, then replacements.
+pub fn Rules.phrases(r: Rules) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in r.snippets { out.push(p.from.clone()) }
+    for p in r.replacements { out.push(p.from.clone()) }
+    out
+}
+
+pub fn Rules.style_for(r: Rules, kind: AppKind) -> WritingStyle {
+    match kind {
+        .Personal => r.personal,
+        .Work => r.work,
+        .Email => r.email,
+        .Prompt | .Document | .Other => r.other,
+    }
+}
+
+/// `apply_in` for English, Russian and Ukrainian.
+pub fn Rules.apply(r: Rules, heard: str, kind: AppKind) -> str { r.apply_in(heard, kind, "") }
+
+/// The text to type for `heard`, spoken in `lang`. Without a matching rule it comes back byte for byte.
+pub fn Rules.apply_in(r: Rules, heard: str, kind: AppKind, lang: str) -> str {
+    if has_slot(heard) { return heard.clone() }
+    let s = substitute(heard, r.replacements, r.snippets, r.terms, lang)
+    if r.cleanup { tidy(mut s) }
+    restyle(mut s, r.style_for(kind), r.terms)
+    filled(s)
+}
+
+/// `heard` after the cleanup alone, for a model to go on from.
+pub fn Rules.tidied(r: Rules, heard: str, lang: str) -> str {
+    if !r.cleanup || has_slot(heard) { return heard.clone() }
+    let d = Draft { text: heard.clone(), slots: [], lang: lang.clone() }
+    tidy(mut d)
+    d.text.clone()
+}
+
+/// `text` as dictated in `style`, for the previews on the Style page.
+pub fn in_style(text: str, style: WritingStyle) -> str {
+    Rules { other: style }.apply(text, .Other)
+}

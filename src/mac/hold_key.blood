@@ -1,0 +1,185 @@
+/// Turns raw key events into talk-key events. Pure, so it is tested on every system.
+///
+/// macOS reports modifier keys as "flags changed" events with a key code and the new flags. The flags
+/// hold a general bit (some Option key is down) and, on real keyboards, one bit per side.
+namespace tinydictate.mac
+
+/// Kinds as in native/td_mac.h.
+pub const RAW_FLAGS: u32 = 1
+pub const RAW_KEY_DOWN: u32 = 2
+pub const RAW_KEY_UP: u32 = 3
+pub const RAW_MOUSE: u32 = 4
+/// Events were missed: the system paused the listener, or a menu or dialog was open.
+pub const RAW_LOST: u32 = 5
+
+@derive(Copy)
+pub struct RawKey { kind: u32, code: u32, flags: u64 }
+
+priv const CAPS_LOCK: u64 = 0x10000
+priv const SHIFT: u64 = 0x20000
+priv const CONTROL: u64 = 0x40000
+priv const OPTION: u64 = 0x80000
+priv const COMMAND: u64 = 0x100000
+priv const LEFT_CONTROL: u64 = 0x1
+priv const RIGHT_CONTROL: u64 = 0x2000
+priv const LEFT_OPTION: u64 = 0x20
+priv const RIGHT_OPTION: u64 = 0x40
+
+/// Set in the flags of an event another program posted, such as remote control (native/hotkey.m).
+pub const POSTED: u64 = 0x8000_0000_0000_0000
+
+@derive(Copy)
+pub struct HoldKey {
+    talk: tinydictate.platform.TalkKey
+    /// A press was reported and its end was not.
+    held: bool = false
+    /// The key is physically down, reported or not.
+    down: bool = false
+    /// The keyboard state itself has confirmed the key during this hold (see `check`).
+    confirmed: bool = false
+    /// The halves of the pair that posted events have pressed, as side bits; see `follow`.
+    posted: u64 = 0
+}
+
+@derive(Copy)
+pub struct Step { next: HoldKey, event: Option<tinydictate.platform.KeyEvent> = .None }
+
+/// Left Control; stands for the pair where one code is wanted. Its events all come as flags.
+priv const LEFT_CONTROL_KEY: u32 = 59
+/// No key has this code.
+priv const NO_KEY: u32 = 0xFFFF
+
+/// The keys that make up the talk key: one of each inner list must be down.
+pub fn key_groups(talk: tinydictate.platform.TalkKey) -> Vec<Vec<u32>> {
+    if talk is .CtrlOpt { [[59, 62], [58, 61]] } else { [[key_code(talk)]] }
+}
+
+priv fn is_part(talk: tinydictate.platform.TalkKey, code: u32) -> bool {
+    for group in key_groups(talk) { for key in group { if key == code { return true } } }
+    false
+}
+
+/// The virtual key code (Carbon's kVK_* values).
+pub fn key_code(talk: tinydictate.platform.TalkKey) -> u32 {
+    match talk {
+        .RightCtrl => 62
+        .RightAlt => 61
+        .LeftAlt => 58
+        .F9 => 101
+        .CapsLock => 57
+        .CtrlOpt => LEFT_CONTROL_KEY
+        .CtrlWin => NO_KEY
+    }
+}
+
+/// Modifiers that make a press part of a shortcut.
+priv fn other_modifiers(talk: tinydictate.platform.TalkKey) -> u64 {
+    match talk {
+        .RightCtrl => SHIFT | OPTION | COMMAND | LEFT_CONTROL
+        .RightAlt => SHIFT | CONTROL | COMMAND | LEFT_OPTION
+        .LeftAlt => SHIFT | CONTROL | COMMAND | RIGHT_OPTION
+        .CtrlOpt => SHIFT | COMMAND
+        .F9 | .CapsLock | .CtrlWin => SHIFT | CONTROL | OPTION | COMMAND
+    }
+}
+
+/// `own` decides when the event tells left from right; otherwise the general bit has to do.
+priv fn side_down(flags: u64, own: u64, other: u64, general: u64) -> bool {
+    if (flags & (own | other)) != 0 { (flags & own) != 0 } else { (flags & general) != 0 }
+}
+
+/// Caps Lock reports its lock, not the finger: one press starts and the next one stops.
+priv fn modifier_down(talk: tinydictate.platform.TalkKey, flags: u64) -> bool {
+    match talk {
+        .RightCtrl => side_down(flags, RIGHT_CONTROL, LEFT_CONTROL, CONTROL)
+        .RightAlt => side_down(flags, RIGHT_OPTION, LEFT_OPTION, OPTION)
+        .LeftAlt => side_down(flags, LEFT_OPTION, RIGHT_OPTION, OPTION)
+        .CapsLock => (flags & CAPS_LOCK) != 0
+        .CtrlOpt => (flags & CONTROL) != 0 && (flags & OPTION) != 0
+        .F9 | .CtrlWin => false
+    }
+}
+
+/// The side bit of a modifier in the pair, that of its twin, and the general bit.
+priv fn pair_bits(code: u32) -> Option<(u64, u64, u64)> {
+    match code {
+        59 => .Some((LEFT_CONTROL, RIGHT_CONTROL, CONTROL))
+        62 => .Some((RIGHT_CONTROL, LEFT_CONTROL, CONTROL))
+        58 => .Some((LEFT_OPTION, RIGHT_OPTION, OPTION))
+        61 => .Some((RIGHT_OPTION, LEFT_OPTION, OPTION))
+        _ => .None
+    }
+}
+
+/// Remote control posts Control and Option as two events. The second may carry only its own flag, when it was
+/// made before macOS had counted the first. So for posted events the halves are remembered by their key codes.
+/// A real keyboard's flags are always whole, and any other key ends the memory: nothing can stay down for long.
+priv fn HoldKey.follow(s: HoldKey, raw: RawKey) -> HoldKey {
+    if !(s.talk is .CtrlOpt) || raw.kind == RAW_MOUSE { return s }
+    if raw.kind != RAW_FLAGS || (raw.flags & POSTED) == 0 { return HoldKey { posted: 0, ..s } }
+    let .Some((own, other, general)) = pair_bits(raw.code) else { return s }
+    HoldKey { posted: if side_down(raw.flags, own, other, general) { s.posted | own } else { s.posted & ~own }, ..s }
+}
+
+/// The general flags of what `follow` remembers.
+priv fn HoldKey.remembered(s: HoldKey) -> u64 {
+    let control: u64 = if (s.posted & (LEFT_CONTROL | RIGHT_CONTROL)) != 0 { CONTROL } else { 0 }
+    let option: u64 = if (s.posted & (LEFT_OPTION | RIGHT_OPTION)) != 0 { OPTION } else { 0 }
+    control | option
+}
+
+pub fn HoldKey.step(before: HoldKey, raw: RawKey) -> Step {
+    let s = before.follow(raw)
+    let clean = (raw.flags & other_modifiers(s.talk)) == 0
+    let is_talk = is_part(s.talk, raw.code)
+    let is_f9 = s.talk is .F9
+    if raw.kind == RAW_FLAGS {
+        if is_f9 { return if clean { Step { next: s } } else { interrupt(s) } }
+        let down = modifier_down(s.talk, raw.flags | s.remembered())
+        let next = HoldKey { down, ..s }
+        if s.held && !down { return release(next) }
+        if !clean { return interrupt(next) }
+        if is_talk && down && !s.down { return press(next) }
+        return Step { next }
+    }
+    if raw.kind == RAW_KEY_DOWN && is_f9 && is_talk {
+        if s.down { return Step { next: s } }
+        let next = HoldKey { down: true, ..s }
+        return if clean { press(next) } else { typed(next) }
+    }
+    if raw.kind == RAW_KEY_UP {
+        if !is_talk { return Step { next: s } }
+        let next = HoldKey { down: false, ..s }
+        return if s.held { release(next) } else { Step { next } }
+    }
+    if raw.kind == RAW_LOST { return typed(HoldKey { down: false, ..s }) }
+    typed(s)
+}
+
+/// The release can be missed, for example when a password field blocks listeners. Ask the keyboard
+/// itself, but believe "up" only after it has said "down" in this hold, so a keyboard whose state
+/// cannot be read never cuts a dictation short.
+pub fn HoldKey.check(s: HoldKey, down: bool) -> Step {
+    if !s.held || s.talk is .CapsLock { return Step { next: s } }
+    if down { return Step { next: HoldKey { confirmed: true, ..s } } }
+    if s.confirmed { release(HoldKey { down: false, ..s }) } else { Step { next: s } }
+}
+
+priv fn press(s: HoldKey) -> Step {
+    Step { next: HoldKey { held: true, confirmed: false, ..s }, event: .Some(.Pressed) }
+}
+
+priv fn release(s: HoldKey) -> Step {
+    Step { next: HoldKey { held: false, ..s }, event: .Some(.Released) }
+}
+
+/// Ends a hold; nothing to report without one.
+priv fn interrupt(s: HoldKey) -> Step {
+    if s.held { typed(s) } else { Step { next: s } }
+}
+
+/// A key or click that is not the talk key.
+priv fn typed(s: HoldKey) -> Step {
+    let event: tinydictate.platform.KeyEvent = if s.held { .Interrupted } else { .UserInput }
+    Step { next: HoldKey { held: false, ..s }, event: .Some(event) }
+}

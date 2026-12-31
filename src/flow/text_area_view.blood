@@ -1,0 +1,253 @@
+/// Wrapping, drawing and pointer handling for `Area`. Only the lines in sight become nodes, so length costs little.
+namespace tinydictate.flow
+
+/// How wide each letter is.
+pub struct Widths { ascii: [f32; 128] = [0.0; 128], others: Map<u32, f32> = Map.new() }
+
+/// Bytes `from..to` of the text. `soft` when the line ends for lack of room and not at a line break.
+@derive(Copy)
+pub struct Wrapped { from: u64, to: u64, soft: bool }
+
+pub struct AreaLook { font: ui.Font, line: f32, width: f32, height: f32, hint: str, label: str }
+
+pub fn Widths.of(w: Widths, c: u32) -> f32 {
+    if c < 128 { w.ascii[c.to_u64()] } else { w.others.lookup(c) ?? 0.0 }
+}
+
+priv fn measure(mut v: ui.View<Msg>, text: str, f: ui.Font) -> Widths {
+    let w = Widths {}
+    for c in text.chars() {
+        let code: u32 = c
+        if code == '\n' { continue }
+        if code < 128 {
+            if w.ascii[code.to_u64()] == 0.0 { w.ascii[code.to_u64()] = v.measure_text(std.text.from_scalar(code), f) }
+        } else if !w.others.contains(code) {
+            w.others.insert(code, v.measure_text(std.text.from_scalar(code), f))
+        }
+    }
+    w
+}
+
+pub fn wrap(text: str, width: f32, w: Widths) -> Vec<Wrapped> {
+    let out: Vec<Wrapped> = []
+    let from: u64 = 0
+    let x: f32 = 0.0
+    // After the last space on this line, and how wide the line was there.
+    let gap: u64 = 0
+    let gap_x: f32 = 0.0
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let c: u32 = d.c
+        let next = at + d.len
+        if c == '\n' {
+            out.push(Wrapped { from, to: at, soft: false })
+            from = next
+            x = 0.0
+            gap = next
+            gap_x = 0.0
+        } else {
+            let wide = w.of(c)
+            if c != ' ' && x + wide > width && at > from {
+                let cut = if gap > from { gap } else { at }
+                out.push(Wrapped { from, to: cut, soft: true })
+                x = if gap > from { x - gap_x } else { 0.0 }
+                from = cut
+                gap = cut
+                gap_x = 0.0
+            }
+            x += wide
+            if c == ' ' {
+                gap = next
+                gap_x = x
+            }
+        }
+        at = next
+    }
+    out.push(Wrapped { from, to: text.len(), soft: false })
+    out
+}
+
+/// The line that holds offset `at`. Where a line wraps, that is the lower one.
+pub fn line_at(lines: [Wrapped], at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = lines.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if lines[mid].from <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The offset nearest to `x` on a line.
+pub fn offset_at(text: str, line: Wrapped, w: Widths, x: f32) -> u64 {
+    let at = line.from
+    let left: f32 = 0.0
+    while at < line.to {
+        let d = std.text.decode_char(text, at)
+        let wide = w.of(d.c)
+        let next = at + d.len
+        if x < left + wide / 2.0 { return at }
+        if line.soft && next == line.to { return at }
+        left += wide
+        at = next
+    }
+    line.to
+}
+
+pub fn scroll_for(stored: f32, lines: u64, caret_line: u64, line_h: f32, height: f32, follow: bool) -> f32 {
+    let most = std.num.max(lines.to_f32() * line_h - height, 0.0)
+    let top = caret_line.to_f32() * line_h
+    let y = if !follow { stored } else { std.num.min(std.num.max(stored, top + line_h - height), top) }
+    std.num.clamp(y, 0.0, most)
+}
+
+/// What the pointer and keys mean depends on the wrapped lines.
+struct AreaMap { lines: Vec<Wrapped>, widths: Widths, line_h: f32, height: f32, scroll: f32, caret_line: u64 }
+
+pub fn text_area(mut v: ui.View<Msg>, p: Palette, key: str, a: Area, look: AreaLook, send: |move AreaInput| -> Msg) {
+    let f = look.font
+    let widths = measure(mut v, a.text, f)
+    let lines = wrap(a.text, look.width, widths)
+    let caret_line = line_at(lines, a.caret)
+    let scroll = scroll_for(a.scroll, lines.len(), caret_line, look.line, look.height, a.follow)
+    let map = AreaMap { lines: move lines, widths: move widths, line_h: look.line, height: look.height, scroll, caret_line }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col(key, ui.Box { w: .Fixed(look.width), h: .Fixed(look.height), style: clip }) { mut v =>
+        if a.text.is_empty() && a.composing.is_empty() { hint(mut v, p, a, look) } else { draw_area_lines(mut v, p, a, look, map) }
+    }
+    v.describe_label(look.label)
+    if ui.engine.mark_input_last(mut v, ui.InputMask.all()) {
+        if ui.engine.take_input_event(mut v, ui.InputMask.all()) is .Some(ev) {
+            let reply: ui.Reply<Msg> = match move meaning(a, map, ev) {
+                .Send(event) => .Send(send(AreaInput { event: move event.event, scroll: event.scroll })),
+                .Take => .Take,
+                .Pass => .Pass,
+            }
+            ui.engine.record_input_reply(mut v, move reply)
+        }
+    }
+}
+
+priv fn hint(mut v: ui.View<Msg>, p: Palette, a: Area, look: AreaLook) {
+    v.stack("hint", ui.Box { h: .Fixed(look.line) }) { mut v =>
+        let st = v.style(ui.Style { font: look.font, color: .Some(p.faint) })
+        v.text_box("text", look.hint, .Fill, .Fixed(look.line), st)
+        if a.focused { caret(mut v, p, 0.0, look.line) }
+    }
+}
+
+priv fn draw_area_lines(mut v: ui.View<Msg>, p: Palette, a: Area, look: AreaLook, map: AreaMap) {
+    let first = (map.scroll / look.line).to_u64()
+    let end = std.num.min(map.lines.len(), first + (look.height / look.line).to_u64() + 2)
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * look.line - map.scroll, sticky: .None, count: map.lines.len() }
+    v.list("lines", ui.Box { h: .Fill }, at) { mut v =>
+        for i in first..end {
+            v.stack_ix(i, ui.Box { h: .Fixed(look.line) }) { mut v => draw_line(mut v, p, a, look, map.lines[i], i == map.caret_line) }
+        }
+    }
+}
+
+priv fn draw_line(mut v: ui.View<Msg>, p: Palette, a: Area, look: AreaLook, line: Wrapped, has_caret: bool) {
+    let from = std.num.clamp(a.start(), line.from, line.to)
+    let to = std.num.clamp(a.end(), line.from, line.to)
+    let open_end = a.end() > line.to && a.start() <= line.to
+    if from < to || (open_end && a.start() < a.end()) {
+        let x = v.measure_text(a.text[line.from..from], look.font)
+        let wide = v.measure_text(a.text[line.from..to], look.font) - x + if open_end { 5.0 } else { 0.0 }
+        let st = v.style(ui.Style { bg: .Some(p.accent.with_alpha(0.22)) })
+        v.row("selected", ui.Box { pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.rect("fill", ui.Box { w: .Fixed(wide), h: .Fixed(look.line), style: st })
+        }
+    }
+    let shown = a.text[line.from..line.to].clone()
+    if has_caret && !a.composing.is_empty() {
+        shown = "${a.text[line.from..a.caret]}${a.composing}${a.text[a.caret..line.to]}"
+    }
+    let st = v.style(ui.Style { font: look.font, color: .Some(p.text) })
+    if !shown.is_empty() { v.text_box("text", shown, .Fixed(look.width + 40.0), .Fixed(look.line), st) }
+    if has_caret && a.focused {
+        let before = "${a.text[line.from..a.caret]}${a.composing}"
+        let x = v.measure_text(before, look.font)
+        caret(mut v, p, x, look.line)
+    }
+}
+
+priv fn caret(mut v: ui.View<Msg>, p: Palette, x: f32, line: f32) {
+    let st = v.style(ui.Style { bg: .Some(p.accent) })
+    v.row("caret", ui.Box { pad: ui.Insets { left: x, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fixed(line - 4.0), style: st })
+    }
+}
+
+enum Meaning { Send(AreaInput), Take, Pass }
+
+priv fn meaning(a: Area, map: AreaMap, ev: ui.InputEvent) -> Meaning {
+    let hit = map.offset(a.text, ev.x, ev.y)
+    let event: Option<AreaEvent> = match ev.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            if clicks == 2 {
+                let (from, to) = ui.edit_run(a.text, 0, a.text.len(), hit)
+                .Some(.Select { from, to })
+            } else if clicks >= 3 {
+                let (from, to) = paragraph_at(a.text, hit)
+                .Some(.Select { from, to })
+            } else { .Some(.Press { at: hit, extend: ev.mods.shift }) }
+        }
+        .Move => if a.is_dragging() && hit != a.caret { .Some(.Place { at: hit, extend: true }) } else { .None },
+        .Up { .. } | .Cancel => .Some(.Let),
+        .Wheel { dy, .. } => return map.wheel(dy),
+        .Key { key, .. } => map.key(a, key, ev.mods),
+        .Text { text } => .Some(.Type(text.clone())),
+        .Composing { text, .. } => .Some(.Compose(text.clone())),
+        .Focus => .Some(.Focus(true)),
+        .Blur => .Some(.Focus(false)),
+        _ => .None,
+    }
+    match move event { .Some(e) => .Send(AreaInput { event: move e, scroll: map.scroll }), .None => .Pass }
+}
+
+priv fn AreaMap.offset(m: AreaMap, text: str, x: f32, y: f32) -> u64 {
+    let row = std.num.max((y + m.scroll) / m.line_h, 0.0).to_u64()
+    offset_at(text, m.lines[std.num.min(row, m.lines.len() - 1)], m.widths, x)
+}
+
+/// At either end the page around the text scrolls on.
+priv fn AreaMap.wheel(m: AreaMap, dy: f32) -> Meaning {
+    let most = std.num.max(m.lines.len().to_f32() * m.line_h - m.height, 0.0)
+    let to = std.num.clamp(m.scroll + dy, 0.0, most)
+    if to == m.scroll { .Pass } else { .Send(AreaInput { event: .Scroll, scroll: to }) }
+}
+
+priv fn AreaMap.key(m: AreaMap, a: Area, key: ui.KeyIn, mods: ui.Mods) -> Option<AreaEvent> {
+    let line = m.lines[m.caret_line]
+    let page = std.num.max((m.height / m.line_h).to_i64() - 1, 1)
+    match key {
+        .Up => return .Some(.Place { at: m.beside(a, if mods.cmd { -1_000_000 } else { -1 }), extend: mods.shift }),
+        .Down => return .Some(.Place { at: m.beside(a, if mods.cmd { 1_000_000 } else { 1 }), extend: mods.shift }),
+        .PageUp => return .Some(.Place { at: m.beside(a, -page), extend: mods.shift }),
+        .PageDown => return .Some(.Place { at: m.beside(a, page), extend: mods.shift }),
+        .Enter => return if mods.cmd { .None } else { .Some(.Type("\n")) },
+        .Space => if !mods.cmd && !mods.ctrl { return .Some(.Type(" ")) },
+        _ => {}
+    }
+    match ui.edit_key(key, mods) {
+        .Pass => .None,
+        .Move { unit, right, extend } if unit is .Line => {
+            let end = if line.soft && line.to > line.from { line.to - 1 } else { line.to }
+            .Some(.Place { at: if right { end } else { line.from }, extend })
+        }
+        edit => .Some(.Key(edit)),
+    }
+}
+
+/// The offset `rows` lines below the caret, at the same distance from the left.
+priv fn AreaMap.beside(m: AreaMap, a: Area, rows: i64) -> u64 {
+    let to = m.caret_line.to_i64() + rows
+    if to < 0 { return 0 }
+    if to >= m.lines.len().to_i64() { return a.text.len() }
+    let x: f32 = 0.0
+    for c in a.text[m.lines[m.caret_line].from..a.caret].chars() { x += m.widths.of(c) }
+    offset_at(a.text, m.lines[to.to_u64()], m.widths, x)
+}

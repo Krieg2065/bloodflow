@@ -1,0 +1,73 @@
+/// Colours and type of the window. Pages take every colour and font from here.
+namespace tinydictate.flow
+
+@derive(Copy)
+pub struct Palette {
+    dark: bool
+    /// Behind the sidebar.
+    ground: ui.Color
+    /// The page itself.
+    sheet: ui.Color
+    /// Boxes on the page, and boxes that recede.
+    card: ui.Color
+    well: ui.Color
+    line: ui.Color
+    /// The selected sidebar row and quiet buttons.
+    quiet: ui.Color
+    text: ui.Color
+    soft: ui.Color
+    faint: ui.Color
+    /// Filled buttons and what is written on them.
+    ink: ui.Color
+    on_ink: ui.Color
+    /// Blood red: the brand, the talk key, selection.
+    accent: ui.Color
+    on_accent: ui.Color
+    accent_wash: ui.Color
+    danger: ui.Color
+    good: ui.Color
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn Palette.of(dark: bool) -> Palette { if dark { night() } else { day() } }
+
+priv fn day() -> Palette {
+    Palette {
+        dark: false, ground: rgb(0xF6F3EF), sheet: rgb(0xFDFCFB), card: rgb(0xFFFFFF), well: rgb(0xF5F2EE),
+        line: rgb(0xE9E4DE), quiet: rgb(0xEBE6DF), text: rgb(0x1C1917), soft: rgb(0x6A635D), faint: rgb(0x8A827B),
+        ink: rgb(0x1C1917), on_ink: rgb(0xFFFFFF), accent: rgb(0xB3262E), on_accent: rgb(0xFFFFFF),
+        accent_wash: rgb(0xFBEAEA), danger: rgb(0xB42318), good: rgb(0x2B7A5B),
+    }
+}
+
+priv fn night() -> Palette {
+    Palette {
+        dark: true, ground: rgb(0x141211), sheet: rgb(0x1C1917), card: rgb(0x24201E), well: rgb(0x211D1B),
+        line: rgb(0x35302C), quiet: rgb(0x2E2926), text: rgb(0xF4F0EC), soft: rgb(0xB3AAA2), faint: rgb(0x8F867F),
+        ink: rgb(0xF4F0EC), on_ink: rgb(0x1C1917), accent: rgb(0xE5555C), on_accent: rgb(0x1C1917),
+        accent_wash: rgb(0x3A2022), danger: rgb(0xF2867E), good: rgb(0x79C7A5),
+    }
+}
+
+/// For `ui.kit` controls.
+pub fn Palette.kit(p: Palette) -> ui.tokens.Theme { if p.dark { .Dark } else { .Light } }
+
+pub const FACE_TEXT: u8 = 16
+pub const FACE_MEDIUM: u8 = 17
+pub const FACE_STRONG: u8 = 18
+pub const FACE_SERIF: u8 = 19
+pub const FACE_SERIF_ITALIC: u8 = 20
+pub const FACE_ICON: u8 = 21
+
+/// The bundled fonts. `dir` ends without a slash.
+pub fn fonts(dir: str) -> ui.app.FontSet {
+    let set = ui.app.FontSet.new()
+    set.add(FACE_TEXT, "$dir/Figtree-wght.ttf", ui.FACE_REGULAR)
+    set.add(FACE_MEDIUM, "$dir/Figtree-wght.ttf", ui.FACE_MEDIUM)
+    set.add(FACE_STRONG, "$dir/Figtree-wght.ttf", ui.FACE_SEMIBOLD)
+    set.add(FACE_SERIF, "$dir/EBGaramond-wght.ttf", ui.FACE_REGULAR)
+    set.add(FACE_SERIF_ITALIC, "$dir/EBGaramond-Italic.ttf", ui.FACE_REGULAR)
+    set.add(FACE_ICON, "$dir/lucide.ttf", ui.FACE_REGULAR)
+    set
+}

@@ -1,0 +1,44 @@
+/// Which languages the user speaks: the ticked ones, the one in use, and whether it is found out by listening.
+namespace tinydictate.core
+
+priv fn is_in(list: [str], code: str) -> bool {
+    for c in list { if c == code { return true } }
+    false
+}
+
+/// Ticks a language or takes the tick away. The last tick stays. With the second one, listening for the language
+/// begins; afterwards that is the user's own choice.
+pub fn Settings.tick(mut s: Settings, code: str, on: bool) {
+    if is_in(s.languages, code) == on { return }
+    if on {
+        s.languages.push(code.clone())
+        if s.languages.len() == 2 { s.detect = true }
+        return
+    }
+    if s.languages.len() < 2 { return }
+    let left: Vec<str> = []
+    for c in s.languages { if c != code { left.push(c.clone()) } }
+    s.languages = left
+    if s.language == code { s.language = s.languages[0].clone() }
+    if s.languages.len() < 2 { s.detect = false }
+}
+
+/// Only this language from now on.
+pub fn Settings.speak(mut s: Settings, code: str) {
+    s.tick(code, true)
+    s.language = code.clone()
+    s.detect = false
+}
+
+/// Brings the choice in line with the languages that are here: after a pack was removed, or the file edited.
+pub fn Settings.tidy(mut s: Settings, installed: [str]) {
+    if installed.len() == 0 { return }
+    let left: Vec<str> = []
+    for c in s.languages { if is_in(installed, c) && !is_in(left, c) { left.push(c.clone()) } }
+    s.languages = left
+    if !is_in(installed, s.language) || (s.languages.len() > 0 && s.detect && !is_in(s.languages, s.language)) {
+        s.language = if s.languages.len() > 0 { s.languages[0].clone() } else { pick_language("", installed) }
+    }
+    if !is_in(s.languages, s.language) { s.languages.push(s.language.clone()) }
+    if s.languages.len() < 2 { s.detect = false }
+}

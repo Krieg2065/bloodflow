@@ -1,0 +1,88 @@
+/// A helper program in memory.
+namespace tinydictate.app
+
+@derive(Copy, Eq)
+pub enum FakeMood { Good, Silent, Crashing, Refusing }
+
+pub struct FakeCleanState {
+    mood: FakeMood = FakeMood.Good
+    /// Every line that was sent, to any helper.
+    lines: Vec<str> = []
+    started: u64 = 0
+    stopped: Vec<u64> = []
+    ended: Vec<u64> = []
+    waiting: Vec<(u64, str)> = []
+    /// What the model says to any text; "" for the wanted sentence of the built-in check.
+    answer: str = ""
+}
+
+pub service FakeClean {
+    fn view_state() -> FakeCleanState
+    fn set_state(state: FakeCleanState)
+}
+
+pub layer FakeCleanLive: FakeClean {
+    let state: std.sync.Shared<std.sync.Mutex<FakeCleanState>> = std.sync.Shared.new_mutex<FakeCleanState>(FakeCleanState {})
+    fn view_state() -> FakeCleanState { std.sync.Shared.with_mutex<FakeCleanState, FakeCleanState>(state, { mut s => s.clone() }) }
+    fn set_state(next: FakeCleanState) { std.sync.Shared.with_mutex<FakeCleanState, ()>(state, { mut s => { s = next.clone() } }) }
+}
+
+priv fn reply_to(s: FakeCleanState, line: str) -> str {
+    let v = (try std.json.Value.parse(line)).ok() ?? std.json.Value.Null
+    match tinydictate.clean.text_of(v, "do") {
+        "serve" => return if s.mood == .Refusing { "{\"failed\":\"kind\"}" } else { "{\"ready\":true,\"ms\":5}" }
+        "prepare" => {
+            if s.mood == .Refusing { return "{\"failed\":\"digest\"}" }
+            let digest = tinydictate.clean.text_of(v, "sha256")
+            return "{\"done\":true,\"sha256\":\"${if digest == "" { "00ff" } else { digest }}\",\"bytes\":77}"
+        }
+        _ => {}
+    }
+    let id = tinydictate.clean.number_at(v, "id")
+    if id == 0 { return "" }
+    "{\"id\":$id,\"text\":${std.json.encode(s.answer)},\"ended\":true,\"ms\":5}"
+}
+
+pub layer FakeHelper: tinydictate.platform.Helper needs { FakeClean } {
+    fn start(_program: str) -> u64 {
+        let s = FakeClean.view_state()
+        s.started += 1
+        FakeClean.set_state(s)
+        s.started
+    }
+    fn send(id: u64, line: str) -> bool {
+        let s = FakeClean.view_state()
+        if s.ended.contains(id) || s.stopped.contains(id) { return false }
+        s.lines.push(line.clone())
+        if s.mood == .Crashing { s.ended.push(id) } else if s.mood != .Silent {
+            let reply = reply_to(s, line)
+            if reply != "" { s.waiting.push((id, reply)) }
+        }
+        FakeClean.set_state(s)
+        true
+    }
+    fn read(id: u64) -> Option<str> {
+        let s = FakeClean.view_state()
+        for i in 0..s.waiting.len() {
+            let (to, line) = s.waiting[i]
+            if to != id { continue }
+            let next = line.clone()
+            let _ = (try s.waiting.remove(i)).ok()
+            FakeClean.set_state(s)
+            return .Some(next)
+        }
+        .None
+    }
+    fn is_running(id: u64) -> bool {
+        let s = FakeClean.view_state()
+        !s.ended.contains(id) && !s.stopped.contains(id)
+    }
+    fn stop(id: u64) {
+        let s = FakeClean.view_state()
+        s.stopped.push(id)
+        FakeClean.set_state(s)
+    }
+    fn memory() -> u64 { 17_179_869_184 }
+}
+
+pub layer DesktopClean = { FakeCleanLive, FakeHelper }

@@ -1,0 +1,9 @@
+namespace tinydictate.mac
+
+test "native shell events map to platform events" {
+    assert shell_event(1, 7) is .Some(.Menu(7))
+    assert shell_event(2, 0) is .Some(.MenuOpening)
+    assert shell_event(3, 0) is .Some(.Quit)
+    assert shell_event(4, 0) is .Some(.Reopen)
+    assert shell_event(9, 0) is .None
+}

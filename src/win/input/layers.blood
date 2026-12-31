@@ -1,0 +1,7 @@
+namespace tinydictate.win.input
+
+/// Everything `main` provides to get `Hotkey`, `Mic` and `Typer` on Windows.
+pub layer WinInput = {
+    Kernel, HookSys, HookProcs, FocusSys, SecureSys, ClipSys, WaveSys, RegSys, OpeningProcs, WinHotkey, WinMic, WinTyper,
+    ClipMore, ChordSys, WinClip, WinChords, SoundProcs, WinSound
+}

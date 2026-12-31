@@ -1,0 +1,92 @@
+/// The release data, `release.json`. Outside it is only a text and its signature, so nothing in it is looked at before
+/// the signature was checked. The website reads the same file.
+namespace tinydictate.update
+
+pub const MAX_FEED_BYTES: u64 = 65_536
+const MAX_UPDATE_BYTES: u64 = 1_000_000_000
+const FORMAT: i64 = 1
+/// A P-256 signature: r and s, 32 bytes each.
+const SIGNATURE_BYTES: u64 = 64
+
+/// A newer version for this computer.
+pub struct Offer {
+    version: str
+    url: str
+    bytes: u64
+    sha256: str
+    /// The release says that it is signed for macOS with another certificate than before.
+    new_signer: bool = false
+}
+
+pub enum Answer {
+    Newest
+    Offer(Offer)
+    /// There is one, but not for this version of the system; what it needs.
+    TooNew { version: str, needs: str }
+    /// Not to be believed, and why.
+    Refused(str)
+}
+
+/// This computer and this program.
+pub struct Here { version: str, platform: str, system: str }
+
+/// `signed(text, signature)` says whether the signature is good for the text.
+pub fn read_feed(body: str, here: Here, signed: |str, [u8]| -> bool) -> Answer {
+    let .Some(outer) = parsed(body) else { return .Refused("The release data could not be read.") }
+    let text = text_in(outer, "signed")
+    let signature = (try std.enc.base64_decode_vec(std.bytes.of_str(text_in(outer, "signature")), .Standard)).ok() ?? []
+    if text == "" || signature.len() != SIGNATURE_BYTES || !signed(text, signature) {
+        return .Refused("The release data is not signed by BloodFlow, so it was ignored.")
+    }
+    let .Some(v) = parsed(text) else { return .Refused("The release data could not be read.") }
+    if int_in(v, "format") != FORMAT || text_in(v, "product") != "BloodFlow" { return .Refused("The release data is not for this program.") }
+    let .Some(all) = v.get_view("platforms") else { return .Newest }
+    for i in 0..all.len() {
+        if all.at_view(i) is .Some(one) && text_in(one, "platform") == here.platform { return offer_in(one, here) }
+    }
+    // Nothing is out for this system yet.
+    .Newest
+}
+
+priv fn offer_in(v: std.json.Value, here: Here) -> Answer {
+    let version = text_in(v, "version")
+    match compare(version, here.version) {
+        .None => return .Refused("The release data has no usable version.")
+        .Some(.Newer) => {}
+        // The same one, or an older one: never a way back.
+        .Some(_) => return .Newest
+    }
+    let needs = text_in(v, "minimum")
+    if needs != "" && compare(here.system, needs) == .Some(.Older) { return .TooNew { version, needs } }
+    let .Some(file) = v.get_view("update") else { return .Refused("The release data has no file for this system.") }
+    let offer = Offer {
+        version, url: text_in(file, "url"), bytes: size_in(file, "bytes"), sha256: text_in(file, "sha256"),
+        new_signer: v.get_view("signer_changes") is .Some(c) && (c.as_bool() ?? false),
+    }
+    if !may_load(offer.url) || !is_sha256(offer.sha256) || offer.bytes == 0 || offer.bytes > MAX_UPDATE_BYTES {
+        return .Refused("The release data names no usable file.")
+    }
+    .Offer(offer)
+}
+
+/// Only https. A test build, whose release data comes from this computer, may load the file from there too.
+priv fn may_load(url: str) -> bool {
+    tinydictate.platform.url_problem(url) == "" && (url.starts_with("https://") || !FEED.starts_with("https://"))
+}
+
+pub fn is_sha256(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for b in std.bytes.of_str(text) { if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false } }
+    true
+}
+
+priv fn parsed(text: str) -> Option<std.json.Value> {
+    let v = (try std.json.Value.parse(text)).ok()?
+    if v.is_object() { .Some(v) } else { .None }
+}
+
+priv fn text_in(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(t) { t.as_str() ?? "" } else { "" } }
+
+priv fn int_in(v: std.json.Value, key: str) -> i64 { if v.get_view(key) is .Some(n) { n.as_i64() ?? 0 } else { 0 } }
+
+priv fn size_in(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(n) { n.as_u64() ?? 0 } else { 0 } }

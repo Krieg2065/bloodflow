@@ -1,0 +1,52 @@
+namespace tinydictate.core
+
+test "partials replace each other and commits append" {
+    let t = Transcript.new("en")
+    assert t.apply(r#"[{"type":"partial","open":[{"text":"Hello"}],"tail":[{"text":"wor"}]}]"#)
+    assert t.text() == "Hello wor" && t.final_text() == ""
+    assert t.apply(r#"[{"type":"partial","open":[],"tail":[]}]"#)
+    assert t.text() == ""
+    assert t.apply(r#"[{"type":"commit","words":[{"text":"Hello,","start":0.5,"end":0.9},{"text":"world."}]},{"type":"eou","at":3.1,"p":0.93}]"#)
+    assert t.apply(r#"[{"type":"partial","open":[{"text":"How"}],"tail":[]}]"#)
+    assert t.text() == "Hello, world. How" && t.final_text() == "Hello, world."
+    assert t.apply(r#"[{"type":"commit","words":[{"text":"How?"}]}]"#)
+    assert t.text() == "Hello, world. How?"
+}
+
+test "replace wins over everything and honours joined line breaks" {
+    let t = Transcript.new("en")
+    assert t.apply(r#"[{"type":"commit","words":[{"text":"a"}]},{"type":"replace","words":[{"text":"One."},{"text":"\n\n","join":true},{"text":"Two.","join":true}]}]"#)
+    assert t.text() == "One.\n\nTwo." && t.final_text() == "One.\n\nTwo."
+    assert t.apply(r#"[{"type":"replace","words":[]}]"#)
+    assert t.text() == "" && t.final_text() == ""
+}
+
+test "languages without spaces" {
+    let t = Transcript.new("ZH-Hans")
+    assert t.apply(r#"[{"type":"commit","words":[{"text":"你"},{"text":"好"}]},{"type":"commit","words":[{"text":"。"}]},{"type":"partial","open":[{"text":"再"}],"tail":[{"text":"见"}]}]"#)
+    assert t.text() == "你好。再见"
+    assert Transcript.new("é").text() == ""
+    assert writes_no_spaces("yue") && writes_no_spaces("ja-Hira") && writes_no_spaces("my") && !writes_no_spaces("ko") && !writes_no_spaces("mn")
+}
+
+test "malformed events change nothing" {
+    let t = Transcript.new("en")
+    assert t.apply(r#"[{"type":"commit","words":[{"text":"kept"}]}]"#)
+    assert !t.apply("[{") && !t.apply("{}") && !t.apply("nonsense")
+    assert t.apply("") && t.apply("[]")
+    assert t.apply(r#"[1, null, {"type":7}, {"type":"new"}, {"type":"commit"}, {"type":"commit","words":[{"text":""},{"text":5},3]}]"#)
+    assert t.text() == "kept"
+}
+
+test "recordings join pieces and trim" {
+    let pieces: Vec<str> = [r#"[{"text":"Hello"},{"text":"world."}]"#, "broken", r#"[{"text":""},{"text":"Bye.\n"}]"#]
+    assert recording_text(pieces, "en") == "Hello world. Bye."
+    assert recording_text(pieces, "ja") == "Helloworld.Bye."
+    assert recording_text([], "en") == ""
+}
+
+test "syllables of one Korean word stay together in recordings and meetings" {
+    let piece = r#"[{"text":"안","start":0.3,"end":0.4},{"text":"녕","join":true,"start":0.4,"end":0.5},{"text":"하","start":0.6,"end":0.7},{"text":"다.","join":true,"start":0.7,"end":0.8}]"#
+    assert recording_text([piece.clone()], "ko") == "안녕 하다."
+    assert meeting_lines([piece], .Me, 0, "ko")[0].text == "안녕 하다."
+}

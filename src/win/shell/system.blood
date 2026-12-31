@@ -1,0 +1,4 @@
+namespace tinydictate.win.shell
+
+/// `Dialogs`, `Vault` and `Web` on Windows. Provide it next to `Os`.
+pub layer WinSystem = { FileSys, HttpSys, DiskSys, HelperSys, UpdateSys, WinDialogs, WinVault, WinWeb, WinDownloads, WinHelper, WinUpdater }

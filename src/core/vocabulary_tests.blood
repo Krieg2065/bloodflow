@@ -1,0 +1,88 @@
+namespace tinydictate.core
+
+const DAY: i64 = 86_400
+
+priv fn refusal(input: str) -> Option<VocabularyError> {
+    let v = Vocabulary.new()
+    (try v.add(input, 0)).err()
+}
+
+test "terms are tidied and checked" {
+    let v = Vocabulary.new()
+    v.add("  Tiny \t Dictate\n", 0)?
+    assert v.list() == ["Tiny Dictate"]
+    assert refusal("") == .Some(.Invalid) && refusal(" \n ") == .Some(.Invalid)
+    assert refusal("--!") == .Some(.Invalid) && refusal("a\0b") == .Some(.Invalid)
+    assert refusal("a\u{200B}b") == .Some(.Invalid)
+    assert refusal("7") is .None && refusal("Київ") is .None
+}
+
+test "forty visible characters is the limit" {
+    let forty = ""
+    for _ in 0..40 { forty.push("e\u{301}") }
+    assert refusal(forty) is .None
+    assert refusal("${forty}x") == .Some(.Invalid)
+}
+
+test "add, edit and remove ignore case" {
+    let v = Vocabulary.new()
+    v.add("blood", 0)?
+    v.add("Blood", 1)?
+    assert v.list() == ["Blood"]
+    v.add("Київ", 2)?
+    assert (try v.edit("Blood", "КИЇВ", 3)).err() == .Some(.Duplicate)
+    assert (try v.edit("nope", "x", 3)).err() == .Some(.Unknown)
+    assert (try v.edit("Blood", "?", 3)).err() == .Some(.Invalid)
+    assert v.list() == ["Blood", "Київ"]
+    v.edit("BLOOD", "BLOOD", 3)?
+    v.edit("київ", "Kyiv", 3)?
+    assert v.list() == ["BLOOD", "Kyiv"]
+    assert v.remove("blood") && !v.remove("blood") && v.len() == 1
+}
+
+test "at most two thousand terms" {
+    let v = Vocabulary.new()
+    for i in 0..MAX_TERMS { v.add("term $i", 0)? }
+    assert (try v.add("one more", 0)).err() == .Some(.Full)
+    v.add("TERM 5", 0)?
+    v.edit("term 6", "one more", 0)?
+    assert v.len() == MAX_TERMS && v.hints("", 0).len() == MAX_HINTS
+}
+
+test "hints rank context, then distinctive spellings, then recency" {
+    let v = Vocabulary.new()
+    v.add("old", 0)?
+    v.add("new", DAY)?
+    v.add("GitHub", 0)?
+    v.add("Tiny Dictate", 0)?
+    v.add("paris", 0)?
+    let now = 2 * DAY
+    assert v.hints("", now) == ["GitHub", "Tiny Dictate", "new", "old", "paris"]
+    assert v.hints("Trip to (Paris), today", now)[0] == "paris"
+    assert v.hints("a tiny dictate window", now)[0] == "Tiny Dictate"
+    assert Vocabulary.new().hints("x", now).is_empty()
+}
+
+test "a vocabulary file of an earlier version is read" {
+    provide { std.sys.MemFs } {
+        assert Vocabulary.load("d").status == .Missing
+        std.sys.Fs.make_dir_all("d")?
+        std.sys.Fs.write("d/vocabulary.json", std.bytes.of_str("{\"terms\": [{\"text\":\"Quote \\\"x\\\"\",\"added\":7}, {\"text\":\"Київ\",\"added\":-3}]}"))?
+        let got = Vocabulary.load("d")
+        assert got.status == .Loaded && got.vocabulary.list() == ["Quote \"x\"", "Київ"]
+        assert got.vocabulary.terms[1].added == -3
+    }
+}
+
+test "damaged vocabulary files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("d")?
+        std.sys.Fs.write("d/vocabulary.json", std.bytes.of_str("{\"terms\": [{\"text\":\"ok\"}, 5, {\"text\":\"??\"}, {\"text\":\"OK\"}]}"))?
+        let partly = Vocabulary.load("d")
+        assert partly.vocabulary.list() == ["OK"] && partly.skipped == 2
+        std.sys.Fs.write("d/vocabulary.json", std.bytes.of_str("{\"terms\": ["))?
+        let got = Vocabulary.load("d")
+        assert got.status == .Corrupt && got.vocabulary.len() == 0
+        assert std.sys.Fs.exists("d/vocabulary.json.bad")?
+    }
+}

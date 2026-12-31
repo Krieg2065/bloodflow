@@ -1,0 +1,121 @@
+/// What the Notetaker page does with clicks and with news from the app.
+namespace tinydictate.flow
+
+const MIDDAY: i64 = 1_767_787_200_000
+
+test "a meeting is renamed, noted, moved, deleted and put back from its page" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow { now_ms: MIDDAY }
+        let cmds = ui.Cmds.new<Msg>()
+        let id = begin_meeting("Plan", MIDDAY - HOUR_MS, MEETING_RECORDED)?
+        add_line(id, 1_000, SPEAKER_ME, "Hello there")?
+        end_meeting(id, MIDDAY)?
+        s.on(.Open(.Notetaker), mut cmds)
+        assert s.notetaker.meetings.len() == 1 && s.notetaker.today == 1
+        s.on(.Notetaker(.Tab(.Folders)), mut cmds)
+        s.on(.Notetaker(.NameFolder("Team")), mut cmds)
+        s.on(.Notetaker(.AddFolder), mut cmds)
+        let folder = s.notetaker.folders[0].id
+        s.on(.Notetaker(.Open(id)), mut cmds)
+        s.on(.Notetaker(.Title("Plan B")), mut cmds)
+        s.on(.Notetaker(.MoveTo(folder)), mut cmds)
+        s.on(.Notetaker(.Part(.Notes)), mut cmds)
+        s.on(.Pasted("Ask Ana"), mut cmds)
+        s.on(.Notetaker(.Export), mut cmds)
+        assert s.requests[0] is .SaveText { name, text } && name == "Plan B.txt" && text.contains("Ask Ana") && text.contains("Me: Hello there")
+        s.on(.Notetaker(.Delete(id)), mut cmds)
+        assert s.notetaker.open is .None && list_meetings("", 0)?.len() == 0
+        s.on(.Notetaker(.Undo), mut cmds)
+        let back = list_meetings("", folder)?
+        assert back.len() == 1 && back[0].title == "Plan B" && back[0].notes == "Ask Ana" && load_lines(id)?.len() == 1
+        s.on(.Notetaker(.DeleteFolder(folder)), mut cmds)
+        assert list_meetings("", 0)?.len() == 1 && load_folders()?.len() == 0
+    }
+}
+
+test "new lines arrive while notes are typed, and a running recording cannot be deleted" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow { now_ms: MIDDAY }
+        let cmds = ui.Cmds.new<Msg>()
+        let id = begin_meeting("", MIDDAY, MEETING_RECORDED)?
+        s.status.meeting = .Some(MeetingStatus { id, started_ms: MIDDAY, stopping: false, near_level: 0.0, far_level: 0.0, mic_problem: "", sound_problem: "", sound_doubt: "", percent: .None })
+        s.show_meeting(id)
+        s.on(.Notetaker(.Notes(AreaInput { event: .Type("Half a thou"), scroll: 0.0 })), mut cmds)
+        add_line(id, 500, SPEAKER_OTHERS, "Good morning")?
+        s.meeting_changed(id)
+        assert s.notetaker.open is .Some(o) && o.lines.len() == 1 && o.notes.text == "Half a thou"
+        s.on(.Notetaker(.Delete(id)), mut cmds)
+        assert meeting_with(id)? is .Some(_)
+    }
+}
+
+test "a sound that is not allowed has a button to the system's settings" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow.load()?
+        s.now_ms = MIDDAY
+        let id = begin_meeting("", MIDDAY, MEETING_RECORDED)?
+        s.open(.Notetaker)?
+        s.show_meeting(id)
+        let w = ui.Scene.open<Msg>(4096, 1180.0, 780.0)
+        let live = ui.key("window").child("frame").child("body").child("sheet").child("page").child("column").child("live")
+        for (row, settings) in [("mic", false), ("mic", true), ("doubt", true)] {
+            s.requests = []
+            s.status.meeting = .Some(MeetingStatus {
+                id, started_ms: MIDDAY, stopping: false, near_level: 0.0, far_level: 0.0, sound_problem: "", percent: .None,
+                mic_problem: if row == "mic" { "Not allowed." } else { "" }, sound_doubt: if row == "doubt" { "Not allowed." } else { "" },
+                mic_settings: settings, sound_settings: settings,
+            })
+            meter_moves(mut w, mut s, 3)
+            let found = w.rect_of(live.child(row).child("allow"))
+            // Windows has such a page for the microphone only.
+            let place = tinydictate.platform.privacy_page(if row == "mic" { .Microphone } else { .SystemSound })
+            assert found.is_some() == (settings && place != "")
+            if found is .Some(r) {
+                let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+                press(mut w, mut s, .Down { x, y })
+                press(mut w, mut s, .Up { x, y })
+                assert s.requests.len() == 1 && s.requests[0] is .OpenUrl(url) && url == place
+            }
+        }
+    }
+}
+
+test "the calendar is fetched when it is old, kept when it fails, and forgotten when asked" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow { now_ms: MIDDAY }
+        let cmds = ui.Cmds.new<Msg>()
+        let file = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Review\r\nDTSTART:20260107T150000Z\r\nDTEND:20260107T160000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        s.on(.Open(.Notetaker), mut cmds)
+        assert s.requests.len() == 0
+        s.calendar_arrived(file, "")
+        assert s.notetaker.planned.len() == 1 && s.notetaker.planned[0].title == "Review" && s.notetaker.calendar.connected
+        s.now_ms += CALENDAR_STALE_MS + 1
+        s.on(.Open(.Notetaker), mut cmds)
+        s.on(.Open(.Notetaker), mut cmds)
+        assert s.requests.len() == 1 && s.requests[0] is .RefreshCalendar
+        s.calendar_arrived("<html>Sign in</html>", "")
+        assert s.notetaker.planned.len() == 1 && s.toast.contains("calendar") && !s.notetaker.asking
+        s.calendar_forgotten()
+        assert s.notetaker.planned.len() == 0 && !s.notetaker.calendar.connected
+    }
+}
+
+test "a summary is asked for only with a provider, and kept when it comes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow { now_ms: MIDDAY }
+        let cmds = ui.Cmds.new<Msg>()
+        let id = begin_meeting("", MIDDAY, MEETING_RECORDED)?
+        add_line(id, 500, SPEAKER_ME, "Good morning")?
+        end_meeting(id, MIDDAY + 1_000)?
+        s.show_meeting(id)
+        s.on(.Notetaker(.Summarise), mut cmds)
+        assert s.requests.len() == 0
+        s.tools.ai = tinydictate.ai.Config { provider: .Ollama }
+        s.on(.Notetaker(.Summarise), mut cmds)
+        assert s.requests[0] is .Summarise { meeting, text } && meeting == id && text.contains("Good morning")
+        s.summary_arrived(id, "", "No answer from the service.")
+        assert s.toast == "No answer from the service." && s.notetaker.summing == 0
+        s.summary_arrived(id, "They said hello.", "")
+        assert meeting_with(id)? is .Some(m) && m.summary == "They said hello."
+    }
+}

@@ -1,0 +1,147 @@
+namespace tinydictate.mac
+
+priv const NONE: u32 = 0xFFFF
+
+/// Runs events through a fresh key and spells what came out, one letter per event ("-" for none).
+priv fn trace(talk: tinydictate.platform.TalkKey, events: [RawKey]) -> str {
+    let key = HoldKey { talk }
+    let out = ""
+    for raw in events {
+        let step = key.step(raw)
+        key = step.next
+        out.push(letter(step.event))
+    }
+    out
+}
+
+priv fn letter(event: Option<tinydictate.platform.KeyEvent>) -> str {
+    match event {
+        .None => "-"
+        .Some(.Pressed) => "P"
+        .Some(.Released) => "R"
+        .Some(.Interrupted) => "I"
+        .Some(.UserInput) => "U"
+    }
+}
+
+priv fn flags(code: u32, bits: u64) -> RawKey { RawKey { kind: RAW_FLAGS, code, flags: bits } }
+priv fn other_key() -> RawKey { RawKey { kind: RAW_KEY_DOWN, code: NONE, flags: 0 } }
+
+test "hold and release" {
+    assert trace(.LeftAlt, [flags(58, 0x80020), flags(58, 0)]) == "PR"
+    assert trace(.RightAlt, [flags(61, 0x80040), flags(61, 0)]) == "PR"
+    assert trace(.RightCtrl, [flags(62, 0x42000), flags(62, 0)]) == "PR"
+}
+
+test "the other side's key is not the talk key" {
+    assert trace(.LeftAlt, [flags(61, 0x80040), flags(61, 0)]) == "--"
+    assert trace(.RightCtrl, [flags(59, 0x40001), flags(59, 0)]) == "--"
+}
+
+test "a keyboard without side bits still works" {
+    assert trace(.LeftAlt, [flags(58, 0x80000), flags(58, 0)]) == "PR"
+}
+
+test "another key cancels once, and the late release says nothing" {
+    assert trace(.LeftAlt, [flags(58, 0x80020), other_key(), other_key(), flags(58, 0)]) == "PIU-"
+}
+
+test "a second modifier cancels, and letting go of it does not start again" {
+    assert trace(.LeftAlt, [flags(58, 0x80020), flags(56, 0xA0022), flags(56, 0x80020), flags(58, 0)]) == "PI--"
+}
+
+test "a press inside a shortcut never starts" {
+    assert trace(.LeftAlt, [flags(55, 0x100008), flags(58, 0x180028), flags(58, 0x100008), flags(55, 0)]) == "----"
+}
+
+test "clicks cancel a hold and count as input otherwise" {
+    let click = RawKey { kind: RAW_MOUSE, code: NONE, flags: 0x80020 }
+    assert trace(.LeftAlt, [click, flags(58, 0x80020), click]) == "UPI"
+}
+
+test "missed events cancel a hold and the next press starts clean" {
+    let lost = RawKey { kind: RAW_LOST, code: NONE, flags: 0 }
+    assert trace(.LeftAlt, [flags(58, 0x80020), lost, flags(58, 0), flags(58, 0x80020)]) == "PI-P"
+}
+
+test "F9 ignores its own repeats and its function flag" {
+    let down = RawKey { kind: RAW_KEY_DOWN, code: 101, flags: 0x800000 }
+    let up = RawKey { kind: RAW_KEY_UP, code: 101, flags: 0x800000 }
+    assert trace(.F9, [down, down, up, down, other_key(), up]) == "P-RPI-"
+    let with_command = RawKey { kind: RAW_KEY_DOWN, code: 101, flags: 0x900000 }
+    assert trace(.F9, [with_command, up, down, up]) == "U-PR"
+    assert trace(.F9, [down, flags(56, 0x20002), up]) == "PI-"
+}
+
+test "caps lock starts on one press and stops on the next" {
+    assert trace(.CapsLock, [flags(57, 0x10000), flags(57, 0)]) == "PR"
+    assert trace(.CapsLock, [flags(57, 0), flags(57, 0x10000)]) == "-P"
+}
+
+test "Control and Option together, either side, in either order" {
+    assert trace(.CtrlOpt, [flags(59, 0x40001), flags(58, 0xC0021), flags(59, 0x80020), flags(58, 0)]) == "-PR-"
+    assert trace(.CtrlOpt, [flags(61, 0x80040), flags(62, 0xC2040), flags(61, 0x42000), flags(62, 0)]) == "-PR-"
+    assert trace(.CtrlOpt, [flags(59, 0x40000), flags(58, 0xC0000), flags(58, 0x40000)]) == "-PR"
+}
+
+test "the second Control keeps the pair held" {
+    let both = [flags(59, 0x40001), flags(58, 0xC0021), flags(62, 0xC2021), flags(59, 0xC2020), flags(62, 0x80020)]
+    assert trace(.CtrlOpt, both) == "-P--R"
+}
+
+test "one of the pair alone is nothing, and one pressed again starts again" {
+    assert trace(.CtrlOpt, [flags(59, 0x40001), flags(59, 0), flags(58, 0x80020), flags(58, 0)]) == "----"
+    assert trace(.CtrlOpt, [flags(59, 0x40001), flags(58, 0xC0021), flags(58, 0x40001), flags(58, 0xC0021)]) == "-PRP"
+}
+
+test "another key, click or modifier cancels the pair" {
+    let click = RawKey { kind: RAW_MOUSE, code: NONE, flags: 0xC0021 }
+    assert trace(.CtrlOpt, [flags(59, 0x40001), flags(58, 0xC0021), other_key(), flags(59, 0x80020), flags(58, 0)]) == "-PI--"
+    assert trace(.CtrlOpt, [flags(59, 0x40001), flags(58, 0xC0021), click]) == "-PI"
+    assert trace(.CtrlOpt, [flags(59, 0x40001), flags(58, 0xC0021), flags(56, 0xE0023), flags(56, 0xC0021)]) == "-PI-"
+    // Command first: a shortcut.
+    assert trace(.CtrlOpt, [flags(55, 0x100008), flags(59, 0x140009), flags(58, 0x1C0029), flags(55, 0xC0021)]) == "----"
+}
+
+test "a missed release is found, but only by a keyboard that confirmed the press" {
+    let held = (HoldKey { talk: .LeftAlt }).step(flags(58, 0x80020)).next
+    assert letter(held.check(false).event) == "-"
+    let confirmed = held.check(true).next
+    let ended = confirmed.check(false)
+    assert letter(ended.event) == "R" && !ended.next.held
+    assert letter(ended.next.check(false).event) == "-"
+}
+
+/// The same event, posted by another program.
+priv fn posted(code: u32, bits: u64) -> RawKey { flags(code, bits | POSTED) }
+
+test "the pair from remote control, with whole flags" {
+    assert trace(.CtrlOpt, [posted(59, 0x40001), posted(58, 0xC0021), posted(59, 0x80020), posted(58, 0)]) == "-PR-"
+    assert trace(.CtrlOpt, [posted(61, 0x80040), posted(62, 0xC2040), posted(62, 0x80040), posted(61, 0)]) == "-PR-"
+    // The PC's keyboard repeats a held key.
+    assert trace(.CtrlOpt, [posted(59, 0x40001), posted(59, 0x40001), posted(58, 0xC0021), posted(58, 0xC0021), posted(58, 0x40001)]) == "--P-R"
+}
+
+test "the pair from remote control, when each event knows only its own key" {
+    assert trace(.CtrlOpt, [posted(59, 0x40001), posted(58, 0x80020), posted(59, 0), posted(58, 0)]) == "-PR-"
+    assert trace(.CtrlOpt, [posted(61, 0x80040), posted(62, 0x42000), posted(61, 0), posted(62, 0)]) == "-PR-"
+    assert trace(.CtrlOpt, [posted(59, 0x40000), posted(58, 0x80000), posted(58, 0), posted(58, 0x80000)]) == "-PRP"
+    // From a real keyboard the same flags mean what they say.
+    assert trace(.CtrlOpt, [flags(59, 0x40001), flags(58, 0x80020)]) == "--"
+}
+
+test "remote control's other keys still cancel, and nothing stays down" {
+    assert trace(.CtrlOpt, [posted(59, 0x40001), posted(58, 0x80020), other_key(), posted(58, 0), posted(58, 0x80020)]) == "-PI--"
+    assert trace(.CtrlOpt, [posted(59, 0x40001), posted(58, 0x80020), posted(56, 0x20002)]) == "-PI"
+    assert trace(.CtrlOpt, [posted(55, 0x100008), posted(59, 0x140001), posted(58, 0x1C0021)]) == "---"
+    // Control's release was lost, then a real key, an ordinary key or a pause sets it right.
+    let lost = RawKey { kind: RAW_LOST, code: NONE, flags: 0 }
+    assert trace(.CtrlOpt, [posted(59, 0x40001), flags(58, 0x80020)]) == "--"
+    assert trace(.CtrlOpt, [posted(59, 0x40001), lost, posted(58, 0x80020)]) == "-U-"
+    assert trace(.CtrlOpt, [posted(59, 0x40001), other_key(), posted(58, 0x80020)]) == "-U-"
+}
+
+test "a single talk key from remote control" {
+    assert trace(.RightAlt, [posted(61, 0x80040), posted(61, 0)]) == "PR"
+    assert trace(.RightCtrl, [posted(59, 0x40001), posted(59, 0), posted(62, 0x42000), posted(62, 0)]) == "--PR"
+}

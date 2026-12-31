@@ -1,0 +1,379 @@
+/// Drawing the Notetaker page: the list with what is planned, and one meeting.
+namespace tinydictate.flow
+
+const NOTES_ID: str = "notes"
+/// Below this width the Today and Upcoming cards stand one under the other.
+const PLANS_BESIDE: f32 = 620.0
+const PLANNED_SHOWN: u64 = 6
+
+priv fn notetaker_part(key: str) -> ui.Id { sheet_id().child("page").child("column").child(key) }
+priv fn meeting_part(key: str) -> ui.Id { sheet_id().child("page").child("column").child(key) }
+
+pub fn draw_notetaker(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    if s.notetaker.open is .Some(o) { draw_meeting(s, o, mut v, p) } else { draw_meetings(s, mut v, p) }
+}
+
+// The list
+
+priv fn draw_meetings(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let st = s.notetaker
+    let width = s.column_width(mut v, WIDE)
+    page(mut v, p, "Notetaker", WIDE, { mut v =>
+        if s.status.meeting is .None {
+            button(mut v, p, "import", "Import", .Outline, .Notetaker(.Import))
+            button(mut v, p, "start", "Start recording", .Filled, .Notetaker(.Start("")))
+        }
+    }) { mut v =>
+        if s.status.meeting is .Some(m) { live_card(s, m, true, mut v, p) } else {
+            hint_line(mut v, p, "consent", ICON_PEOPLE, CONSENT, p.faint)
+        }
+        if st.deleted is .Some(d) { undo_bar(mut v, p, d.meeting.name(), .Notetaker(.Undo)) }
+        if width >= PLANS_BESIDE {
+            v.row("plans", ui.Box { gap: 16.0 }) { mut v =>
+                today_card(s, true, mut v, p)
+                upcoming_card(s, true, mut v, p)
+            }
+        } else {
+            v.col("plans", ui.Box { gap: 16.0 }) { mut v =>
+                today_card(s, false, mut v, p)
+                upcoming_card(s, false, mut v, p)
+            }
+        }
+        v.row("tabs", ui.Box { align: .Center, gap: 2.0 }) { mut v =>
+            page_tab(mut v, p, "past", "Past notes", st.tab == .Past, .Notetaker(.Tab(.Past)))
+            page_tab(mut v, p, "folders", "Folders", st.tab == .Folders, .Notetaker(.Tab(.Folders)))
+            v.space()
+            if st.tab == .Folders && st.folder == 0 && st.naming is .None { button(mut v, p, "new", "New folder", .Outline, .Notetaker(.NameFolder(""))) }
+        }
+        if st.failed {
+            empty(mut v, p, ICON_NOTETAKER, "Meetings could not be read", "Open this page again to retry.")
+        } else if st.tab == .Folders && st.folder == 0 { folder_list(s, mut v, p) } else { meeting_list(s, mut v, p) }
+    }
+}
+
+const CONSENT: str = "Ask everyone before you record; in many places the law asks for it too. Only the text is kept, on this computer. The sound is not."
+
+/// What is running, on the list and on the meeting's own page.
+priv fn live_card(s: Flow, m: MeetingStatus, away: bool, mut v: ui.View<Msg>, p: Palette) {
+    let st = v.style(ui.Style { bg: .Some(p.accent_wash), radius: 14.0, border_w: 1.0, border: .Some(p.accent), pad: ui.Insets.xy(18.0, 14.0) })
+    v.col("live", ui.Box { gap: 8.0, style: st }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            red_dot(mut v, p, 10.0)
+            one_line(mut v, "text", m.words(s.now_ms), 15.0, FACE_STRONG, p.text)
+            if m.percent is .None && !m.stopping {
+                level(mut v, p, "near", ICON_MIC, m.near_level)
+                level(mut v, p, "far", ICON_SOUND, m.far_level)
+            }
+            if away { button(mut v, p, "open", "Open", .Outline, .Notetaker(.Open(m.id))) }
+            if !m.stopping { button(mut v, p, "stop", "Stop", .Filled, .Notetaker(.Stop)) }
+        }
+        if !m.mic_problem.is_empty() { warning(mut v, p, "mic", "Your microphone is not being recorded. ${m.mic_problem}", m.mic_settings, .Microphone) } else if !m.mic_doubt.is_empty() { warning(mut v, p, "mic", m.mic_doubt, m.mic_settings, .Microphone) }
+        if !m.sound_problem.is_empty() { hint_line(mut v, p, "sound", ICON_ALERT, "The others are not being recorded, only your microphone. ${m.sound_problem}", p.danger) }
+        if !m.sound_doubt.is_empty() { warning(mut v, p, "doubt", m.sound_doubt, m.sound_settings, .SystemSound) }
+        if !m.words_doubt.is_empty() { hint_line(mut v, p, "words", ICON_ALERT, m.words_doubt, p.text) }
+        if m.percent is .None { hint_line(mut v, p, "note", ICON_PEOPLE, "Does everyone know that you are recording? Dictation waits until you stop.", p.faint) }
+    }
+}
+
+/// A sound that does not arrive, with the way to the system's settings when they can be the reason.
+priv fn warning(mut v: ui.View<Msg>, p: Palette, key: str, text: str, settings: bool, what: tinydictate.platform.Privacy) {
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        hint_line(mut v, p, "line", ICON_ALERT, text, p.danger)
+        if settings && tinydictate.platform.privacy_page(what) != "" { button(mut v, p, "allow", "Open the system's settings", .Outline, .Notetaker(.Allow(what))) }
+    }
+}
+
+/// "Recording 12:04"
+pub fn MeetingStatus.words(m: MeetingStatus, now_ms: i64) -> str {
+    if m.percent is .Some(n) { return if m.stopping { "Finishing the file…" } else { "Transcribing the file, $n%" } }
+    if m.stopping { "Writing down the last words…" } else { "Recording ${clock_span(now_ms - m.started_ms)}" }
+}
+
+pub fn red_dot(mut v: ui.View<Msg>, p: Palette, size: f32) {
+    let st = v.style(ui.Style { bg: .Some(p.accent), radius: size / 2.0 })
+    v.rect("dot", ui.Box { w: .Fixed(size), h: .Fixed(size), style: st })
+}
+
+const LEVEL_BARS: u64 = 5
+
+priv fn level(mut v: ui.View<Msg>, p: Palette, key: str, glyph: str, loud: f32) {
+    let on = (std.num.clamp(loud, 0.0, 1.0) * LEVEL_BARS.to_f32() + 0.5).to_u64()
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 2.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+        icon(mut v, "icon", glyph, 14.0, p.soft)
+        for i in 0..LEVEL_BARS {
+            let st = v.style(ui.Style { bg: .Some(if i < on { p.accent } else { p.line }), radius: 1.5 })
+            v.rect("bar$i", ui.Box { w: .Fixed(3.0), h: .Fixed(12.0), style: st })
+        }
+    }
+}
+
+priv fn plan_card(mut v: ui.View<Msg>, p: Palette, key: str, beside: bool, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(p.card), radius: 16.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(18.0) })
+    v.col(key, ui.Box { h: if beside { .Fill } else { .Hug }, gap: 10.0, style: st }) { mut v => body(mut v) }
+}
+
+priv fn today_card(s: Flow, beside: bool, mut v: ui.View<Msg>, p: Palette) {
+    let day = s.zone.day(s.now_ms)
+    let d = s.zone.local(s.now_ms).date
+    plan_card(mut v, p, "today", beside) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0, h: .Fixed(22.0) }) { mut v =>
+            say(mut v, "title", "Today", 15.0, FACE_STRONG, p.text)
+            say(mut v, "date", "${d.day.to_u32()} ${std.time.month_short(d.month)}", 13.0, FACE_TEXT, p.soft)
+        }
+        let shown: u64 = 0
+        for e in s.notetaker.planned {
+            if s.zone.day(e.start_ms) > day || shown == PLANNED_SHOWN { continue }
+            planned_row(s, e, shown, true, mut v, p)
+            shown += 1
+        }
+        if shown == 0 {
+            let kept = s.notetaker.today
+            let plan = if s.notetaker.calendar.connected { "Nothing more is planned for today. " } else { "" }
+            let have = if kept > 0 { "${counted(kept, "meeting", "meetings")} written down today." } else { "No meeting written down today." }
+            wrapped(mut v, "none", "$plan$have", 13.0, FACE_TEXT, p.soft)
+        }
+    }
+}
+
+priv fn upcoming_card(s: Flow, beside: bool, mut v: ui.View<Msg>, p: Palette) {
+    let st = s.notetaker
+    let day = s.zone.day(s.now_ms)
+    plan_card(mut v, p, "upcoming", beside) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 2.0, h: .Fixed(22.0) }) { mut v =>
+            say(mut v, "title", "Upcoming", 15.0, FACE_STRONG, p.text)
+            v.space()
+            if st.calendar.connected {
+                if !st.asking { icon_button(mut v, p, "refresh", ICON_REFRESH, "Read the calendar again", .Notetaker(.Refresh)) }
+                icon_button(mut v, p, "forget", ICON_CLOSE, "Disconnect the calendar", .Notetaker(.Forget))
+            }
+        }
+        let shown: u64 = 0
+        for e in st.planned {
+            if s.zone.day(e.start_ms) <= day || shown == PLANNED_SHOWN { continue }
+            planned_row(s, e, shown, false, mut v, p)
+            shown += 1
+        }
+        if st.calendar.connected {
+            if shown == 0 && st.calendar.checked_ms > 0 { wrapped(mut v, "none", "Nothing is planned for the next two weeks.", 13.0, FACE_TEXT, p.soft) }
+            if st.calendar.partly > 0 { wrapped(mut v, "partly", "${counted(st.calendar.partly, "meeting repeats", "meetings repeat")} by month or year. Of those, only the first date is known here.", 12.0, FACE_TEXT, p.soft) }
+            say(mut v, "checked", if st.asking { "Reading your calendar…" } else { if st.calendar.checked_ms == 0 { "Not read yet" } else { "Read ${s.zone.brief(st.calendar.checked_ms, s.now_ms)}" } }, 12.0, FACE_TEXT, p.faint)
+        } else {
+            wrapped(mut v, "why", "See your next meetings here. Paste the private iCal address of your calendar: BloodFlow only reads it, and keeps the address with your passwords.", 13.0, FACE_TEXT, p.soft)
+            button(mut v, p, "connect", "Connect calendar", .Outline, .Notetaker(.Connect))
+        }
+    }
+}
+
+priv fn planned_row(s: Flow, e: Planned, i: u64, today: bool, mut v: ui.View<Msg>, p: Palette) {
+    v.row("plan$i", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        let when = if today { s.zone.clock(e.start_ms) } else { "${s.zone.date(e.start_ms, s.now_ms)}, ${s.zone.clock(e.start_ms)}" }
+        let st = v.style(ui.Style { font: font(13.0, FACE_MEDIUM), color: .Some(p.soft) })
+        v.text_box("when", when, .Fixed(if today { 42.0 } else { 112.0 }), .Fixed(19.0), st)
+        v.col("what", ui.Box { gap: 1.0 }) { mut v =>
+            one_line(mut v, "title", if e.title.trim().is_empty() { "Untitled meeting" } else { e.title.clone() }, 14.0, FACE_MEDIUM, p.text)
+            if !e.place.trim().is_empty() { one_line(mut v, "place", e.place, 12.0, FACE_TEXT, p.faint) }
+        }
+        if today && s.status.meeting is .None { button(mut v, p, "start", "Record", .Outline, .Notetaker(.Start(e.title.clone()))) }
+    }
+}
+
+priv fn folder_name(s: Flow, id: i64) -> str {
+    for f in s.notetaker.folders { if f.id == id { return f.name.clone() } }
+    ""
+}
+
+priv fn folder_list(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let st = s.notetaker
+    if st.naming is .Some(name) {
+        let box = v.style(ui.Style { bg: .Some(p.card), radius: 10.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets { left: 12.0, top: 5.0, right: 5.0, bottom: 5.0 } })
+        let ink = v.style(ui.Style { font: font(14.0, FACE_TEXT), color: .Some(p.text), caret_ink: .Some(p.accent), bg: .Some(p.card) })
+        v.row("naming", ui.Box { align: .Center, gap: 8.0, style: box }) { mut v =>
+            icon(mut v, "icon", ICON_FOLDER, 15.0, p.faint)
+            v.field("name", "Name of the folder", name, .{ style: ink }) { move q => .Notetaker(.NameFolder(move q)) }
+            v.on_key(.Enter, ui.Mods {}, .Notetaker(.AddFolder))
+            button(mut v, p, "cancel", "Cancel", .Quiet, .Notetaker(.CancelFolder))
+            button(mut v, p, "add", "Add", .Filled, .Notetaker(.AddFolder))
+        }
+    }
+    if st.folders.len() == 0 {
+        if st.naming is .None { empty(mut v, p, ICON_FOLDER, "No folders yet", "Make one, then move meetings into it from their page.") }
+        return
+    }
+    card(mut v, p, "folders-list", 0.0, 0.0) { mut v =>
+        for i in 0..st.folders.len() {
+            let f = st.folders[i]
+            if i > 0 { rule(mut v, p, "rule$i") }
+            let look = v.style(ui.Style { hover_bg: .Some(p.well), pad: ui.Insets.xy(18.0, 13.0) })
+            v.row_ix(i, ui.Box { align: .Center, gap: 12.0, style: look }) { mut v =>
+                v.on_click(.Notetaker(.OpenFolder(f.id)))
+                icon(mut v, "icon", ICON_FOLDER, 16.0, p.soft)
+                one_line(mut v, "name", f.name, 14.0, FACE_MEDIUM, p.text)
+                say(mut v, "count", counted(f.meetings, "meeting", "meetings"), 12.0, FACE_TEXT, p.faint)
+            }
+        }
+    }
+}
+
+priv fn meeting_list(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let st = s.notetaker
+    if st.folder != 0 {
+        v.row("folder", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            icon_button(mut v, p, "back", ICON_BACK, "All folders", .Notetaker(.Tab(.Folders)))
+            one_line(mut v, "name", folder_name(s, st.folder), 15.0, FACE_STRONG, p.text)
+            icon_button(mut v, p, "delete", ICON_DELETE, "Delete the folder, keep its meetings", .Notetaker(.DeleteFolder(st.folder)))
+        }
+    }
+    let asked = !st.query.trim().is_empty()
+    if st.meetings.len() > 0 || asked { search_box(mut v, p, "Search titles, notes and transcripts", st.query, { move q => .Notetaker(.Query(move q)) }) }
+    if st.meetings.len() == 0 && asked {
+        empty(mut v, p, ICON_SEARCH, "Nothing found", "No meeting holds “${st.query.trim()}”.")
+    } else if st.meetings.len() == 0 && st.folder != 0 {
+        empty(mut v, p, ICON_FOLDER, "This folder is empty", "Open a meeting and choose Folder to move it here.")
+    } else if st.meetings.len() == 0 {
+        empty(mut v, p, ICON_NOTETAKER, "No meetings yet", "Start a recording, or import a WAV file or a transcript.")
+    } else {
+        card(mut v, p, "list", 0.0, 0.0) { mut v =>
+            for i in 0..std.num.min(st.meetings.len(), st.most) { meeting_row(s, st.meetings[i], i, mut v, p) }
+        }
+        if st.meetings.len() > st.most { button(mut v, p, "more", "Show more", .Quiet, .Notetaker(.More)) }
+    }
+}
+
+priv fn Meeting.about(m: Meeting, s: Flow) -> str {
+    let out = if m.source == MEETING_IMPORTED { "Imported" } else if m.length_ms() > 0 { span_text(m.length_ms()) } else { "Recording" }
+    if m.folder != 0 && s.notetaker.folder == 0 {
+        let name = folder_name(s, m.folder)
+        if !name.is_empty() { out.push("  ·  $name") }
+    }
+    out
+}
+
+priv fn meeting_row(s: Flow, m: Meeting, i: u64, mut v: ui.View<Msg>, p: Palette) {
+    let live = s.is_live(m.id)
+    if i > 0 { rule(mut v, p, "rule$i") }
+    let st = v.style(ui.Style { hover_bg: .Some(p.well), pad: ui.Insets.xy(18.0, 11.0) })
+    v.row_ix(i, ui.Box { align: .Center, gap: 14.0, style: st }) { mut v =>
+        v.on_click(.Notetaker(.Open(m.id)))
+        if live { red_dot(mut v, p, 8.0) }
+        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+            one_line(mut v, "name", m.name(), 14.0, FACE_MEDIUM, p.text)
+            one_line(mut v, "about", m.about(s), 12.5, FACE_TEXT, p.soft)
+        }
+        say(mut v, "when", s.zone.brief(m.started_ms, s.now_ms), 12.0, FACE_TEXT, p.faint)
+        if !live { icon_button(mut v, p, "delete", ICON_DELETE, "Delete meeting", .Notetaker(.Delete(m.id))) }
+    }
+}
+
+// One meeting
+
+priv fn draw_meeting(s: Flow, o: OpenMeeting, mut v: ui.View<Msg>, p: Palette) {
+    let live = s.is_live(o.meeting.id)
+    let width = s.column_width(mut v, COLUMN)
+    v.scroll("page", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(40.0, 28.0) }) { mut v =>
+        v.col("column", ui.Box { max_w: COLUMN, gap: 14.0 }) { mut v =>
+            v.row("head", ui.Box { align: .Center, gap: 4.0, h: .Fixed(36.0) }) { mut v =>
+                button(mut v, p, "back", "All meetings", .Quiet, .Notetaker(.Back))
+                v.space()
+                button(mut v, p, "folder", if o.meeting.folder == 0 { "Folder" } else { shorten(folder_name(s, o.meeting.folder), 24) }, .Outline, .Notetaker(.Moving))
+                icon_button(mut v, p, "copy", ICON_COPY, "Copy everything", .Notetaker(.Copy))
+                icon_button(mut v, p, "export", ICON_DOWNLOAD, "Save as a text file", .Notetaker(.Export))
+                if !live { icon_button(mut v, p, "delete", ICON_DELETE, "Delete meeting", .Notetaker(.Delete(o.meeting.id))) }
+            }
+            if o.moving { folder_choice(s, o, mut v, p) }
+            let st = v.style(ui.Style { font: font(25.0, FACE_STRONG), color: .Some(p.text), caret_ink: .Some(p.accent), pad: ui.Insets.xy(0.0, 6.0), bg: .Some(p.sheet) })
+            v.field(TITLE_ID, "Untitled meeting", o.meeting.title, .{ h: .Fixed(44.0), style: st }) { move t => .Notetaker(.Title(move t)) }
+            let length = if o.meeting.length_ms() > 0 { ", ${span_text(o.meeting.length_ms())}" } else { "" }
+            let origin = if o.meeting.source == MEETING_IMPORTED { "Imported " } else { "" }
+            say(mut v, "about", "$origin${s.zone.date(o.meeting.started_ms, s.now_ms)}, ${s.zone.clock(o.meeting.started_ms)}$length", 13.0, FACE_TEXT, p.soft)
+            if live && s.status.meeting is .Some(m) { live_card(s, m, false, mut v, p) }
+            v.row("parts", ui.Box { align: .Center, gap: 2.0 }) { mut v =>
+                page_tab(mut v, p, "transcript", "Transcript", o.part == .Transcript, .Notetaker(.Part(.Transcript)))
+                page_tab(mut v, p, "notes", "My notes", o.part == .Notes, .Notetaker(.Part(.Notes)))
+                if s.can_summarise() || !o.meeting.summary.is_empty() { page_tab(mut v, p, "summary", "Summary", o.part == .Summary, .Notetaker(.Part(.Summary))) }
+            }
+            match o.part {
+                .Transcript => transcript(o, live, mut v, p)
+                .Notes => {
+                    let look = AreaLook { font: font(15.0, FACE_TEXT), line: 24.0, width, height: std.num.max(v.height() - 330.0, 160.0), hint: "Your own notes. They are saved as you type.", label: "My notes" }
+                    text_area(mut v, p, NOTES_ID, o.notes, look) { move e => .Notetaker(.Notes(move e)) }
+                }
+                .Summary => summary(s, o, live, mut v, p)
+            }
+        }
+    }
+}
+
+priv fn folder_choice(s: Flow, o: OpenMeeting, mut v: ui.View<Msg>, p: Palette) {
+    card(mut v, p, "choice", 8.0, 2.0) { mut v =>
+        if s.notetaker.folders.len() == 0 { wrapped(mut v, "none", "There are no folders yet. Make one under All meetings, Folders.", 13.0, FACE_TEXT, p.soft) } else {
+            choice_row(mut v, p, "out", "No folder", o.meeting.folder == 0, .Notetaker(.MoveTo(0)))
+            for f in s.notetaker.folders { choice_row(mut v, p, "to${f.id}", f.name, o.meeting.folder == f.id, .Notetaker(.MoveTo(f.id))) }
+        }
+    }
+}
+
+priv fn choice_row(mut v: ui.View<Msg>, p: Palette, key: str, name: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(p.well), pad: ui.Insets.xy(10.0, 7.0) })
+    v.row(key, ui.Box { align: .Center, gap: 10.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "icon", if on { ICON_CHECK } else { ICON_FOLDER }, 14.0, if on { p.accent } else { p.faint })
+        one_line(mut v, "name", name, 14.0, if on { FACE_STRONG } else { FACE_TEXT }, p.text)
+    }
+}
+
+/// While it is live the newest line is on top, where it can be seen without scrolling; afterwards it reads from the start.
+priv fn transcript(o: OpenMeeting, live: bool, mut v: ui.View<Msg>, p: Palette) {
+    let n = o.lines.len()
+    if n == 0 {
+        if live { empty(mut v, p, ICON_MIC, "Listening", "What is said appears here a few seconds later, at the first pause.") }
+        else { empty(mut v, p, ICON_NOTETAKER, "Nothing was heard", "No words were recognised in this meeting.") }
+        return
+    }
+    if live && n > 1 { say(mut v, "order", "Newest first while recording", 12.0, FACE_TEXT, p.faint) }
+    let timed = false
+    for l in o.lines { if l.at_ms > 0 { timed = true } }
+    let pieces = (n + PIECE_LINES - 1) / PIECE_LINES
+    let piece = std.num.min(o.piece, pieces - 1)
+    let from = piece * PIECE_LINES
+    v.col("lines", ui.Box { gap: 12.0 }) { mut v =>
+        for i in from..std.num.min(from + PIECE_LINES, n) { line_row(o.lines[if live { n - 1 - i } else { i }], i, timed, mut v, p) }
+    }
+    if pieces > 1 {
+        v.row("pieces", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            if piece > 0 { button(mut v, p, "before", if live { "Newer" } else { "Earlier" }, .Outline, .Notetaker(.Piece(piece - 1))) }
+            say(mut v, "where", "Part ${piece + 1} of $pieces", 13.0, FACE_TEXT, p.soft)
+            if piece + 1 < pieces { button(mut v, p, "after", if live { "Older" } else { "Later" }, .Outline, .Notetaker(.Piece(piece + 1))) }
+        }
+    }
+}
+
+priv fn line_row(l: Line, i: u64, timed: bool, mut v: ui.View<Msg>, p: Palette) {
+    v.row_ix(i, ui.Box { gap: 12.0 }) { mut v =>
+        if timed {
+            let st = v.style(ui.Style { font: font(12.0, FACE_TEXT), color: .Some(p.faint), pad: ui.Insets { left: 0.0, top: 3.0, right: 0.0, bottom: 0.0 } })
+            v.text_box("at", clock_span(l.at_ms), .Fixed(50.0), .Hug, st)
+        }
+        v.col("said", ui.Box { gap: 2.0 }) { mut v =>
+            if !l.speaker.is_empty() { one_line(mut v, "who", speaker_name(l.speaker), 13.0, FACE_STRONG, if l.speaker == SPEAKER_ME { p.accent } else { p.text }) }
+            wrapped(mut v, "text", l.text, 15.0, FACE_TEXT, p.text)
+        }
+    }
+}
+
+priv fn summary(s: Flow, o: OpenMeeting, live: bool, mut v: ui.View<Msg>, p: Palette) {
+    let has = !o.meeting.summary.trim().is_empty()
+    if has { wrapped(mut v, "body", o.meeting.summary, 15.0, FACE_TEXT, p.text) }
+    if !s.can_summarise() { return }
+    if s.notetaker.summing == o.meeting.id { say(mut v, "wait", "Writing the summary…", 13.0, FACE_TEXT, p.soft) }
+    else if live { wrapped(mut v, "later", "A summary can be written once the recording has stopped.", 13.0, FACE_TEXT, p.soft) }
+    else if o.lines.len() == 0 { wrapped(mut v, "none", "There is no transcript to summarise.", 13.0, FACE_TEXT, p.soft) }
+    else if s.notetaker.summing == 0 {
+        hint_line(mut v, p, "sent", ICON_INFO, transcript_goes(s.tools.ai), p.faint)
+        button(mut v, p, "write", if has { "Write it again" } else { "Write a summary" }, .Outline, .Notetaker(.Summarise))
+    }
+}
+
+priv fn transcript_goes(ai: tinydictate.ai.Config) -> str {
+    if ai.stays_here() { return "The transcript stays on this computer: ${ai.model_name()} reads it here. Such a model may miss parts of a long meeting, so check what matters." }
+    "This sends the whole transcript to ${ai.host()}, the service you chose in Settings. A summary can be wrong: check what matters."
+}

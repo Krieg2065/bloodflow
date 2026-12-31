@@ -1,0 +1,186 @@
+/// More of the OS boundary, for the window's pages: files, web, stored keys, the clipboard and shortcuts.
+/// As in `platform.blood`, everything is called from the main thread. Pages never use these directly: they push a
+/// `Request`, and the dictation loop answers with a message.
+namespace tinydictate.platform
+
+/// File dialogs and opening things in other programs. A dialog blocks until it is answered.
+pub service Dialogs {
+    /// `endings` without dots, as in ["json", "csv"]; empty for any file. `.None` when cancelled.
+    fn open_file(title: str, endings: [str]) -> Option<str> fails { PlatformError }
+    /// `name` is the suggested file name.
+    fn save_file(title: str, name: str) -> Option<str> fails { PlatformError }
+    /// Only addresses `may_open` accepts.
+    fn open_url(url: str) fails { PlatformError }
+    fn open_folder(path: str) fails { PlatformError }
+    /// Asks for a key or password in a field that hides what is typed. `.None` when cancelled.
+    fn ask_secret(title: str, message: str) -> Option<str>
+}
+
+/// Keys in the system's credential store: Keychain or Credential Manager. Nothing else may hold them.
+pub service Vault {
+    fn read(name: str) -> Option<str> fails { PlatformError }
+    fn write(name: str, secret: str) fails { PlatformError }
+    /// Removing one that is not there is fine.
+    fn remove(name: str) fails { PlatformError }
+}
+
+pub struct WebHeader { name: str, value: str }
+
+pub struct WebRequest {
+    /// Must pass `url_problem`.
+    url: str
+    /// "GET" or "POST". A POST never follows a redirect, so that a key cannot travel to another address.
+    method: str = "POST"
+    headers: Vec<WebHeader> = []
+    body: str = ""
+    /// For the whole exchange.
+    timeout_ms: u32 = 60_000
+    max_bytes: u64 = 4_194_304
+}
+
+@derive(Copy, Eq, Show)
+pub enum WebProblem { None, Offline, NoAnswer, Timeout, TooLarge, Certificate, BadAddress, Failed, DiskFull, NoFile }
+
+pub struct WebReply {
+    /// HTTP status; 0 when there was no answer.
+    status: u32 = 0
+    body: str = ""
+    problem: WebProblem = WebProblem.None
+}
+
+/// Web requests through the system's own TLS, certificates and proxy settings. None of these calls wait.
+pub service Web {
+    /// Returns a number for `poll` and `cancel`, never 0.
+    fn start(request: WebRequest) -> u64
+    /// The answer, once.
+    fn poll(id: u64) -> Option<WebReply>
+    /// Afterwards `poll` stays `.None`.
+    fn cancel(id: u64)
+}
+
+@derive(Copy, Eq)
+pub enum ClipKeys { Copy, Paste, Undo }
+
+/// The clipboard, borrowed for a moment to read and replace the selected text.
+pub service Clip {
+    /// Changes whenever anything is put on the clipboard.
+    fn stamp() -> u64
+    /// `.None` when it holds no text, or more than `MAX_CLIP_BYTES`.
+    fn text() -> Option<str>
+    /// Remembers everything on the clipboard. False when that is not possible; then leave it alone.
+    fn keep() -> bool
+    /// Puts back what `keep` remembered, and forgets it.
+    fn put_back()
+    /// Puts text there, marked so that clipboard managers do not store it.
+    fn put(text: str) fails { PlatformError }
+    /// Presses the shortcut in the focused program, whatever the user is holding.
+    fn press(keys: ClipKeys) fails { PlatformError }
+}
+
+pub const MAX_CLIP_BYTES: u64 = 1_048_576
+
+/// A shortcut such as Alt+1. `key` is an upper-case letter or digit, or 0x100 + n for the function key Fn.
+@derive(Copy, Eq)
+pub struct Chord { mods: u32, key: u32 }
+
+pub const MOD_CTRL: u32 = 1
+pub const MOD_ALT: u32 = 2
+pub const MOD_SHIFT: u32 = 4
+/// Command, or the Windows key.
+pub const MOD_META: u32 = 8
+pub const FUNCTION_KEY: u32 = 0x100
+
+/// Shortcuts that work in every program. The focused program does not see them.
+pub service Chords {
+    /// Replaces all earlier ones. Says for each whether the system gave it to us.
+    fn set(chords: [Chord]) -> Vec<bool>
+    /// The position in the last `set` of a shortcut that was pressed.
+    fn poll() -> Option<u64>
+}
+
+pub struct UrlParts { secure: bool, host: str, port: u32, path: str }
+
+/// The pieces of an http or https address. `.None` for anything unusual, such as a user name in it.
+pub fn split_url(url: str) -> Option<UrlParts> {
+    for b in std.bytes.of_str(url) { if b <= 32 || b >= 127 || b == 92 { return .None } }
+    let secure = std.text.ascii_lower_str(url).starts_with("https://")
+    if !secure && !std.text.ascii_lower_str(url).starts_with("http://") { return .None }
+    let rest = url[(if secure { 8 } else { 7 })..].clone()
+    let end = rest.len()
+    for mark in ["/", "?", "#"] { end = std.num.min(end, rest.find(mark) ?? end) }
+    let place = std.text.ascii_lower_str(rest[..end].clone())
+    if place.contains("@") { return .None }
+    let path = rest[end..].clone()
+    let hash = path.find("#") ?? path.len()
+    path = path[..hash].clone()
+    if !path.starts_with("/") { path = "/$path" }
+    let host = place.clone()
+    let port: u32 = if secure { 443 } else { 80 }
+    let bracket = place.find("]") ?? 0
+    if (try place.find_from(":", bracket)).ok() is .Some(colon) {
+        let n = std.num.parse_u64(place[(colon + 1)..]) ?? 0
+        if n == 0 || n > 65_535 { return .None }
+        port = n.to_u32()
+        host = place[..colon].clone()
+    }
+    if host.is_empty() { return .None }
+    .Some(UrlParts { secure, host, port, path })
+}
+
+pub fn is_this_computer(host: str) -> bool { host == "localhost" || host == "127.0.0.1" || host == "[::1]" }
+
+/// Why text must not be sent there, or "".
+pub fn url_problem(url: str) -> str {
+    let .Some(parts) = split_url(url) else { return "This is not a web address." }
+    if parts.secure || is_this_computer(parts.host) { return "" }
+    "The address must start with https://. Plain http:// works only for this computer."
+}
+
+/// What may be handed to the browser or mail program, and the system's own privacy pages.
+pub fn may_open(url: str) -> bool { url_problem(url) == "" || url.starts_with("mailto:") || is_privacy_page(url) }
+
+@derive(Copy, Eq)
+pub enum Privacy { Microphone, SystemSound }
+
+/// The page of the system's settings where the user allows it; "" when there is none.
+pub fn privacy_page(what: Privacy) -> str {
+    match (std.os.target(), what) {
+        (.MacOs, .Microphone) => "$MAC_PRIVACY?Privacy_Microphone"
+        (.MacOs, .SystemSound) => "$MAC_PRIVACY?Privacy_AudioCapture"
+        (.Windows, .Microphone) => "ms-settings:privacy-microphone"
+        _ => ""
+    }
+}
+
+priv fn is_privacy_page(url: str) -> bool {
+    !url.is_empty() && (url == privacy_page(.Microphone) || url == privacy_page(.SystemSound))
+}
+
+const MAC_PRIVACY: str = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+
+pub fn web_problem_text(problem: WebProblem) -> str {
+    match problem {
+        .None => ""
+        .Offline => "There is no internet connection."
+        .NoAnswer => "Nothing answers at this address."
+        .Timeout => "It took too long to answer."
+        .TooLarge => "The answer was too large."
+        .Certificate => "The server's certificate is not trusted."
+        .BadAddress => "This address cannot be used."
+        .Failed => "The connection failed."
+        .DiskFull => "The disk is full."
+        .NoFile => "The file could not be written."
+    }
+}
+
+/// "Name: value" lines, each ended by `end`. A header with a line break in it is left out: it could smuggle in another.
+pub fn header_lines(headers: [WebHeader], end: str) -> str {
+    let out = ""
+    for h in headers {
+        let line = "${h.name}: ${h.value}"
+        if line.contains("\n") || line.contains("\r") { continue }
+        out.push(line)
+        out.push(end)
+    }
+    out
+}

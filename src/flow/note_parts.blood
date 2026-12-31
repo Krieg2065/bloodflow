@@ -1,0 +1,67 @@
+/// Pieces shared by Scratchpad, Insights and Notetaker.
+namespace tinydictate.flow
+
+/// Text that is cut with "…" and never wraps.
+pub fn one_line(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: font(size, face), color: .Some(color) })
+    v.text_box(key, text, .Fill, .Fixed(size + 6.0), st)
+}
+
+/// The width a page's column gets, for text that is wrapped by hand.
+pub fn Flow.column_width(s: Flow, mut v: ui.View<Msg>, most: f32) -> f32 {
+    let beside: f32 = if s.sidebar { 206.0 } else { 0.0 }
+    std.num.clamp(v.width() - beside - 98.0, 200.0, most)
+}
+
+/// A light button on a banner.
+pub fn banner_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let ink = ui.Color.from_rgb(0x3A0D12, 1.0)
+    let white = ui.Color.from_rgb(0xFFF8F2, 1.0)
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(16.0, 9.0), radius: 8.0, bg: .Some(white), hover_bg: .Some(ui.Color.over_srgb(white, ink, 0.10)),
+        color: .Some(ink), font: ui.Font.aligned(14.0, FACE_MEDIUM, .Center),
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+pub fn search_box(mut v: ui.View<Msg>, p: Palette, hint: str, query: str, send: |move str| -> Msg) {
+    let box = v.style(ui.Style { bg: .Some(p.card), radius: 10.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(12.0, 0.0) })
+    let st = v.style(ui.Style { font: font(14.0, FACE_TEXT), color: .Some(p.text), caret_ink: .Some(p.accent), bg: .Some(p.card) })
+    v.row("search", ui.Box { align: .Center, gap: 8.0, h: .Fixed(40.0), style: box }) { mut v =>
+        icon(mut v, "icon", ICON_SEARCH, 15.0, p.faint)
+        v.field("field", hint, query, .{ style: st }) { move q => send(move q) }
+    }
+}
+
+pub fn undo_bar(mut v: ui.View<Msg>, p: Palette, name: str, move undo: Msg) {
+    let st = v.style(ui.Style { bg: .Some(p.well), radius: 12.0, pad: ui.Insets { left: 16.0, top: 8.0, right: 8.0, bottom: 8.0 } })
+    v.row("undo", ui.Box { align: .Center, gap: 10.0, style: st }) { mut v =>
+        one_line(mut v, "text", "Deleted “${shorten(name, 40)}”", 13.0, FACE_TEXT, p.soft)
+        button(mut v, p, "button", "Undo", .Outline, move undo)
+    }
+}
+
+/// Small tabs. The chosen one is filled, bold, and has a line under it.
+pub fn page_tab(mut v: ui.View<Msg>, p: Palette, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(p.quiet), pad: ui.Insets.xy(10.0, 6.0) })
+    v.col(key, ui.Box { w: .Hug, gap: 4.0, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        say(mut v, "label", label, 14.0, if on { FACE_STRONG } else { FACE_MEDIUM }, if on { p.text } else { p.soft })
+        let bar = v.style(ui.Style { bg: if on { .Some(p.accent) } else { .None }, radius: 1.0 })
+        v.rect("bar", ui.Box { w: .Fixed(18.0), h: .Fixed(2.0), style: bar })
+    }
+}
+
+/// A line that explains something, wrapped, with a picture before it.
+pub fn hint_line(mut v: ui.View<Msg>, p: Palette, key: str, glyph: str, text: str, color: ui.Color) {
+    v.row(key, ui.Box { gap: 8.0 }) { mut v =>
+        icon(mut v, "icon", glyph, 14.0, color)
+        wrapped(mut v, "text", text, 13.0, FACE_TEXT, if color == p.faint { p.soft } else { color })
+    }
+}
+
+/// Text as wide as there is room, on as many lines as it needs.
+pub fn wrapped(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: font(size, face), color: .Some(color) })
+    v.text_box(key, text, .Fill, .Hug, st)
+}

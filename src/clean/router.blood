@@ -1,0 +1,76 @@
+/// OpenRouter's public list of models, for choosing one by name.
+namespace tinydictate.clean
+
+pub const ROUTER_MODELS_URL: str = "https://openrouter.ai/api/v1/models"
+
+pub struct RouterModel {
+    id: str
+    name: str
+    /// Dollars for a million tokens of text to read; "" when unknown.
+    price: str
+}
+
+/// Only models that write text. Empty when the answer is not the list.
+pub fn read_router_models(body: str) -> Vec<RouterModel> {
+    let out: Vec<RouterModel> = []
+    let v = (try std.json.Value.parse(body)).ok() ?? std.json.Value.Null
+    let .Some(all) = v.get_view("data") else { return out }
+    for i in 0..all.len() {
+        let .Some(m) = all.at_view(i) else { continue }
+        let id = text_of(m, "id")
+        if !is_router_id(id) || !writes_text(m) { continue }
+        let price = if m.get_view("pricing") is .Some(p) { per_million(text_of(p, "prompt")) } else { "" }
+        out.push(RouterModel { id, name: tinydictate.flow.shorten(text_of(m, "name"), 60), price })
+    }
+    out
+}
+
+/// "" uses the suggested model.
+pub fn is_router_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 120 { return false }
+    for b in std.bytes.of_str(id) { if b <= 32 || b >= 127 || b == '"' || b == '\\' { return false } }
+    true
+}
+
+priv fn writes_text(m: std.json.Value) -> bool {
+    let .Some(about) = m.get_view("architecture") else { return true }
+    let .Some(kinds) = about.get_view("output_modalities") else { return true }
+    for i in 0..kinds.len() { if kinds.at_view(i) is .Some(k) && (k.as_str() ?? "") == "text" { return true } }
+    false
+}
+
+/// "0.0000008" for one token is "$0.80" for a million.
+priv fn per_million(price: str) -> str {
+    let .Some(one) = (try std.num.parse_f64(price)).ok() else { return "" }
+    if one < 0.0 { return "" }
+    if one == 0.0 { return "free" }
+    let cents = (one * 100_000_000.0 + 0.5).to_u64()
+    let rest = cents % 100
+    "$$${cents / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+/// The first `most` models with every typed word in their name or id.
+pub fn find_router_models(all: [RouterModel], typed: str, most: u64) -> Vec<RouterModel> {
+    let words = std.text.split_whitespace(std.text.lower(typed))
+    let out: Vec<RouterModel> = []
+    for m in all {
+        let text = std.text.lower("${m.id} ${m.name}")
+        let fits = true
+        for w in words { if !text.contains(w) { fits = false } }
+        if fits { out.push(m.clone()) }
+        if out.len() >= most { break }
+    }
+    out
+}
+
+test "the list keeps models that write, with a price, and can be searched" {
+    let body = """
+    {"data":[{"id":"acme/small-2","name":"Acme: Small 2","pricing":{"prompt":"0.0000008"},"architecture":{"output_modalities":["text"]}},
+    {"id":"acme/draw","name":"Acme: Draw","architecture":{"output_modalities":["image"]}},
+    {"id":"other/free","name":"Other: Free","pricing":{"prompt":"0"}},{"id":"bad id","name":"x"},7]}
+    """
+    let all = read_router_models(body)
+    assert all.len() == 2 && all[0].price == "$$0.80" && all[1].price == "free"
+    assert find_router_models(all, "SMALL acme", 5).len() == 1 && find_router_models(all, "", 1).len() == 1 && find_router_models(all, "zzz", 5).len() == 0
+    assert read_router_models("nope").len() == 0
+}

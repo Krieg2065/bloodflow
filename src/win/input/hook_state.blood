@@ -1,0 +1,185 @@
+/// The hold-to-talk state machine, free of any Win32 call so that tests can drive it.
+/// The keyboard hook feeds it one input at a time and obeys the returned `Step`.
+namespace tinydictate.win.input
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Idle
+    /// The talk key is down on its own: dictating.
+    Held
+    /// Cancelled, but the talk key is still down.
+    Cancelled
+    /// The talk key is down but not ours: part of a shortcut such as Shift+RightCtrl, or what is
+    /// left of Ctrl + Win after one of them was released.
+    Chord
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyClass {
+    Talk
+    /// The LeftCtrl that Windows invents in front of a RightAlt on AltGr layouts.
+    FakeCtrl
+    Modifier
+    Other
+}
+
+@derive(Copy, Eq)
+pub enum HookInput {
+    /// `chorded` says another modifier is down; only read when the talk key goes down.
+    Key { class: KeyClass, down: bool, chorded: bool, now: u32 }
+    /// A key of Ctrl + Win. `bit` is its `combo_bit`; `logical` has the bits of those that Windows
+    /// thought were down just before.
+    Member { bit: u32, down: bool, logical: u32, chorded: bool, now: u32 }
+    /// `Typer` lifted the talk key in the eyes of other apps, though the user still holds it.
+    TalkLifted
+    Click
+    /// `away`: locked, UAC prompt, or an administrator window that hides keys from us.
+    Tick { talk_down: bool, away: bool, now: u32, logical: u32 = 0 }
+}
+
+@derive(Copy, Eq)
+pub struct HookState {
+    pub key: tinydictate.platform.TalkKey
+    pub phase: Phase = .Idle
+    /// Other apps have already been told the talk key is up.
+    pub lifted: bool = false
+    /// Consecutive ticks on which Windows reported the talk key up.
+    pub misses: u32 = 0
+    /// Millisecond clock of the last press or tick, to notice sleep.
+    pub seen: u32 = 0
+    /// Keys of Ctrl + Win under the user's fingers, as `combo_bit`s; only kept outside `Idle`.
+    pub members: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub struct Step {
+    pub next: HookState
+    pub event: Option<tinydictate.platform.KeyEvent> = .None
+    /// Hide the event from other apps.
+    pub swallow: bool = false
+    /// Press these `combo_bit`s and then the swallowed key again.
+    pub replay: u32 = 0
+}
+
+/// A gap this long between 100 ms ticks means the PC slept.
+const SLEEP_GAP_MS: u32 = 3000
+/// One miss can be a tick racing the key itself.
+const MISSES_TO_RELEASE: u32 = 2
+
+pub fn step(s: HookState, input: HookInput) -> Step {
+    if s.key == .CtrlWin { return combo_step(s, input) }
+    match input {
+        .Key { class, down, chorded, now } => match class {
+            .Talk => if down { talk_down(s, chorded, now) } else { talk_up(s) },
+            // Its repeats would press Ctrl again while text is being typed.
+            .FakeCtrl => Step { next: s, swallow: down && owns_repeat(s) },
+            .Modifier => other_down(s, down, .None),
+            .Other => other_down(s, down, .Some(.UserInput)),
+        },
+        .TalkLifted => Step { next: HookState { lifted: s.phase != .Idle, ..s } },
+        .Click => other_down(s, true, .Some(.UserInput)),
+        .Tick { talk_down, away, now, .. } => tick(s, talk_down, away, now),
+        .Member { .. } => Step { next: s },
+    }
+}
+
+priv fn talk_down(s: HookState, chorded: bool, now: u32) -> Step {
+    if s.phase != .Idle {
+        // Auto-repeat. Passing it on would press the key again in the middle of typed text.
+        return Step { next: s, swallow: owns_repeat(s) || hides_key(s) }
+    }
+    if chorded { return Step { next: HookState { phase: .Chord, seen: now, ..s } } }
+    let next = HookState { key: s.key, phase: .Held, seen: now }
+    Step { next, event: .Some(.Pressed), swallow: hides_key(next) }
+}
+
+priv fn talk_up(s: HookState) -> Step {
+    let event: Option<tinydictate.platform.KeyEvent> = if s.phase == .Held { .Some(.Released) } else { .None }
+    Step { next: HookState { key: s.key }, event, swallow: hides_key(s) }
+}
+
+priv fn other_down(s: HookState, down: bool, idle: Option<tinydictate.platform.KeyEvent>) -> Step {
+    if !down { return Step { next: s } }
+    match s.phase {
+        .Held => Step { next: HookState { phase: .Cancelled, ..s }, event: .Some(.Interrupted) },
+        .Cancelled => Step { next: s },
+        .Idle | .Chord => Step { next: s, event: idle },
+    }
+}
+
+priv fn tick(s: HookState, talk_down: bool, away: bool, now: u32) -> Step {
+    if s.phase == .Idle { return Step { next: s } }
+    if away || slept(s, now) { return lose(s, .Interrupted) }
+    // Windows cannot say whether a key is really down once we hid it or lifted it.
+    let unknown = s.lifted || hides_key(s)
+    let misses: u32 = if talk_down || unknown { 0 } else { s.misses + 1 }
+    if misses >= MISSES_TO_RELEASE { return lose(s, .Released) }
+    Step { next: HookState { misses, seen: now, ..s } }
+}
+
+priv fn slept(s: HookState, now: u32) -> bool { now.wrapping_sub(s.seen) > SLEEP_GAP_MS }
+
+/// The key-up never arrived.
+priv fn lose(s: HookState, held: tinydictate.platform.KeyEvent) -> Step {
+    let event: Option<tinydictate.platform.KeyEvent> = if s.phase == .Held { .Some(held) } else { .None }
+    Step { next: HookState { key: s.key }, event }
+}
+
+priv fn owns_repeat(s: HookState) -> bool { s.phase == .Held }
+
+/// CapsLock is hidden from its press to its release, or it would toggle caps.
+priv fn hides_key(s: HookState) -> bool {
+    s.key == .CapsLock && (s.phase == .Held || s.phase == .Cancelled)
+}
+
+/// Letting go of a lone Alt opens the menu bar, and of a lone Win the Start menu, unless another
+/// key came in between.
+pub fn needs_menu_mask(key: tinydictate.platform.TalkKey) -> bool {
+    key == .LeftAlt || key == .RightAlt || key == .CtrlWin
+}
+
+/// 0 for a pair of keys.
+pub fn talk_vk(key: tinydictate.platform.TalkKey) -> u32 {
+    match key {
+        .RightCtrl => VK_RCONTROL,
+        .RightAlt => VK_RMENU,
+        .LeftAlt => VK_LMENU,
+        .F9 => VK_F9,
+        .CapsLock => VK_CAPITAL,
+        .CtrlWin | .CtrlOpt => 0,
+    }
+}
+
+pub fn classify(key: tinydictate.platform.TalkKey, vk: u32, scan: u32) -> KeyClass {
+    if vk == VK_LCONTROL && scan & SCAN_FAKE != 0 { return .FakeCtrl }
+    if key == .CtrlWin && combo_bit(vk) != 0 { return .Talk }
+    if vk == talk_vk(key) { return .Talk }
+    if is_modifier(vk) { .Modifier } else { .Other }
+}
+
+pub fn is_modifier(vk: u32) -> bool {
+    (vk >= VK_SHIFT && vk <= VK_MENU) || (vk >= VK_LSHIFT && vk <= VK_RMENU) || vk == VK_LWIN || vk == VK_RWIN
+}
+
+/// Set in the scan code of the LeftCtrl that comes with AltGr (0x21D).
+const SCAN_FAKE: u32 = 0x200
+
+/// One word, because the hook callback keeps its state in a C cell.
+pub fn pack(s: HookState) -> u64 {
+    let key: u64 = match s.key { .RightCtrl => 0, .RightAlt => 1, .LeftAlt => 2, .F9 => 3, .CapsLock => 4, .CtrlWin => 5, .CtrlOpt => 6 }
+    let phase: u64 = match s.phase { .Idle => 0, .Held => 1, .Cancelled => 2, .Chord => 3 }
+    let lifted: u64 = if s.lifted { 1 } else { 0 }
+    key | phase << 4 | lifted << 8 | (s.misses.to_u64() & 0xFF) << 16 | (s.members.to_u64() & 0xF) << 24 | s.seen.to_u64() << 32
+}
+
+pub fn unpack(w: u64) -> HookState {
+    let key: tinydictate.platform.TalkKey = match w & 0xF {
+        0 => .RightCtrl, 1 => .RightAlt, 2 => .LeftAlt, 3 => .F9, 4 => .CapsLock, 5 => .CtrlWin, _ => .CtrlOpt,
+    }
+    let phase: Phase = match (w >> 4) & 0xF { 0 => .Idle, 1 => .Held, 2 => .Cancelled, _ => .Chord }
+    HookState {
+        key, phase, lifted: (w >> 8) & 1 == 1,
+        misses: ((w >> 16) & 0xFF).to_u32(), seen: (w >> 32).to_u32(),
+        members: ((w >> 24) & 0xF).to_u32(),
+    }
+}

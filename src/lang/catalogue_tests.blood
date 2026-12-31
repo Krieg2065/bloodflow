@@ -1,0 +1,34 @@
+namespace tinydictate.lang
+
+test "every language has its pack, every code is there once" {
+    for i in 0..LANGUAGES.len() {
+        let l = LANGUAGES[i]
+        assert pack(l.pack) is .Some(_) && (l.other == "" || pack(l.other) is .Some(_))
+        assert l.english != "" && l.own != ""
+        for j in 0..i { assert LANGUAGES[j].code != l.code && LANGUAGES[j].english < l.english }
+    }
+    for p in PACKS {
+        assert languages_in(p.name).len() > 0 || p.name == "en-km"
+        assert p.sha256.len() == 64 && p.gz_bytes > 30_000_000 && p.raw_bytes > p.gz_bytes && p.raw_bytes < 50_000_000
+        assert p.url().starts_with("https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c")
+    }
+}
+
+test "packs hold their neighbours" {
+    let names = ""
+    for l in languages_in("fr-de") { names.push("${l.code} ") }
+    assert names == "fr de "
+    assert languages_in(BUILT_IN).len() == 3
+    let wanted = wanted_packs()
+    // en-fa repeats the Persian of its own pack.
+    assert wanted.len() == PACKS.len() - 2
+    for p in wanted { assert p.name != BUILT_IN && p.name != "en-fa" }
+}
+
+test "codes, labels and neighbours" {
+    assert base("sr_latn") == "sr" && base("zh-Hans") == "zh" && base("en") == "en"
+    assert short_label("no-Bokmål") == "NO" && short_label("yue") == "YUE" && short_label("ku-Sorani") == "KU"
+    assert is_close("ru", "uk") && is_close("sr_latn", "hr") && is_close("ar-EG", "ar") && is_close("no-Nynorsk", "da")
+    assert !is_close("en", "de") && !is_close("ru", "bg")
+    assert english_name("de") == "German" && english_name("xx") == "xx" && language("xx") is .None
+}

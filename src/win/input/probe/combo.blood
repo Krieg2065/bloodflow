@@ -1,0 +1,120 @@
+/// Ctrl + Win against the real hook. Presses only Ctrl, Win and a key that no program uses, so it
+/// needs no window and no focus, and types nothing.
+namespace tinydictate.win.input.probe
+
+const BOTH: [u32; 2] = [tinydictate.win.input.VK_LCONTROL, tinydictate.win.input.VK_LWIN]
+
+priv fn left_ctrl(down: bool) needs { tinydictate.win.input.HookSys } {
+    press(tinydictate.win.input.VK_LCONTROL, 0x1D, if down { 0 } else { UP })
+}
+
+priv fn left_win(down: bool) needs { tinydictate.win.input.HookSys } {
+    press(tinydictate.win.input.VK_LWIN, 0x5B, if down { EXTENDED } else { EXTENDED | UP })
+}
+
+/// Stands for any other key. Unmarked, so the hook takes it for the user's.
+priv fn other_tap() needs { tinydictate.win.input.HookSys } {
+    press(tinydictate.win.input.VK_MASK, 0, 0)
+    press(tinydictate.win.input.VK_MASK, 0, UP)
+}
+
+/// What `Typer` sends ahead of text.
+priv fn lift() needs { tinydictate.win.input.HookSys } {
+    let _ = tinydictate.win.input.send_keys(tinydictate.win.input.lift_modifiers(tinydictate.win.input.held_modifiers()))
+}
+
+priv fn let_go() needs { tinydictate.win.input.HookSys } {
+    for vk in tinydictate.win.input.held_modifiers() {
+        if vk == tinydictate.win.input.VK_LCONTROL { left_ctrl(false) }
+        if vk == tinydictate.win.input.VK_LWIN { left_win(false) }
+    }
+}
+
+priv fn expect_down(label: str, want: [u32]) needs { std.sys.Stdio, tinydictate.win.input.Kernel, tinydictate.win.input.HookSys } fails { Wrong } {
+    tinydictate.win.input.Kernel.sleep(60)
+    let got = tinydictate.win.input.held_modifiers()
+    say("  Windows sees ${got.len()} modifiers down, $label")
+    if got.view_of() != want { fail Wrong { why: "expected ${want.len()} modifiers down, $label" } }
+}
+
+fn combo_check()
+    needs {
+        std.sys.Stdio, WindowSys, tinydictate.win.input.Kernel, tinydictate.win.input.HookSys,
+        tinydictate.win.input.FocusSys, tinydictate.platform.Hotkey,
+    }
+    fails { tinydictate.platform.PlatformError, Wrong } {
+    wait_for_pause()?
+    if tinydictate.win.input.held_modifiers().len() != 0 { fail Wrong { why: "a modifier is already down" } }
+    let front = tinydictate.win.input.FocusSys.foreground()
+    tinydictate.platform.Hotkey.start(.CtrlWin)?
+    defer tinydictate.platform.Hotkey.stop()
+    defer let_go()
+    typed_hold()?
+    shortcut(false)?
+    shortcut(true)?
+    stop_mid_hold(false)?
+    stop_mid_hold(true)?
+    tinydictate.win.input.Kernel.sleep(300)
+    if tinydictate.win.input.FocusSys.foreground() != front { fail Wrong { why: "the foreground window changed" } }
+    say("foreground window unchanged, so Start stayed closed")
+}
+
+priv fn hold(lifted: bool)
+    needs { std.sys.Stdio, tinydictate.win.input.Kernel, tinydictate.win.input.HookSys, tinydictate.platform.Hotkey }
+    fails { Wrong } {
+    left_ctrl(true)
+    left_win(true)
+    expect_down("both held", BOTH)?
+    expect_events("both held", ["Pressed"])?
+    if lifted {
+        lift()
+        expect_down("lifted for typing", [])?
+    }
+}
+
+priv fn typed_hold()
+    needs { std.sys.Stdio, tinydictate.win.input.Kernel, tinydictate.win.input.HookSys, tinydictate.platform.Hotkey }
+    fails { Wrong } {
+    say("hold with typing")
+    hold(true)?
+    for _ in 0..5 { left_win(true) }
+    left_ctrl(true)
+    // Long enough for several of the hook's own checks.
+    tinydictate.win.input.Kernel.sleep(350)
+    expect_down("after auto-repeat", [])?
+    expect_events("during the hold", [])?
+    left_ctrl(false)
+    left_win(true)
+    expect_down("Ctrl let go, Win repeating", [])?
+    expect_events("Ctrl let go", ["Released"])?
+    left_win(false)
+    expect_down("both let go", [])?
+    expect_events("both let go", [])?
+}
+
+/// Another key must arrive with Ctrl and Win down, whether or not they were lifted before.
+priv fn shortcut(lifted: bool)
+    needs { std.sys.Stdio, tinydictate.win.input.Kernel, tinydictate.win.input.HookSys, tinydictate.platform.Hotkey }
+    fails { Wrong } {
+    say("shortcut, lifted before: $lifted")
+    hold(lifted)?
+    other_tap()
+    expect_down("other key pressed", BOTH)?
+    expect_events("other key pressed", ["Interrupted"])?
+    left_win(false)
+    left_ctrl(false)
+    expect_down("both let go", [])?
+    expect_events("both let go", [])?
+}
+
+priv fn stop_mid_hold(lifted: bool)
+    needs { std.sys.Stdio, tinydictate.win.input.Kernel, tinydictate.win.input.HookSys, tinydictate.platform.Hotkey }
+    fails { tinydictate.platform.PlatformError, Wrong } {
+    say("stop() during a hold, lifted before: $lifted")
+    hold(lifted)?
+    tinydictate.platform.Hotkey.stop()
+    left_ctrl(false)
+    left_win(false)
+    expect_down("both let go after stop", [])?
+    tinydictate.platform.Hotkey.start(.CtrlWin)?
+}

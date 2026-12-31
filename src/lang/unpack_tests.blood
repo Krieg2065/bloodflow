@@ -1,0 +1,60 @@
+namespace tinydictate.lang
+
+/// 200,000 bytes that pack well, packed.
+pub fn sample() -> (Vec<u8>, Vec<u8>) {
+    let raw: Vec<u8> = []
+    for i in 0..200_000u64 { raw.push((i * i / 7 % 251).to_u8()) }
+    let packed = std.compress.gzip.compress(raw)
+    (raw, packed)
+}
+
+pub fn sum_text(bytes: [u8]) -> str {
+    let sum = std.crypto.Sha256.new()
+    sum.update(bytes)
+    std.enc.hex_str(sum.finish())
+}
+
+priv fn job_in(dir: str, pack: Pack) -> UnpackJob {
+    UnpackJob { from: std.path.join(dir, "x.part"), part: std.path.join(dir, "x.tmp"), to: std.path.join(dir, "x.tzf"), pack: pack.clone() }
+}
+
+priv fn names(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ""
+    for e in std.sys.Fs.list(dir)? { out.push("${e.name} ") }
+    out
+}
+
+test "a good file is unpacked, a bad one leaves nothing" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.test.TempDir.with_prefix("unpack")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let u = Unpacker.open()
+        defer Unpacker.close(move u)
+        let (raw, packed) = sample()
+        let good = Pack { name: "x", gz_bytes: packed.len(), raw_bytes: raw.len(), sha256: sum_text(packed) }
+        std.sys.Fs.write(std.path.join(dir, "x.part"), packed.clone())?
+        let id = u.start(job_in(dir, good))
+        let problem: Option<UnpackProblem> = .None
+        while problem is .None { problem = u.poll(id) }
+        assert problem == .Some(UnpackProblem.None) && u.poll(id) is .None
+        assert names(dir)? == "x.tzf " && std.sys.Fs.read(std.path.join(dir, "x.tzf"))? == raw
+        std.sys.Fs.remove(std.path.join(dir, "x.tzf"))?
+        // Another sum, another size either way, half a file, no gzip, more behind it.
+        let cut = packed[..packed.len() / 2].to_vec()
+        let plain: Vec<u8> = [1, 2, 3]
+        let cases: Vec<(Vec<u8>, Pack)> = [
+            (packed.clone(), Pack { sha256: sum_text(raw), ..good.clone() }),
+            (packed.clone(), Pack { raw_bytes: raw.len() - 1, ..good.clone() }),
+            (packed.clone(), Pack { raw_bytes: raw.len() + 1, ..good.clone() }),
+            (cut.clone(), good.clone()),
+            (cut.clone(), Pack { gz_bytes: cut.len(), sha256: sum_text(cut), ..good.clone() }),
+            (plain.clone(), Pack { gz_bytes: 3, sha256: sum_text(plain), ..good.clone() }),
+        ]
+        for (bytes, pack) in cases {
+            std.sys.Fs.write(std.path.join(dir, "x.part"), bytes.clone())?
+            assert unpack(job_in(dir, pack)) == UnpackProblem.Damaged && names(dir)? == ""
+        }
+        assert unpack(job_in(dir, good)) == UnpackProblem.NoFile
+    }
+}

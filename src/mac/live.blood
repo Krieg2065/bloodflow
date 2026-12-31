@@ -1,0 +1,25 @@
+namespace tinydictate.mac
+
+priv const PATH_BYTES: u64 = 4096
+
+/// All macOS services: `provide { tinydictate.mac.Live } { .. }`.
+pub layer Live = {
+    MacSys, EventSys, DeskSys, HelperSys, UpdateSys, HotkeyLive, MicLive, SoundLive, TyperLive, ShellLive, DialogsLive, VaultLive, WebLive, DownloadsLive, ClipLive, ChordsLive, HelperLive, UpdaterLive
+}
+
+/// The program's own file, for programs that start it.
+pub fn program_path() -> str needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return "" }
+    let path: Vec<u8> = Vec.filled(PATH_BYTES, 0)
+    let len = MacSys.program(mut path)
+    text_of(path, len)
+}
+
+/// The app bundle's Contents/Resources, which holds `models/` and `sounds/` named as in `assets/`.
+/// For a bare program it is the folder the program is in. `""` when there is none.
+pub fn resource_dir() -> str needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return "" }
+    let path: Vec<u8> = Vec.filled(PATH_BYTES, 0)
+    let len = MacSys.resources(mut path)
+    text_of(path, len)
+}

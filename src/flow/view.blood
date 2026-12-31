@@ -1,0 +1,137 @@
+/// The window's frame: sidebar on the left, the open page on a raised sheet.
+namespace tinydictate.flow
+
+pub fn draw(s: Flow, mut v: ui.View<Msg>) {
+    let p = Palette.of(s.dark)
+    let ground = v.style(ui.Style { bg: .Some(p.ground), color: .Some(p.text) })
+    v.stack("window", ui.Box { h: .Fill, style: ground }) { mut v =>
+        v.col("frame", ui.Box { h: .Fill }) { mut v =>
+            top_bar(s, mut v, p)
+            v.row("body", ui.Box { h: .Fill, pad: ui.Insets { left: 6.0, top: if s.buttons.middle > 0.0 { 8.0 } else { 0.0 }, right: 10.0, bottom: 10.0 } }) { mut v =>
+                if s.sidebar { sidebar(s, mut v, p) }
+                let sheet = v.style(ui.Style { bg: .Some(p.sheet), radius: 20.0, border_w: 1.0, border: .Some(p.line), clip_children: true })
+                v.col("sheet", ui.Box { h: .Fill, style: sheet }) { mut v => draw_page(s, mut v, p) }
+            }
+        }
+        draw_dialog(s, mut v, p)
+        if s.toast != "" { toast(s, mut v, p) }
+    }
+}
+
+/// The open page's dialog, over the whole window.
+priv fn draw_dialog(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    match s.page {
+        .Dictionary => draw_shelf_dialog(s.dictionary.shelf, mut v, p, to_dictionary, close_dictionary)
+        .Snippets => draw_shelf_dialog(s.snippets.shelf, mut v, p, to_snippets, close_snippets)
+        .Transforms => draw_transform_dialog(s, mut v, p)
+        _ => {}
+    }
+}
+
+priv fn draw_page(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    match s.page {
+        .Home => draw_home(s, mut v, p)
+        .Notetaker => draw_notetaker(s, mut v, p)
+        .Insights => draw_insights(s, mut v, p)
+        .Dictionary => draw_dictionary(s, mut v, p)
+        .Snippets => draw_snippets(s, mut v, p)
+        .Style => draw_style(s, mut v, p)
+        .Transforms => draw_transforms(s, mut v, p)
+        .Scratchpad => draw_scratchpad(s, mut v, p)
+        .Settings => draw_settings(s, mut v, p)
+        .Help => draw_help(s, mut v, p)
+    }
+}
+
+/// The top bar's measures. The system's own buttons and ours share one middle, and ours begin after them.
+@derive(Copy)
+priv struct Bar { height: f32, left: f32, button: f32 }
+
+/// From the system's last button to ours; the picture in ours begins about 6 points later.
+const AFTER_BUTTONS: f32 = 10.0
+
+priv fn Bar.around(b: tinydictate.platform.WindowButtons) -> Bar {
+    if b.middle <= 0.0 { return Bar { height: 44.0, left: 12.0, button: 32.0 } }
+    Bar { height: 2.0 * b.middle, left: if b.end > 0.0 { b.end + AFTER_BUTTONS } else { 12.0 }, button: 28.0 }
+}
+
+pub fn Flow.place_buttons(mut s: Flow, b: tinydictate.platform.WindowButtons) {
+    if b == s.buttons { return }
+    s.buttons = b
+    s.stale = true
+}
+
+priv fn bar_button(mut v: ui.View<Msg>, p: Palette, bar: Bar, key: str, glyph: str, label: str, move msg: Msg) {
+    square_button(mut v, p, bar.button, key, glyph, label, move msg)
+}
+
+priv fn top_bar(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let bar = Bar.around(s.buttons)
+    v.row("top", ui.Box { h: .Fixed(bar.height), align: .Center, gap: 4.0, pad: ui.Insets { left: bar.left, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+        bar_button(mut v, p, bar, "sidebar", ICON_SIDEBAR, "Show or hide the sidebar", .ToggleSidebar)
+        // The page covers the Mac's title bar, so its double click arrives here.
+        if s.buttons.middle > 0.0 {
+            v.row("empty", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                // Not `on_click`, which would make the empty bar a stop for the Tab key.
+                v.on_drag({ e => if e.kind is .End { .Some(.ClickBar) } else { .None } })
+            }
+        } else { v.space() }
+        if s.status.meeting is .Some(m) { live_pill(s, m, mut v, p) }
+        bar_button(mut v, p, bar, "dark", if s.dark { ICON_SUN } else { ICON_MOON }, if s.dark { "Light mode" } else { "Dark mode" }, .ToggleDark)
+    }
+}
+
+/// On every page for as long as a meeting is recorded.
+priv fn live_pill(s: Flow, m: MeetingStatus, mut v: ui.View<Msg>, p: Palette) {
+    let st = v.style(ui.Style { bg: .Some(p.accent_wash), hover_bg: .Some(p.quiet), radius: 13.0, border_w: 1.0, border: .Some(p.accent), pad: ui.Insets.xy(11.0, 0.0) })
+    v.row("live", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, gap: 7.0, style: st }) { mut v =>
+        v.on_click(.ShowMeeting(m.id))
+        red_dot(mut v, p, 8.0)
+        say(mut v, "text", m.words(s.now_ms), 13.0, FACE_MEDIUM, p.text)
+    }
+}
+
+priv fn sidebar(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    v.col("sidebar", ui.Box { w: .Fixed(206.0), h: .Fill, gap: 4.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 4.0 } }) { mut v =>
+        v.row("brand", ui.Box { align: .Center, gap: 7.0, pad: ui.Insets { left: 9.0, top: 4.0, right: 0.0, bottom: 22.0 } }) { mut v =>
+            v.canvas("drop", ui.Size { w: 20.0, h: 24.0 }) { mut c, _t => draw_drop(mut c, p.accent) }
+            say(mut v, "name", "BloodFlow", 20.0, FACE_STRONG, p.text)
+        }
+        nav(mut v, p, "home", ICON_HOME, "Home", .Home, s.page == .Home)
+        nav(mut v, p, "notetaker", ICON_NOTETAKER, "Notetaker", .Notetaker, s.page == .Notetaker)
+        nav(mut v, p, "insights", ICON_INSIGHTS, "Insights", .Insights, s.page == .Insights)
+        nav(mut v, p, "dictionary", ICON_DICTIONARY, "Dictionary", .Dictionary, s.page == .Dictionary)
+        nav(mut v, p, "snippets", ICON_SNIPPETS, "Snippets", .Snippets, s.page == .Snippets)
+        nav(mut v, p, "style", ICON_STYLE, "Style", .Style, s.page == .Style)
+        nav(mut v, p, "transforms", ICON_TRANSFORMS, "Transforms", .Transforms, s.page == .Transforms)
+        nav(mut v, p, "scratchpad", ICON_SCRATCHPAD, "Scratchpad", .Scratchpad, s.page == .Scratchpad)
+        v.space()
+        rule(mut v, p, "rule")
+        nav(mut v, p, "settings", ICON_SETTINGS, "Settings", .Settings, s.page == .Settings)
+        nav(mut v, p, "help", ICON_HELP, "Help", .Help, s.page == .Help)
+    }
+}
+
+/// The mark: a drop made of sound bars.
+priv fn draw_drop(mut c: ui.canvas.Ctx, ink: ui.Color) {
+    let bars: [(f32, f32, f32); 5] = [(2.0, 13.0, 18.0), (6.0, 8.0, 21.0), (10.0, 2.0, 22.5), (14.0, 8.0, 21.0), (18.0, 13.0, 18.0)]
+    for (x, top, bottom) in bars {
+        c.line(ui.canvas.Pt { x, y: top }, ui.canvas.Pt { x, y: bottom }, ui.canvas.StrokeStyle { width: 2.4, ink })
+    }
+}
+
+priv fn nav(mut v: ui.View<Msg>, p: Palette, key: str, glyph: str, label: str, page: Page, on: bool) {
+    let st = v.style(ui.Style { radius: 9.0, bg: if on { .Some(p.quiet) } else { .None }, hover_bg: .Some(p.quiet), pad: ui.Insets.xy(9.0, 0.0) })
+    v.row(key, ui.Box { h: .Fixed(37.0), align: .Center, gap: 9.0, style: st }) { mut v =>
+        v.on_click(.Open(page))
+        icon(mut v, "icon", glyph, 16.0, p.text)
+        say(mut v, "label", label, 14.0, FACE_MEDIUM, p.text)
+    }
+}
+
+priv fn toast(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    v.col("toast", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(28.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(p.ink), color: .Some(p.on_ink), radius: 10.0, pad: ui.Insets.xy(16.0, 10.0), fade_enter: true, font: font(13.0, FACE_MEDIUM) })
+        v.row("box", ui.Box { w: .Hug, style: st }) { mut v => say(mut v, "text", s.toast, 13.0, FACE_MEDIUM, p.on_ink) }
+    }
+}

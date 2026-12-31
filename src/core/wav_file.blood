@@ -1,0 +1,95 @@
+/// Reading a long WAV file piece by piece, at any rate, as 16 kHz mono. The file is open only during a call.
+namespace tinydictate.core
+
+pub struct WavFile {
+    priv path: str
+    priv float: bool
+    /// Bytes per sample of one channel.
+    priv width: u64
+    priv channels: u64
+    priv rate: u64
+    /// Next byte to read, and the end of the sound.
+    priv at: u64
+    priv end: u64
+    priv resampler: Resampler
+}
+
+const HEADER_CHUNKS: u64 = 64
+
+pub fn WavFile.open(path: str) -> WavFile needs { std.sys.Fs } fails { WavError, std.sys.IoError } {
+    let size = std.sys.Fs.stat(path)?.len
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    read_header(fd, path, size)?
+}
+
+priv fn read_header(fd: std.os.Fd, path: str, size: u64) -> WavFile needs { std.sys.Fs } fails { WavError, std.sys.IoError } {
+    if size < 12 { fail WavError { what: "not a WAV file" } }
+    let head = std.sys.Fs.read_exact_at(fd, 0, 12)?
+    if !has_tag(head, 0, "RIFF") || !has_tag(head, 8, "WAVE") { fail WavError { what: "not a WAV file" } }
+    let format: Vec<u8> = []
+    let at: u64 = 12
+    for _ in 0..HEADER_CHUNKS {
+        if at + 8 > size { break }
+        let chunk = std.sys.Fs.read_exact_at(fd, at, 8)?
+        let from = at + 8
+        let to = std.num.min(from + std.bytes.load_u32_le(chunk, 4).to_u64(), size)
+        if has_tag(chunk, 0, "fmt ") { format = std.sys.Fs.read_exact_at(fd, from, std.num.min(to - from, 40))? }
+        if has_tag(chunk, 0, "data") {
+            if format.len() < 16 { fail WavError { what: "WAV format is missing" } }
+            return described(path, format, from, to)?
+        }
+        at = to + (to - from) % 2
+    }
+    fail WavError { what: "WAV file has no audio data" }
+}
+
+priv fn described(path: str, format: [u8], from: u64, to: u64) -> WavFile fails { WavError } {
+    let tag = u16_at(format, 0)
+    let kind = if tag == WAVE_FORMAT_EXTENSIBLE && format.len() >= 26 { u16_at(format, 24) } else { tag }
+    let bits = u16_at(format, 14)
+    let channels = u16_at(format, 2).to_u64()
+    let rate = std.bytes.load_u32_le(format, 4)
+    let known = (kind == WAVE_FORMAT_PCM && (bits == 16 || bits == 24 || bits == 32)) || (kind == WAVE_FORMAT_FLOAT && bits == 32)
+    if !known || channels == 0 || channels > 32 || rate < 8_000 || rate > 192_000 {
+        fail WavError { what: "this kind of WAV file is not supported; save it as 16-bit PCM" }
+    }
+    WavFile {
+        path: path.clone(), float: kind == WAVE_FORMAT_FLOAT, width: (bits / 8).to_u64(), channels, rate: rate.to_u64(),
+        at: from, end: to, resampler: Resampler.new(rate),
+    }
+}
+
+pub fn WavFile.length_ms(w: WavFile) -> i64 { ((w.end - w.at) / (w.width * w.channels) * 1000 / w.rate).to_i64() }
+
+/// Appends the next `ms` of sound. False when that was the last.
+pub fn WavFile.next(mut w: WavFile, ms: u64, mut out: Vec<f32>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let frame = w.width * w.channels
+    let bytes = std.num.min(w.rate * ms / 1000 * frame, (w.end - w.at) / frame * frame)
+    if bytes == 0 {
+        w.resampler.finish(mut out)
+        return false
+    }
+    let fd = std.sys.Fs.open(w.path, .Read)?
+    let read = try std.sys.Fs.read_exact_at(fd, w.at, bytes)
+    std.sys.Fs.close_quiet(move fd)
+    let data = read?
+    w.at += bytes
+    let mono: Vec<f32> = Vec.with_capacity(bytes / frame)
+    for i in 0..bytes / frame {
+        let sum: f32 = 0.0
+        for c in 0..w.channels { sum += w.sample(data, i * frame + c * w.width) }
+        mono.push(sum / w.channels.to_f32())
+    }
+    w.resampler.push(mono, mut out)
+    true
+}
+
+priv fn WavFile.sample(w: WavFile, data: [u8], at: u64) -> f32 {
+    if w.width == 3 {
+        let raw = (data[at].to_u32() << 8) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 24)
+        return raw.to_i32().to_f32() / 2_147_483_648.0
+    }
+    if w.width == 4 && !w.float { return std.bytes.load_u32_le(data, at).to_i32().to_f32() / 2_147_483_648.0 }
+    sample_at(data, at, w.float)
+}

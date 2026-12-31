@@ -1,0 +1,256 @@
+/// The tray menu: what it shows and what each choice does.
+namespace tinydictate.app
+
+const TOGGLE: u32 = 1
+const COPY_LAST: u32 = 2
+const ADD_TERM: u32 = 3
+const STREAM: u32 = 4
+const SOUNDS: u32 = 5
+const LOGIN: u32 = 6
+const ABOUT: u32 = 7
+const OPEN: u32 = 8
+const QUIT: u32 = 9
+const UNDO: u32 = 10
+const STOP_MEETING: u32 = 11
+const TALK_KEY: u32 = 100
+const MIC: u32 = 200
+const LANGUAGE: u32 = 400
+const DETECT: u32 = 399
+const MORE_LANGUAGES: u32 = 12
+const UPDATE: u32 = 13
+/// Two ids per vocabulary term: edit, then delete.
+const TERM: u32 = 1_000
+const MAX_MENU_TERMS: u64 = 200
+
+pub const HELP: str = "Hold the talk key, speak, and let go. Words appear at the cursor. Speech never leaves this computer."
+
+/// Only those that work on this system.
+pub fn talk_keys() -> Vec<(tinydictate.platform.TalkKey, str)> {
+    let all: Vec<(tinydictate.platform.TalkKey, str)> = [
+        (.CtrlWin, "Ctrl + Win"), (.CtrlOpt, "Ctrl + Option"), (.RightCtrl, "Right Ctrl"),
+        (.RightAlt, "Right Alt"), (.LeftAlt, "Left Alt"), (.F9, "F9"), (.CapsLock, "Caps Lock"),
+    ]
+    let out: Vec<(tinydictate.platform.TalkKey, str)> = []
+    for (key, label) in all { if tinydictate.core.talk_key_works(key) { out.push((key, label.clone())) } }
+    out
+}
+
+pub fn talk_key_label(key: tinydictate.platform.TalkKey) -> str {
+    for (k, label) in talk_keys() { if k == key { return label.clone() } }
+    ""
+}
+
+/// A plain choice, or with id 0 a heading.
+priv fn item(id: u32, label: str, depth: u32) -> tinydictate.platform.MenuItem {
+    tinydictate.platform.MenuItem { id, label: label.clone(), depth }
+}
+
+priv fn item_if(enabled: bool, id: u32, label: str, depth: u32) -> tinydictate.platform.MenuItem {
+    tinydictate.platform.MenuItem { id, label: label.clone(), enabled, depth }
+}
+
+priv fn choice(checked: bool, enabled: bool, id: u32, label: str) -> tinydictate.platform.MenuItem {
+    tinydictate.platform.MenuItem { id, label: label.clone(), checked, enabled, depth: 2 }
+}
+
+priv fn toggle(checked: bool, id: u32, label: str) -> tinydictate.platform.MenuItem {
+    tinydictate.platform.MenuItem { id, label: label.clone(), checked, depth: 1 }
+}
+
+priv fn line(depth: u32) -> tinydictate.platform.MenuItem {
+    tinydictate.platform.MenuItem { id: 0, label: "", separator: true, depth }
+}
+
+pub fn App.menu(mut a: App) -> Vec<tinydictate.platform.MenuItem> needs { tinydictate.platform.Mic } {
+    let out: Vec<tinydictate.platform.MenuItem> = []
+    if a.access == .Missing { out.push(item(OPEN, "Dictation needs Accessibility…", 0)) } else { out.push(item_if(false, 0, a.status(), 0)) }
+    let recording = a.phase == Phase.Recording
+    if a.meeting is .Some(m) { out.push(item_if(!m.stopping, STOP_MEETING, if m.file is .Some(_) { "Stop Transcribing the File" } else { "Stop Recording the Meeting" }, 0)) }
+    out.push(item(OPEN, "Open BloodFlow", 0))
+    out.push(item_if(recording || a.phase == Phase.Idle, TOGGLE, if recording { "Stop Dictation" } else { "Start Dictation" }, 0))
+    out.push(item_if(!a.last_transcript.is_empty(), COPY_LAST, "Copy Last Transcript", 0))
+    if a.tools.on { out.push(item_if(a.done is .Some(_), UNDO, "Undo Last Transform", 0)) }
+    out.push(line(0))
+    a.push_languages(mut out)
+    a.push_terms(mut out)
+    a.push_settings(mut out)
+    out.push(line(0))
+    if a.updates.step == .Ready { out.push(item_if(!a.is_engaged(), UPDATE, "Restart to Update", 0)) }
+    out.push(item(ABOUT, "How to Use", 0))
+    out.push(item(QUIT, "Quit BloodFlow", 0))
+    out
+}
+
+priv fn App.status(a: App) -> str {
+    match a.phase {
+        .Loading => "Loading speech model…",
+        .Unavailable => "Speech model not loaded",
+        .Idle => "Hold ${talk_key_label(a.settings.talk_key)} to dictate",
+        .Recording => "Listening…",
+        .Finalizing => "Finishing…",
+        .Meeting => if a.meeting is .Some(m) && m.file is .Some(_) { "Transcribing a file…" } else { "Recording a meeting…" },
+    }
+}
+
+priv fn App.push_terms(mut a: App, mut out: Vec<tinydictate.platform.MenuItem>) {
+    out.push(item(0, "Personal Vocabulary", 0))
+    out.push(item(ADD_TERM, "Add Term…", 1))
+    a.menu_terms = a.words.list()
+    if a.menu_terms.len() > 0 { out.push(line(1)) }
+    let shown = std.num.min(a.menu_terms.len(), MAX_MENU_TERMS)
+    for i in 0..shown {
+        let id = TERM + (i * 2).to_u32()
+        out.push(item(0, a.menu_terms[i], 1))
+        out.push(item(id, "Edit…", 2))
+        out.push(item(id + 1, "Delete…", 2))
+    }
+    if a.menu_terms.len() > shown { out.push(item_if(false, 0, "${a.menu_terms.len() - shown} more not shown", 1)) }
+}
+
+priv fn App.push_settings(mut a: App, mut out: Vec<tinydictate.platform.MenuItem>) needs { tinydictate.platform.Mic } {
+    let s = a.settings.clone()
+    let free = !a.busy() && a.phase != Phase.Meeting
+    out.push(item(0, "Settings", 0))
+    out.push(item(0, "Talk Key", 1))
+    let n: u32 = 0
+    for (key, label) in talk_keys() {
+        out.push(choice(key == s.talk_key, free, TALK_KEY + n, label))
+        n += 1
+    }
+    out.push(item(0, "Microphone", 1))
+    out.push(choice(s.microphone.is_empty(), free, MIC, "System Default"))
+    a.menu_mics = []
+    for device in tinydictate.platform.Mic.devices() ?? [] {
+        a.menu_mics.push(device.id.clone())
+        out.push(choice(device.id == s.microphone, free, MIC + a.menu_mics.len().to_u32(), device.name))
+    }
+    out.push(line(1))
+    out.push(toggle(s.stream_while_speaking, STREAM, "Type While Speaking"))
+    out.push(toggle(s.sounds, SOUNDS, "Sounds"))
+    out.push(toggle(s.launch_at_login, LOGIN, "Start at Login"))
+}
+
+/// The languages the user has ticked first, then the others that are here.
+priv fn App.push_languages(mut a: App, mut out: Vec<tinydictate.platform.MenuItem>) {
+    let s = a.settings.clone()
+    let free = !a.busy() && a.phase != Phase.Meeting
+    out.push(item(0, "Language: ${if s.detect { "Automatic" } else { tinydictate.lang.english_name(s.language) }}", 0))
+    let pick = tinydictate.platform.MenuItem { depth: 1, ..choice(s.detect, free && s.languages.len() > 1, DETECT, "Detect Automatically") }
+    out.push(pick)
+    out.push(line(1))
+    a.menu_languages = []
+    for code in s.languages { if a.languages.contains(code) { a.menu_languages.push(code.clone()) } }
+    let ticked = a.menu_languages.len()
+    for code in a.languages { if !a.menu_languages.contains(code) { a.menu_languages.push(code.clone()) } }
+    for i in 0..a.menu_languages.len() {
+        let code = a.menu_languages[i].clone()
+        if i == ticked && ticked > 0 { out.push(line(1)) }
+        let on = !s.detect && code == s.language
+        out.push(tinydictate.platform.MenuItem { depth: 1, ..choice(on, free, LANGUAGE + i.to_u32(), tinydictate.lang.english_name(code)) })
+    }
+    out.push(line(1))
+    out.push(item(MORE_LANGUAGES, "More Languages…", 1))
+}
+
+pub fn App.choose(mut a: App, mut r: tinydictate.core.Recognizer, id: u32)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.Shell, tinydictate.platform.Typer }
+{
+    match id {
+        TOGGLE => if a.phase == Phase.Recording { a.finish(mut r) } else { a.begin(mut r, true) },
+        OPEN => a.open_window(),
+        MORE_LANGUAGES => { a.show_languages = true; a.open_window() }
+        STOP_MEETING => { a.meeting_wish = .Some(.Stop) }
+        COPY_LAST => a.copy_last(),
+        UNDO => a.undo_later(),
+        ADD_TERM => a.edit_term(""),
+        STREAM => { a.settings.stream_while_speaking = !a.settings.stream_while_speaking; a.save_settings() }
+        SOUNDS => { a.settings.sounds = !a.settings.sounds; a.save_settings() }
+        LOGIN => a.toggle_login(),
+        ABOUT => tinydictate.platform.Shell.notify("Hold ${talk_key_label(a.settings.talk_key)} to dictate", HELP),
+        UPDATE => { a.updates.restart = true }
+        QUIT => { a.quit = true }
+        _ => a.choose_listed(id),
+    }
+}
+
+priv fn App.choose_listed(mut a: App, id: u32)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Shell }
+{
+    if id >= TERM {
+        let at = ((id - TERM) / 2).to_u64()
+        if at >= a.menu_terms.len() { return }
+        let term = a.menu_terms[at].clone()
+        if (id - TERM) % 2 == 0 { a.edit_term(term) } else { a.delete_term(term) }
+        return
+    }
+    // A setting can't change under a running dictation.
+    if a.busy() || a.phase == Phase.Meeting { return }
+    if id >= LANGUAGE {
+        let at = (id - LANGUAGE).to_u64()
+        if at < a.menu_languages.len() { a.settings.speak(a.menu_languages[at]) }
+    } else if id == DETECT {
+        a.settings.detect = a.settings.languages.len() > 1
+    } else if id >= MIC {
+        let at = (id - MIC).to_u64()
+        if at <= a.menu_mics.len() { a.settings.microphone = if at == 0 { "" } else { a.menu_mics[at - 1].clone() } }
+    } else if id >= TALK_KEY {
+        let keys = talk_keys()
+        let at = (id - TALK_KEY).to_u64()
+        if at < keys.len() { a.settings.talk_key = keys[at].0 }
+        a.listen()
+    } else { return }
+    a.save_settings()
+}
+
+/// (Re)starts the talk-key listener with the chosen key.
+pub fn App.listen(a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Shell } {
+    tinydictate.platform.Hotkey.stop()
+    try {
+        tinydictate.platform.Hotkey.start(a.settings.talk_key)?
+        a.log(.TalkKeyReady)
+    } catch {
+        // Without the permission the window and the menu say so, for as long as it is missing.
+        e => if tinydictate.platform.Hotkey.access() == .Fine { a.trouble(.Hotkey, "Talk key unavailable", e) } else { a.log(.SystemError { area: .Hotkey, code: e.code }) },
+    }
+}
+
+priv fn App.copy_last(a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer } {
+    if a.last_transcript.is_empty() { return }
+    try { tinydictate.platform.Typer.copy(a.last_transcript)? } catch { e => a.trouble(.Typing, "Could not copy", e) }
+}
+
+priv fn App.toggle_login(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell } {
+    let on = !a.settings.launch_at_login
+    try { tinydictate.platform.Shell.set_launch_at_login(on)? } catch {
+        e => {
+            a.trouble(.Shell, "Start at Login not changed", e)
+            return
+        }
+    }
+    a.settings.launch_at_login = on
+    a.save_settings()
+}
+
+/// Adds a term (`original` empty) or edits one, asking again until it is accepted or cancelled.
+priv fn App.edit_term(mut a: App, original: str) needs { std.sys.Clock, tinydictate.platform.Shell } {
+    let title = if original.is_empty() { "Add to Personal Vocabulary" } else { "Edit Term" }
+    let message = "A name or word BloodFlow should recognise, up to 40 characters."
+    let text = original.clone()
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    loop {
+        let .Some(answer) = tinydictate.platform.Shell.prompt(title, message, text) else { return }
+        text = answer.clone()
+        let result = if original.is_empty() { try a.words.add(answer, now) } else { try a.words.edit(original, answer, now) }
+        match result {
+            .Ok(_) => break,
+            .Err(e) => { message = e.message() }
+        }
+    }
+    a.term_edits.push(TermEdit { from: original.clone(), to: text.clone(), at_s: now })
+}
+
+priv fn App.delete_term(mut a: App, term: str) needs { tinydictate.platform.Shell } {
+    if !tinydictate.platform.Shell.confirm("Delete “$term”?", "This removes the term from your vocabulary.") { return }
+    let _ = a.words.remove(term)
+    a.term_edits.push(TermEdit { from: term.clone(), to: "", at_s: 0 })
+}

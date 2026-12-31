@@ -1,0 +1,105 @@
+namespace tinydictate.core
+
+/// `next` after `previous` in one input session.
+priv fn follow(previous: str, next: str) -> str {
+    let c = Continuation.new()
+    c.record(0, previous)
+    c.join(0, next, "") ?? "<none>"
+}
+
+test "the original app's join table" {
+    assert follow("Hello world", "how are you") == " how are you"
+    assert follow("Hello world.", "how are you") == " How are you"
+    assert follow("This is", "And that is it") == " and that is it"
+    assert follow("Check this:", "and that") == " and that"
+    assert follow("Done.", "PR is ready") == " PR is ready"
+    assert follow("See", ", then continue") == ", then continue"
+    assert follow("hello", " world") == " world"
+}
+
+test "user input, clearing and a first dictation stand alone" {
+    let c = Continuation.new()
+    assert c.join(0, "Hi", "") is .None
+    c.record(3, "Hello")
+    assert c.join(4, "And", "") is .None
+    assert c.join(3, "And", "") == .Some(" and")
+    c.clear()
+    assert c.join(3, "And", "") is .None
+}
+
+test "capitalisation" {
+    assert follow("He said \"stop.\"", "then he left") == " Then he left"
+    assert follow("we met", "John") == " John"
+    assert follow("or", "OR gate") == " OR gate"
+    assert follow("il dit", "Qu'il vient") == " qu'il vient"
+    assert follow("il dit", "L'homme") == " L'homme"
+    assert follow("Да.", "привет") == " Привет"
+    assert follow("Fini.", "été") == " Été"
+    assert follow("Done.", "3 more") == " 3 More"
+    assert follow("Done.", "42") == " 42"
+}
+
+test "brackets, line breaks and Chinese take no space" {
+    assert follow("(", "and") == "and"
+    assert follow("One.\n", "two") == "Two"
+    assert follow("你好", "世界") == "世界"
+    assert follow("你好。", "hello") == "Hello"
+    assert follow("用", "Python") == "Python"
+    assert follow("안녕", "하세요") == " 하세요"
+    assert follow("", "and") == "and" && follow("Hi.", "") == ""
+}
+
+test "spacing after text that was already there" {
+    assert needs_leading_space("word", "next", "") && needs_leading_space("end.", "Next", "")
+    assert needs_leading_space("5", "apples", "") && needs_leading_space("cafe\u{301}", "x", "")
+    assert !needs_leading_space("word ", "next", "") && !needs_leading_space("(", "next", "")
+    assert !needs_leading_space("word", ", next", "") && !needs_leading_space("word", " next", "")
+    assert !needs_leading_space("", "next", "") && !needs_leading_space("word", "", "")
+    assert !needs_leading_space("你", "好", "") && !needs_leading_space("。", "a", "")
+}
+
+test "placement prefers the continuation over the caret" {
+    let c = Continuation.new()
+    assert c.place(1, "word", "Next", "") == " Next"
+    assert c.place(1, "", "Next", "") == "Next"
+    assert c.place(1, "word", "", "") == ""
+    c.record(1, "This is")
+    assert c.place(1, "(", "And more", "") == " and more"
+    assert c.place(2, "(", "And more", "") == "And more"
+}
+
+priv fn follow_in(lang: str, previous: str, next: str) -> str {
+    let c = Continuation.new()
+    c.record(0, previous)
+    c.join(0, next, lang) ?? "<none>"
+}
+
+test "no space is put into Chinese, Japanese, Thai, Lao, Khmer or Burmese" {
+    assert follow_in("zh-Hans", "你好", "世界") == "世界" && follow_in("zh-Hans", "今天", "3点") == "3点"
+    assert follow_in("yue", "你好", "OK啦") == "OK啦" && follow_in("ja", "3", "時です") == "時です"
+    assert follow_in("ja", "今日は", "カタカナ") == "カタカナ"
+    assert follow_in("th", "สวัสดี", "ครับ") == "ครับ" && follow_in("th", "ราคา", "20 บาท") == "20 บาท"
+    assert follow_in("lo", "ສະບາຍດີ", "ຂອບໃຈ") == "ຂອບໃຈ"
+    assert follow_in("km", "សួស្តី", "អរគុណ") == "អរគុណ"
+    assert follow_in("my", "မင်္ဂလာပါ။", "ကျေးဇူး") == "ကျေးဇူး"
+    let c = Continuation.new()
+    c.record(0, "สวัสดี")
+    assert c.place_as_is(0, "ครับ", "th") == "ครับ"
+    // Korean has spaces, and so has Latin text inside a Japanese dictation.
+    assert follow_in("ko", "안녕", "하세요") == " 하세요" && follow_in("ja", "Mac", "mini") == " mini"
+}
+
+test "right-to-left and Indic text gets the space between words and nothing else" {
+    assert follow_in("ar", "مرحبا.", "كيف حالك") == " كيف حالك" && follow_in("ar", "نعم", "، شكرا") == "، شكرا"
+    assert follow_in("he", "שלום", "עולם") == " עולם" && follow_in("fa", "سلام؟", "خوبی") == " خوبی"
+    assert follow_in("hi", "नमस्ते।", "आप कैसे हैं") == " आप कैसे हैं"
+}
+
+test "capitals follow the language" {
+    // Words of the English list are other words elsewhere.
+    assert follow_in("de", "Er sagt", "So ist es") == " So ist es" && follow_in("en", "he says", "So it is") == " so it is"
+    assert follow_in("fr", "il dit", "Mais non") == " mais non" && follow_in("en", "we saw", "Sur") == " Sur"
+    assert follow_in("tr", "Tamam.", "istanbul") == " İstanbul" && follow_in("tr", "Tamam.", "ışık") == " Işık"
+    assert follow_in("ka", "კარგი.", "დიახ") == " დიახ"
+    assert follow_in("el", "Τι κάνεις;", "καλά") == " Καλά" && follow_in("hy", "Բարև։", "ինչպես") == " Ինչպես"
+}

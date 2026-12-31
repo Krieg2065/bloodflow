@@ -1,0 +1,38 @@
+/// The Mac layers for `platform/helper.blood`, over native/helper.m.
+namespace tinydictate.mac
+
+@target(os: "macos")
+pub extern service HelperSys {
+    fn start(program: [u8], mut detail: i64) -> u64 = "td_mac_helper_start"
+    fn send(id: u64, line: [u8]) -> bool = "td_mac_helper_send"
+    fn read(id: u64, mut out: [u8]) -> i64 = "td_mac_helper_read"
+    fn stop(id: u64) = "td_mac_helper_stop"
+    fn memory() -> u64 = "td_mac_memory"
+}
+
+/// Longer than any answer to a dictation.
+priv const LINE_CAP: u64 = 65_536
+priv const NOTHING_MORE: i64 = -2
+
+pub layer HelperLive: tinydictate.platform.Helper needs { HelperSys } {
+    let over: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([])
+
+    fn start(program: str) -> u64 fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        let detail: i64 = 0
+        let id = HelperSys.start(program, mut detail)
+        if id == 0 { fail status_error(FAILED, "start the clean-up helper", detail) }
+        id
+    }
+    fn send(id: u64, line: str) -> bool { if std.os.target() is .MacOs { HelperSys.send(id, line) } else { false } }
+    fn read(id: u64) -> Option<str> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let line: Vec<u8> = Vec.filled(LINE_CAP, 0)
+        let len = HelperSys.read(id, mut line)
+        if len == NOTHING_MORE { std.sync.Shared.with_mutex<Vec<u64>, ()>(over, { mut o => if !o.contains(id) { o.push(id) } }) }
+        if len < 0 { .None } else { .Some(text_of(line, len.to_u64())) }
+    }
+    fn is_running(id: u64) -> bool { !std.sync.Shared.with_mutex<Vec<u64>, bool>(over, { mut o => o.contains(id) }) }
+    fn stop(id: u64) { if std.os.target() is .MacOs { HelperSys.stop(id) } }
+    fn memory() -> u64 { if std.os.target() is .MacOs { HelperSys.memory() } else { 0 } }
+}

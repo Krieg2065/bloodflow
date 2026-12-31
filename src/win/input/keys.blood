@@ -1,0 +1,68 @@
+/// Builds the synthetic key batches, free of any Win32 call so that tests can inspect them.
+namespace tinydictate.win.input
+
+const INPUT_KEYBOARD: u32 = 1
+const KEYEVENTF_EXTENDED: u32 = 0x1
+const KEYEVENTF_UP: u32 = 0x2
+const KEYEVENTF_UNICODE: u32 = 0x4
+
+pub fn key_input(vk: u32, scan: u16, flags: u32) -> KeyInput {
+    KeyInput { kind: INPUT_KEYBOARD, pad: 0, vk: vk.to_u16(), scan, flags, time: 0, pad2: 0, extra: MARKER, tail: 0 }
+}
+
+/// Every modifier, in the order `held` masks use.
+pub const MODIFIERS: [u32; 8] = [VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN]
+
+/// Right-hand Ctrl and Alt and both Win keys carry the extended flag.
+priv fn extended(vk: u32) -> bool { vk == VK_RCONTROL || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN }
+
+/// A key that does nothing; between Alt down and Alt up it keeps menus closed.
+pub fn mask_tap() -> Vec<KeyInput> { [key_input(VK_MASK, 0, 0), key_input(VK_MASK, 0, KEYEVENTF_UP)] }
+
+/// Lifts the held modifiers so that the text after it is not read as shortcuts. They are not
+/// pressed again: if the user let go meanwhile, that would leave Ctrl stuck down.
+pub fn lift_modifiers(held: [u32]) -> Vec<KeyInput> {
+    if held.len() == 0 { return [] }
+    let out = mask_tap()
+    for vk in held {
+        let flags = if extended(vk) { KEYEVENTF_UP | KEYEVENTF_EXTENDED } else { KEYEVENTF_UP }
+        out.push(key_input(vk, 0, flags))
+    }
+    out
+}
+
+/// A press and release for each character. Both halves of a surrogate pair go down, then both up,
+/// as Windows itself sends them.
+pub fn text_keys(s: str) -> Vec<KeyInput> {
+    let units = std.utf16.utf8_to_utf16(typeable(s))
+    let out: Vec<KeyInput> = Vec.with_capacity(units.len() * 2)
+    let i: u64 = 0
+    while i < units.len() {
+        let width: u64 = if std.utf16.is_high_surrogate(units[i]) && i + 1 < units.len() { 2 } else { 1 }
+        for j in i..i + width { out.push(key_input(0, units[j], KEYEVENTF_UNICODE)) }
+        for j in i..i + width { out.push(key_input(0, units[j], KEYEVENTF_UNICODE | KEYEVENTF_UP)) }
+        i += width
+    }
+    out
+}
+
+/// Enter submits chats and runs commands, and Tab moves the focus, so each control character
+/// becomes one space. One for one, which keeps the caller's backspace counts right.
+pub fn typeable(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u: u32 = c
+        let control = u < 0x20 || (u >= 0x7F && u <= 0x9F) || u == 0x2028 || u == 0x2029
+        if control { out.push(" ") } else { out.push_char(c) }
+    }
+    out
+}
+
+pub fn backspace_keys(count: u64) -> Vec<KeyInput> {
+    let out: Vec<KeyInput> = Vec.with_capacity(count * 2)
+    for _ in 0..count {
+        out.push(key_input(VK_BACK, 0x0E, 0))
+        out.push(key_input(VK_BACK, 0x0E, KEYEVENTF_UP))
+    }
+    out
+}

@@ -1,0 +1,80 @@
+/// How `BloodFlow mcp` asks the running app. On Windows only one program can have the database open, and that is
+/// the app. A question is a small file in the user's own data folder; the app answers with another one next to it.
+namespace tinydictate.assistant
+
+pub const FOLDER: str = "assistant"
+const ASK: str = ".ask"
+const TOLD: str = ".told"
+/// A question longer than this is not one of ours.
+const MAX_ASK_BYTES: u64 = 1_048_576
+const ANSWER_MS: i64 = 5000
+const STEP_MS: i64 = 25
+
+@derive(std.Json)
+pub struct Question { name: str, arguments: str }
+
+@derive(std.Json)
+pub struct Reply { ok: bool, text: str }
+
+/// Answers every waiting question. Called by the app, a few times a second.
+pub fn answer_mail(dir: str) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    let folder = std.path.join(dir, FOLDER)
+    // No folder: nobody has asked yet.
+    let entries = (try std.sys.Fs.list(folder)).ok() ?? return
+    for e in entries {
+        if !e.name.ends_with(ASK) || !(e.kind is .File) { continue }
+        let path = std.path.join(folder, e.name)
+        let asked = (try std.sys.Fs.read_text(path)).ok()
+        // Gone first: a question must never be carried out twice.
+        if (try std.sys.Fs.remove(path)).is_err() { continue }
+        let reply = match asked {
+            .Some(text) if text.len() <= MAX_ASK_BYTES => match (try std.json.decode_bytes<Question>(text)) {
+                .Ok(q) => respond(q.name, q.arguments)
+                .Err(_) => refuse("BloodFlow did not understand the question.")
+            }
+            _ => refuse("BloodFlow could not read the question.")
+        }
+        let id = e.name[..(e.name.len() - ASK.len())].clone()
+        // The other side stops waiting by itself when this fails.
+        let _ = try std.sys.Fs.write(std.path.join(folder, "$id$TOLD"), std.bytes.of_str(std.json.encode(reply)))
+    }
+}
+
+/// Removes what an assistant that was stopped halfway left behind.
+pub fn clear_mail(dir: str) needs { std.sys.Fs } {
+    let folder = std.path.join(dir, FOLDER)
+    let entries = (try std.sys.Fs.list(folder)).ok() ?? return
+    for e in entries {
+        if e.name.ends_with(ASK) || e.name.ends_with(TOLD) { let _ = try std.sys.Fs.remove(std.path.join(folder, e.name)) }
+    }
+}
+
+/// Leaves a question for the app. Its id, for `collect`.
+pub fn post(dir: str, q: Question) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let folder = std.path.join(dir, FOLDER)
+    std.sys.Fs.make_dir_all(folder)?
+    let id = "${std.sys.Clock.wall().ns}"
+    std.sys.Fs.write(std.path.join(folder, "$id$ASK"), std.bytes.of_str(std.json.encode(q)))?
+    id
+}
+
+/// The answer once it is there. It is removed: it can hold the user's words.
+pub fn collect(dir: str, id: str) -> Option<Reply> needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(dir, FOLDER), "$id$TOLD")
+    let text = (try std.sys.Fs.read_text(path)).ok()?
+    let _ = try std.sys.Fs.remove(path)
+    .Some((try std.json.decode_bytes<Reply>(text)).ok() ?? refuse("BloodFlow's answer was damaged."))
+}
+
+/// Asks the app and waits a little.
+pub fn ask_app(dir: str, q: Question) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let id = (try post(dir, q)).ok() ?? return refuse("BloodFlow's data folder can't be written.")
+    for _ in 0..(ANSWER_MS / STEP_MS) {
+        if collect(dir, id) is .Some(reply) { return reply }
+        std.sys.Clock.sleep(std.time.millis(STEP_MS))
+    }
+    let _ = try std.sys.Fs.remove(std.path.join(std.path.join(dir, FOLDER), "$id$ASK"))
+    refuse("BloodFlow did not answer. Is it running?")
+}
+
+pub fn refuse(text: str) -> Reply { Reply { ok: false, text: text.clone() } }

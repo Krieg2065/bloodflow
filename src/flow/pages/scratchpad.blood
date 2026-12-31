@@ -1,0 +1,272 @@
+/// The Scratchpad page: quick notes, saved as they are typed or dictated.
+namespace tinydictate.flow
+
+pub struct ScratchpadState {
+    notes: Vec<Note> = []
+    query: str = ""
+    searching: bool = false
+    open: Option<OpenNote> = .None
+    /// The note deleted last, until the next one or until the page is left behind.
+    deleted: Option<Note> = .None
+    failed: bool = false
+}
+
+/// The note in the editor. Its id is 0 until there is something to save.
+pub struct OpenNote { id: i64, title: str, body: Area, saved_ms: i64 = 0 }
+
+pub enum ScratchpadMsg {
+    New
+    Open(i64)
+    Back
+    Refresh
+    Search
+    Query(str)
+    Title(str)
+    ToBody
+    Body(AreaInput)
+    Delete(i64)
+    Undo
+    Copy
+    Export
+}
+
+const TITLE_ID: str = "title"
+const BODY_ID: str = "text"
+
+/// Called when the page opens, and again after each dictation: the open note stays open.
+pub fn enter_scratchpad(mut s: Flow) needs { sql.Db } fails { sql.Error } {
+    s.scratchpad.failed = true
+    s.scratchpad.notes = find_notes(s.scratchpad.query)?
+    s.scratchpad.failed = false
+}
+
+pub fn on_scratchpad(mut s: Flow, move msg: ScratchpadMsg, mut cmds: ui.Cmds<Msg>) needs { sql.Db } fails { sql.Error } {
+    match move msg {
+        .New => {
+            s.scratchpad.open = .Some(OpenNote { id: 0, title: "", body: Area.of("") })
+            cmds.focus(note_part(BODY_ID))
+        }
+        .Open(id) => {
+            let .Some(n) = load_note(id)? else { return enter_scratchpad(mut s)? }
+            s.scratchpad.open = .Some(OpenNote { id, title: n.title.clone(), body: Area.of(n.body), saved_ms: n.updated_ms })
+            cmds.focus(note_part(BODY_ID))
+        }
+        .Back => {
+            // A note emptied by hand is gone, not kept as a blank row.
+            if s.scratchpad.open is .Some(n) && n.id != 0 && n.is_blank() { delete_note(n.id)? }
+            s.scratchpad.open = .None
+            enter_scratchpad(mut s)?
+        }
+        .Refresh => {
+            enter_scratchpad(mut s)?
+            s.say("Notes are up to date.", mut cmds)
+        }
+        .Search => {
+            s.scratchpad.searching = !s.scratchpad.searching
+            s.scratchpad.query = ""
+            enter_scratchpad(mut s)?
+            if s.scratchpad.searching { cmds.focus(list_part("search").child("field")) }
+        }
+        .Query(q) => {
+            s.scratchpad.query = move q
+            enter_scratchpad(mut s)?
+        }
+        .Title(t) => {
+            if s.scratchpad.open is .Some(_) { s.scratchpad.edit { mut n => n.title = t.clone() } }
+            s.save_open_note()?
+        }
+        .ToBody => cmds.focus(note_part(BODY_ID))
+        .Body(input) => s.edit_body(input)?
+        .Delete(id) => {
+            s.scratchpad.deleted = load_note(id)?
+            delete_note(id)?
+            s.scratchpad.open = .None
+            enter_scratchpad(mut s)?
+        }
+        .Undo => {
+            if std.mem.replace(mut s.scratchpad.deleted, .None) is .Some(n) { restore_note(n)? }
+            enter_scratchpad(mut s)?
+        }
+        .Copy => {
+            if s.scratchpad.open is .Some(n) { s.requests.push(.Copy(n.whole())) }
+            s.say("Note copied.", mut cmds)
+        }
+        .Export => if s.scratchpad.open is .Some(n) {
+            s.requests.push(.SaveText { name: file_name(n.name(), ".txt"), text: n.whole() })
+        }
+    }
+}
+
+priv fn ScratchpadState.edit(mut s: ScratchpadState, change: |mut OpenNote| -> ()) {
+    let .Some(n) = std.mem.replace(mut s.open, .None) else { return }
+    change(mut n)
+    s.open = .Some(move n)
+}
+
+priv fn Flow.edit_body(mut s: Flow, input: AreaInput) needs { sql.Db } fails { sql.Error } {
+    let reply = AreaReply.Nothing
+    s.scratchpad.edit { mut n => reply = n.body.on(input) }
+    match reply {
+        .Nothing => {}
+        .Changed => s.save_open_note()?
+        .Copy(text) => s.requests.push(.Copy(text.clone()))
+        .Cut(text) => {
+            s.requests.push(.Copy(text.clone()))
+            s.save_open_note()?
+        }
+        .Paste => s.wants_paste = true
+    }
+}
+
+/// Every change is written at once, so there is nothing to lose and no save button.
+priv fn Flow.save_open_note(mut s: Flow) needs { sql.Db } fails { sql.Error } {
+    let .Some(n) = s.scratchpad.open else { return }
+    if n.id == 0 && n.is_blank() { return }
+    let now = s.now_ms
+    let id = save_note(n.id, n.title, n.body.text, now)?
+    s.scratchpad.edit { mut n =>
+        n.id = id
+        n.saved_ms = now
+    }
+}
+
+pub fn OpenNote.is_blank(n: OpenNote) -> bool { n.title.trim().is_empty() && n.body.text.trim().is_empty() }
+
+priv fn OpenNote.name(n: OpenNote) -> str {
+    Note { id: n.id, title: n.title.clone(), body: n.body.text.clone(), created_ms: 0, updated_ms: 0 }.name()
+}
+
+/// Title and text as one, for the clipboard and for files.
+pub fn OpenNote.whole(n: OpenNote) -> str {
+    if n.title.trim().is_empty() { n.body.text.clone() } else { "${n.title.trim()}\n\n${n.body.text}" }
+}
+
+priv fn sheet_id() -> ui.Id { ui.key("window").child("frame").child("body").child("sheet") }
+priv fn note_part(key: str) -> ui.Id { sheet_id().child("note").child("column").child(key) }
+priv fn list_part(key: str) -> ui.Id { sheet_id().child("page").child("column").child(key) }
+
+pub fn draw_scratchpad(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    if s.scratchpad.open is .Some(n) { draw_note(s, n, mut v, p) } else { draw_notes(s, mut v, p) }
+}
+
+priv fn draw_notes(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let st = s.scratchpad
+    page(mut v, p, "Scratchpad", COLUMN, { mut _v => }) { mut v =>
+        banner(mut v, "For quick thoughts you want to come back to", "Type, or hold ${s.talk_key()} and say it. Notes stay on this computer.") { mut v =>
+            banner_button(mut v, "new", "Start new note", .Scratchpad(.New))
+        }
+        if st.deleted is .Some(n) { undo_bar(mut v, p, n.name(), .Scratchpad(.Undo)) }
+        v.col("recents", ui.Box { gap: 10.0 }) { mut v =>
+            v.row("head", ui.Box { align: .Center, gap: 2.0 }) { mut v =>
+                say(mut v, "title", "Recents", 15.0, FACE_STRONG, p.text)
+                v.space()
+                icon_button(mut v, p, "search", if st.searching { ICON_CLOSE } else { ICON_SEARCH }, "Search notes", .Scratchpad(.Search))
+                icon_button(mut v, p, "new", ICON_PLUS, "New note", .Scratchpad(.New))
+                icon_button(mut v, p, "refresh", ICON_REFRESH, "Read the notes again", .Scratchpad(.Refresh))
+            }
+        }
+        if st.searching { search_box(mut v, p, "Search notes", st.query, { move q => .Scratchpad(.Query(move q)) }) }
+        if st.failed {
+            empty(mut v, p, ICON_SCRATCHPAD, "Notes could not be read", "Choose Refresh to try again.")
+        } else if st.notes.len() == 0 && !st.query.trim().is_empty() {
+            empty(mut v, p, ICON_SEARCH, "Nothing found", "No note holds “${st.query.trim()}”.")
+        } else if st.notes.len() == 0 {
+            empty(mut v, p, ICON_SCRATCHPAD, "No notes yet", "Your notes will be listed here, the newest first.")
+        } else {
+            card(mut v, p, "list", 0.0, 0.0) { mut v =>
+                for i in 0..st.notes.len() { note_row(s, st.notes[i], i, mut v, p) }
+            }
+        }
+    }
+}
+
+pub fn Flow.talk_key(s: Flow) -> str { if s.status.talk_key.is_empty() { "the talk key" } else { s.status.talk_key.clone() } }
+
+priv fn note_row(s: Flow, n: Note, i: u64, mut v: ui.View<Msg>, p: Palette) {
+    if i > 0 { rule(mut v, p, "rule$i") }
+    let st = v.style(ui.Style { hover_bg: .Some(p.well), pad: ui.Insets.xy(18.0, 13.0) })
+    v.row_ix(i, ui.Box { align: .Center, gap: 14.0, style: st }) { mut v =>
+        v.on_click(.Scratchpad(.Open(n.id)))
+        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+            one_line(mut v, "name", n.name(), 14.0, FACE_MEDIUM, p.text)
+            let about = n.preview()
+            if !about.is_empty() { one_line(mut v, "about", about, 13.0, FACE_TEXT, p.soft) }
+        }
+        say(mut v, "when", s.zone.brief(n.updated_ms, s.now_ms), 12.0, FACE_TEXT, p.faint)
+        icon_button(mut v, p, "delete", ICON_DELETE, "Delete note", .Scratchpad(.Delete(n.id)))
+    }
+}
+
+/// Everything in the editor but the text itself, from the window's top edge to its bottom.
+const NOTE_FRAME: f32 = 246.0
+
+priv fn draw_note(s: Flow, n: OpenNote, mut v: ui.View<Msg>, p: Palette) {
+    let width = s.column_width(mut v, COLUMN)
+    let height = std.num.max(v.height() - NOTE_FRAME, 80.0)
+    v.col("note", ui.Box { h: .Fill, pad: ui.Insets.xy(40.0, 28.0) }) { mut v =>
+        v.col("column", ui.Box { max_w: COLUMN, gap: 14.0 }) { mut v =>
+            v.row("head", ui.Box { align: .Center, gap: 4.0, h: .Fixed(36.0) }) { mut v =>
+                button(mut v, p, "back", "All notes", .Quiet, .Scratchpad(.Back))
+                v.space()
+                say(mut v, "saved", if n.id == 0 { "Saved as you type" } else { "Saved ${s.zone.brief(n.saved_ms, s.now_ms)}" }, 12.0, FACE_TEXT, p.faint)
+                icon_button(mut v, p, "copy", ICON_COPY, "Copy note", .Scratchpad(.Copy))
+                icon_button(mut v, p, "export", ICON_DOWNLOAD, "Save as a text file", .Scratchpad(.Export))
+                if n.id != 0 { icon_button(mut v, p, "delete", ICON_DELETE, "Delete note", .Scratchpad(.Delete(n.id))) }
+            }
+            let st = v.style(ui.Style { font: font(25.0, FACE_STRONG), color: .Some(p.text), caret_ink: .Some(p.accent), pad: ui.Insets.xy(0.0, 6.0), bg: .Some(p.sheet) })
+            v.field(TITLE_ID, "Title", n.title, .{ h: .Fixed(44.0), style: st }) { move t => .Scratchpad(.Title(move t)) }
+            v.on_key(.Enter, ui.Mods {}, .Scratchpad(.ToBody))
+            let look = AreaLook { font: font(15.0, FACE_TEXT), line: 24.0, width, height, hint: "Type, or hold ${s.talk_key()} and speak", label: "Note" }
+            text_area(mut v, p, BODY_ID, n.body, look) { move e => .Scratchpad(.Body(move e)) }
+            let words = word_count(n.body.text)
+            say(mut v, "count", counted(words, "word", "words"), 12.0, FACE_TEXT, p.faint)
+        }
+    }
+}
+
+test "notes are found in any script, saved, deleted and put back" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let first = save_note(0, "", "Milk\nand bread", 10)?
+        let second = save_note(0, "Планы", "Позвонить", 20)?
+        assert find_notes("")?.len() == 2
+        assert find_notes("")?[0].id == second
+        assert find_notes("ПЛАН")?[0].id == second
+        assert find_notes("100%")?.len() == 0
+        assert save_note(first, "Shop", "Milk", 30)? == first
+        let kept = load_note(first)?
+        delete_note(first)?
+        assert load_note(first)? is .None
+        if kept is .Some(n) { restore_note(n)? }
+        assert load_note(first)? == kept
+    }
+}
+
+test "the editor saves what is typed, never an empty note, and undoes a deletion" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow { page: .Scratchpad, now_ms: 1000 }
+        let cmds = ui.Cmds.new<Msg>()
+        s.on(.Scratchpad(.New), mut cmds)
+        s.on(.Scratchpad(.Body(AreaInput { event: .Type("Hello"), scroll: 0.0 })), mut cmds)
+        s.on(.Scratchpad(.Title("Greeting")), mut cmds)
+        let saved = find_notes("")?
+        assert saved.len() == 1 && saved[0].body == "Hello" && saved[0].title == "Greeting"
+        s.on(.Scratchpad(.Export), mut cmds)
+        assert s.requests[0] is .SaveText { name, text } && name == "Greeting.txt" && text == "Greeting\n\nHello"
+        s.on(.Scratchpad(.Delete(saved[0].id)), mut cmds)
+        assert s.scratchpad.notes.len() == 0
+        s.on(.Scratchpad(.Undo), mut cmds)
+        assert s.scratchpad.notes.len() == 1
+        s.on(.Scratchpad(.New), mut cmds)
+        s.on(.Scratchpad(.Back), mut cmds)
+        assert s.scratchpad.notes.len() == 1
+    }
+}
+
+test "names and previews of notes, and file names" {
+    let n = Note { id: 1, title: "", body: "\n First words \nand more", created_ms: 0, updated_ms: 0 }
+    assert n.name() == "First words"
+    assert n.preview() == "and more"
+    assert file_name("a/b: \"c\"?..", ".txt") == "a b   c.txt"
+    assert file_name("", ".txt") == "Note.txt"
+    assert shorten("привет", 3) == "при…"
+}

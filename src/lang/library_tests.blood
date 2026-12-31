@@ -1,0 +1,101 @@
+namespace tinydictate.lang
+
+/// Three small packs under real names, and the bytes of the packed file, which is the same for all.
+priv fn small() -> (Vec<Pack>, Vec<u8>) {
+    let (raw, packed) = sample()
+    let packs: Vec<Pack> = []
+    for name in ["fr-de", "gu-bn-pa-si-or-as", "bn"] {
+        packs.push(Pack { name: name.clone(), gz_bytes: packed.len(), raw_bytes: raw.len(), sha256: sum_text(packed) })
+    }
+    (packs, packed)
+}
+
+/// Turns until nothing is being unpacked; the pack that arrived, or "".
+priv fn turns(mut l: Library, u: Unpacker) -> str needs { std.sys.Threads, std.sys.Fs, tinydictate.platform.Downloads } {
+    loop {
+        if l.turn(u) is .Some(name) { return name }
+        if !(l.stock.arriving is .Some(a) && a.unpacking) { return "" }
+    }
+}
+
+test "packs are fetched one after the other, checked and removed again" {
+    provide { std.sys.Host, std.sys.Threads.Live, FakeNetLive, FakeDownloads } {
+        let tmp = std.test.TempDir.with_prefix("library")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "languages")
+        let (packs, packed) = small()
+        let u = Unpacker.open()
+        defer Unpacker.close(move u)
+        let l = Library.open(dir, packs)
+        assert l.stock == Stock {} && l.stock.codes() == ["en", "ru", "uk"]
+        l.want("fr-de")
+        l.want("bn")
+        l.want("fr-de")
+        l.want("../evil")
+        l.want(BUILT_IN)
+        assert l.stock.queue.len() == 2 && l.stock.state("bn") == .Waiting && l.path_of("de") is .None
+        assert turns(mut l, u) == "" && l.stock.state("fr-de") == .Loading { percent: 0 }
+        let s = FakeNet.look()
+        assert s.url.ends_with("/models/fr-de.tzf.gz") && s.path.starts_with(dir)
+        s.state.got = (packed.len() + 1) / 2
+        FakeNet.set(s)
+        let _ = turns(mut l, u)
+        assert l.stock.state("fr-de") == .Loading { percent: 50 }
+        std.sys.Fs.write(s.path, packed.clone())?
+        net_ends(.None)
+        assert turns(mut l, u) == "fr-de" && l.stock.state("fr-de") == .Installed
+        assert l.stock.codes() == ["en", "fr", "de", "ru", "uk"]
+        assert l.path_of("de") == .Some(std.path.join(dir, "fr-de.tzf")) && l.path_of("en") == .Some("")
+        // The next one follows by itself, and can be stopped.
+        let _ = turns(mut l, u)
+        assert l.stock.state("bn") == .Loading { percent: 0 }
+        l.cancel("bn")
+        assert l.stock.state("bn") == .Absent && FakeNet.look().id == 0
+        // Found again after a restart, and gone once removed.
+        std.sys.Fs.write(std.path.join(dir, "bn-7.part"), [1])?
+        std.sys.Fs.write(std.path.join(dir, "bn.tzf"), [1])?
+        let again = Library.open(dir, packs)
+        assert again.stock.installed == ["fr-de"] && names(dir)? == "fr-de.tzf "
+        assert again.remove("fr-de") && names(dir)? == "" && again.stock.codes().len() == 3
+    }
+}
+
+test "a damaged file is refused, and a full disk or no connection ends the queue" {
+    provide { std.sys.Host, std.sys.Threads.Live, FakeNetLive, FakeDownloads } {
+        let tmp = std.test.TempDir.with_prefix("library")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let (packs, packed) = small()
+        let u = Unpacker.open()
+        defer Unpacker.close(move u)
+        let l = Library.open(dir, packs)
+        l.want("fr-de")
+        l.want("bn")
+        let _ = turns(mut l, u)
+        let bad = packed.clone()
+        bad[bad.len() / 2] = bad[bad.len() / 2] ^ 1
+        std.sys.Fs.write(FakeNet.look().path, bad)?
+        net_ends(.None)
+        assert turns(mut l, u) == "" && names(dir)? == ""
+        assert l.stock.state("fr-de") is .Failed(why) && why.contains("damaged") && l.stock.state("bn") == .Waiting
+        l.want("gu-bn-pa-si-or-as")
+        for problem in [tinydictate.platform.WebProblem.Offline, .DiskFull] {
+            let _ = turns(mut l, u)
+            net_ends(problem)
+            let _ = turns(mut l, u)
+            assert l.stock.state("bn") is .Failed(why) && !why.is_empty() && !l.stock.is_busy()
+            // Trying again forgets the old trouble.
+            l.want("bn")
+            assert l.stock.state("bn") == .Waiting
+        }
+        l.cancel_all()
+        assert !l.stock.is_busy() && l.stock.missing_bytes() > 1_000_000_000
+    }
+}
+
+test "a language is served by another pack that has it" {
+    let s = Stock { installed: ["gu-bn-pa-si-or-as"] }
+    assert s.pack_of("bn") == .Some("gu-bn-pa-si-or-as") && s.pack_of("pa") is .Some(_) && s.pack_of("fr") is .None && s.pack_of("xx") is .None
+    s.installed.push("bn")
+    assert s.pack_of("bn") == .Some("bn")
+}

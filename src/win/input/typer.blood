@@ -1,0 +1,70 @@
+/// `Typer` on Windows: marked `SendInput` batches into whatever has the focus.
+namespace tinydictate.win.input
+
+pub layer WinTyper: tinydictate.platform.Typer needs { Kernel, HookSys, FocusSys, SecureSys, ClipSys } {
+    let secure: std.cell.Cell<SecureRun> = secure_start()
+    defer secure_stop(secure)
+    fn focus() -> tinydictate.platform.FocusId { current_focus() }
+    fn is_secure() -> bool { focus_is_secure(secure) }
+    fn window_title() -> str { foreground_title() }
+    fn front_app() -> tinydictate.platform.FrontApp { foreground_app() }
+    fn backspace(count: u64) fails { tinydictate.platform.PlatformError } {
+        let left = count
+        while left > 0 {
+            let now = std.num.min(left, MAX_BACKSPACES)
+            type_keys(backspace_keys(now))?
+            left -= now
+        }
+    }
+    fn text(s: str) fails { tinydictate.platform.PlatformError } { type_keys(text_keys(s))? }
+    fn copy(s: str) fails { tinydictate.platform.PlatformError } { copy_text(s)? }
+}
+
+const KEY_INPUT_BYTES: i32 = 40
+const MAX_BACKSPACES: u64 = 256
+/// Keeps each batch short, and even, so that no press is separated from its release.
+const BATCH: u64 = 64
+
+/// Sends `keys` with every held modifier lifted, so that a held Ctrl cannot turn text into
+/// shortcuts. The lift goes first in the same `SendInput` call, and again in each later batch
+/// for a modifier pressed meanwhile.
+priv fn type_keys(keys: [KeyInput]) needs { Kernel, HookSys, FocusSys } fails { tinydictate.platform.PlatformError } {
+    if keys.len() == 0 { return }
+    if !foreground_reachable() {
+        fail tinydictate.platform.PlatformError { what: "type into an app that runs as administrator", code: 5 }
+    }
+    let at: u64 = 0
+    while at < keys.len() {
+        let end = batch_end(keys, at)
+        let batch = lift_modifiers(held_modifiers())
+        for k in keys[at..end] { batch.push(k) }
+        send_all(batch)?
+        at = end
+    }
+}
+
+/// Moves a cut that would fall between the halves of a surrogate pair.
+pub fn batch_end(keys: [KeyInput], at: u64) -> u64 {
+    let end = at + BATCH
+    if end >= keys.len() { return keys.len() }
+    // A pair is four events: high, low, high up, low up. Only its third can start a batch here.
+    let split = keys[end].flags & 0x2 != 0
+    if split { end + 2 } else { end }
+}
+
+priv fn send_all(batch: [KeyInput]) needs { Kernel, HookSys } fails { tinydictate.platform.PlatformError } {
+    Kernel.set_last_error(0)
+    let sent = send_keys(batch)
+    if sent.to_u64() != batch.len() {
+        let code = Kernel.last_error().to_i64()
+        fail tinydictate.platform.PlatformError { what: "type: Windows took $sent of ${batch.len()} key events", code }
+    }
+}
+
+pub fn send_keys(items: [KeyInput]) -> u32 needs { HookSys } {
+    HookSys.send_input(items.len().to_u32(), items, KEY_INPUT_BYTES)
+}
+
+pub fn held_modifiers() -> Vec<u32> needs { HookSys } {
+    [vk for vk in MODIFIERS if HookSys.async_key(vk.to_i32()) < 0]
+}

@@ -1,0 +1,297 @@
+/// `SystemAudio` on Windows: what the default loudspeaker plays, through WASAPI loopback.
+///
+/// Windows converts to `RATE` itself (`AUTOCONVERT`). While nothing plays, nothing is delivered. There is no permission
+/// to ask for. The app's own cues are part of the sound. Every WASAPI call is made on a thread of its own, which lives
+/// as long as one recording: a slow driver must not hold up the window. `read` only takes what lies ready.
+namespace tinydictate.win.input
+
+const CLSID_DEVICES: Guid = Guid { a: 0xBCDE_0395, b: 0xE52F, c: 0x467C, d: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E] }
+const IID_DEVICES: Guid = Guid { a: 0xA956_64D2, b: 0x9614, c: 0x4F35, d: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6] }
+const IID_AUDIO_CLIENT: Guid = Guid { a: 0x1CB9_AD4C, b: 0xDBFA, c: 0x4C32, d: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2] }
+const IID_CAPTURE_CLIENT: Guid = Guid { a: 0xC8AD_BD64, b: 0xE71E, c: 0x48A0, d: [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17] }
+
+/// Positions in the objects' tables of methods, from mmdeviceapi.h and audioclient.h.
+const SLOT_DEFAULT_DEVICE: u64 = 4
+const SLOT_ACTIVATE: u64 = 3
+const SLOT_DEVICE_ID: u64 = 5
+const SLOT_INITIALIZE: u64 = 3
+const SLOT_START: u64 = 10
+const SLOT_STOP: u64 = 11
+const SLOT_SERVICE: u64 = 14
+const SLOT_GET_BUFFER: u64 = 3
+const SLOT_RELEASE_BUFFER: u64 = 4
+const SLOT_NEXT_PACKET: u64 = 5
+
+const CLSCTX_ALL: u32 = 23
+/// The thread has no window, so it needs no apartment.
+const MULTITHREADED: u32 = 0
+const LOOPBACK: u32 = 0x0002_0000
+const AUTOCONVERT: u32 = 0x8000_0000
+const GOOD_CONVERSION: u32 = 0x0800_0000
+const FLAG_SILENT: u32 = 2
+/// Two seconds of slack if the sound thread stalls, in units of 100 ns.
+const SLACK: i64 = 20_000_000
+const RATE: u32 = 48_000
+const CHANNELS: u32 = 2
+/// More packets than the slack holds, so that one read always ends.
+const MOST_PACKETS: u64 = 1_000
+const PAUSE_MS: u32 = 20
+/// What may wait for `read` while the main thread is held up, by a file dialog for example: a minute.
+const MOST_UNREAD: u64 = 960_000
+
+/// Orders to the thread.
+const ORDER_STOP: u32 = 0
+const ORDER_READ: u32 = 1
+/// From the thread: this and an HRESULT, or else a number of 16-bit samples and the heap block that holds them.
+const SOUND_FAILED: u32 = 0
+const FOREVER: u32 = 0xFFFF_FFFF
+/// How often the default loudspeaker is compared with the recorded one.
+const LOOK_MS: u64 = 1_000
+
+shareable extern service SoundCall {
+    @indirect fn default_device(fp: u64, this: u64, flow: u32, role: u32, mut out: u64) -> i32
+    @indirect fn activate(fp: u64, this: u64, iid: Guid, context: u32, params: u64, mut out: u64) -> i32
+    @indirect fn get_ptr(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect fn initialize(fp: u64, this: u64, mode: u32, flags: u32, slack: i64, period: i64, format: WaveFormat, session: u64) -> i32
+    @indirect fn service(fp: u64, this: u64, iid: Guid, mut out: u64) -> i32
+    @indirect fn call(fp: u64, this: u64) -> i32
+    @indirect fn next_packet(fp: u64, this: u64, mut frames: u32) -> i32
+    @indirect fn get_buffer(fp: u64, this: u64, mut data: u64, mut frames: u32, mut flags: u32, position: u64, clock: u64) -> i32
+    @indirect fn release_buffer(fp: u64, this: u64, frames: u32) -> i32
+}
+
+pub shareable extern service SoundSys {
+    fn free_text(p: u64) = "CoTaskMemFree"
+    fn put_samples(to: Option<Addr>, @ptr from: [i16], bytes: u64) = "RtlMoveMemory"
+}
+
+shareable extern service SoundProcs {
+    @c_symbol("td_sound_thread")
+    fn thread() -> std.ffi.CFn<fn(u64) -> u32>
+}
+
+/// The open loudspeaker; all zeros when closed.
+@derive(Copy)
+priv struct Loopback { devices: u64 = 0, client: u64 = 0, capture: u64 = 0, looked: u64 = 0, com: bool = false }
+
+priv struct LoopState { open: Loopback, name: str, resampler: tinydictate.core.Resampler }
+
+/// The ports of the recording under way; zeros when closed. The thread closes them, once it is told to stop.
+@derive(Copy)
+priv struct SoundRun { orders: u64 = 0, sound: u64 = 0 }
+
+pub layer WinSound: tinydictate.platform.SystemAudio needs { WaveSys, Kernel, SoundProcs } {
+    let state: std.cell.Cell<SoundRun> = std.cell.Cell.new(SoundRun {})
+    defer stop_sound(state)
+    /// What goes wrong on the thread is reported by a later `read`.
+    fn open() fails { tinydictate.platform.PlatformError } {
+        stop_sound(state)
+        state.set(start_sound()?)
+    }
+    fn read(mut into: Vec<f32>) -> u64 fails { tinydictate.platform.PlatformError } { take_sound(state.get(), mut into)? }
+    fn is_muted() -> bool { false }
+    fn is_refused() -> bool { false }
+    fn close() { stop_sound(state) }
+}
+
+priv fn start_sound() -> SoundRun needs { Kernel, SoundProcs } fails { tinydictate.platform.PlatformError } {
+    let r = SoundRun { orders: Kernel.create_port(std.u64.MAX, 0, 0, 1), sound: Kernel.create_port(std.u64.MAX, 0, 0, 1) }
+    let id: u32 = 0
+    // Win32 handles fit in 32 bits, so both ports travel in the one thread argument.
+    let thread = if r.orders == 0 || r.sound == 0 { 0 } else { Kernel.create_thread(.None, 0, SoundProcs.thread(), addr(r.orders << 32 | r.sound), 0, mut id) }
+    if thread == 0 {
+        let code = Kernel.last_error().to_i64()
+        for port in [r.orders, r.sound] { if port != 0 { let _ = Kernel.close_handle(port) } }
+        fail tinydictate.platform.PlatformError { what: "Windows could not start listening to the loudspeaker.", code }
+    }
+    let _ = Kernel.close_handle(thread)
+    r
+}
+
+/// Does not wait: a slow driver may take its time to close.
+priv fn stop_sound(state: std.cell.Cell<SoundRun>) needs { Kernel } {
+    let r = state.get()
+    if r.orders == 0 { return }
+    state.set(SoundRun {})
+    let _ = Kernel.port_post(r.orders, ORDER_STOP, 0, .None)
+}
+
+priv fn take_sound(r: SoundRun, mut into: Vec<f32>) -> u64 needs { WaveSys, Kernel } fails { tinydictate.platform.PlatformError } {
+    if r.sound == 0 { return 0 }
+    let before = into.len()
+    while next_block(r.sound) is .Some((units, value)) {
+        if units == SOUND_FAILED { fail sound_error(code_of(value)) }
+        let raw: Vec<i16> = Vec.filled(units.to_u64(), 0)
+        WaveSys.get_samples(mut raw, addr(value), units.to_u64() * 2)
+        let _ = WaveSys.free(WaveSys.heap(), 0, value)
+        into.append_copy(to_mono(raw, 1))
+    }
+    if into.len() > before { let _ = Kernel.port_post(r.orders, ORDER_READ, 0, .None) }
+    into.len() - before
+}
+
+/// An HRESULT, which is negative, through a packet's unsigned number.
+pub fn packed(code: i64) -> u64 { (code + 0x1_0000_0000).to_u64() & 0xFFFF_FFFF }
+pub fn code_of(value: u64) -> i64 { if value >= 0x8000_0000 { value.to_i64() - 0x1_0000_0000 } else { value.to_i64() } }
+
+priv fn next_block(port: u64) -> Option<(u32, u64)> needs { Kernel } { take_packet(port, 0) }
+
+priv fn take_packet(port: u64, wait_ms: u32) -> Option<(u32, u64)> needs { Kernel } {
+    let kind: u32 = 0
+    let value: u64 = 0
+    let ov: u64 = 0
+    if Kernel.port_take(port, mut kind, mut value, mut ov, wait_ms) == 0 { return .None }
+    .Some((kind, value))
+}
+
+@c_fn("td_sound_thread")
+pub fn sound_thread(ports: u64) -> u32 {
+    provide { std.Unsafe, WaveSys, Kernel, SecureSys, ComCall, SoundCall, SoundSys } {
+        let r = SoundRun { orders: ports >> 32, sound: ports & 0xFFFF_FFFF }
+        let s = LoopState { open: Loopback {}, name: "", resampler: tinydictate.core.Resampler.new(RATE) }
+        try { record_sound(r, mut s)? } catch { tinydictate.platform.PlatformError { code, .. } => {
+            loop_close(mut s)
+            let _ = Kernel.port_post(r.sound, SOUND_FAILED, packed(code), .None)
+            while take_packet(r.orders, FOREVER) is .Some((order, _)) && order != ORDER_STOP {}
+        } }
+        loop_close(mut s)
+        // Nobody reads any more.
+        while next_block(r.sound) is .Some((units, value)) { if units != SOUND_FAILED { let _ = WaveSys.free(WaveSys.heap(), 0, value) } }
+        let _ = Kernel.close_handle(r.sound)
+        let _ = Kernel.close_handle(r.orders)
+        0
+    }
+}
+
+/// Until told to stop.
+priv fn record_sound(r: SoundRun, mut s: LoopState) needs { std.Unsafe, WaveSys, Kernel, SecureSys, ComCall, SoundCall, SoundSys } fails { tinydictate.platform.PlatformError } {
+    loop_open(mut s)?
+    let unread: u64 = 0
+    loop {
+        let samples: Vec<f32> = []
+        let _ = loop_read(mut s, mut samples)?
+        if samples.len() > 0 && unread + samples.len() <= MOST_UNREAD && hand_in(r.sound, samples) { unread += samples.len() }
+        let wait = PAUSE_MS
+        while take_packet(r.orders, wait) is .Some((order, _)) {
+            if order == ORDER_STOP { return }
+            unread = 0
+            wait = 0
+        }
+    }
+}
+
+/// The block belongs to whoever takes the packet.
+priv fn hand_in(port: u64, samples: [f32]) -> bool needs { WaveSys, Kernel, SoundSys } {
+    let units: Vec<i16> = [(std.num.clamp(x, -1.0, 1.0) * 32767.0).to_i16() for x in samples]
+    let block = WaveSys.alloc(WaveSys.heap(), 0, units.len() * 2)
+    if block == 0 { return false }
+    SoundSys.put_samples(addr(block), units, units.len() * 2)
+    if Kernel.port_post(port, units.len().to_u32(), block, .None) != 0 { return true }
+    let _ = WaveSys.free(WaveSys.heap(), 0, block)
+    false
+}
+
+priv fn loop_open(mut s: LoopState) needs { std.Unsafe, ComCall, SoundCall, Kernel, SecureSys, SoundSys } fails { tinydictate.platform.PlatformError } {
+    s.open.com = SecureSys.co_init(0, MULTITHREADED) >= 0
+    let hr = start_loopback(mut s)
+    if hr < 0 {
+        loop_close(mut s)
+        fail sound_error(hr.to_i64())
+    }
+}
+
+priv fn sound_error(hr: i64) -> tinydictate.platform.PlatformError {
+    tinydictate.platform.PlatformError { what: "Windows did not let BloodFlow listen to the loudspeaker.", code: hr }
+}
+
+/// Returns the first bad HRESULT, or 0. What was opened by then is in `s.open`.
+priv fn start_loopback(mut s: LoopState) -> i32 needs { std.Unsafe, ComCall, SoundCall, Kernel, SecureSys, SoundSys } {
+    let hr = SecureSys.co_create(CLSID_DEVICES, 0, CLSCTX_ALL, IID_DEVICES, mut s.open.devices)
+    if hr < 0 { return hr }
+    let device: u64 = 0
+    hr = SoundCall.default_device(vtable(s.open.devices, SLOT_DEFAULT_DEVICE), s.open.devices, 0, 0, mut device)
+    if hr < 0 { return hr }
+    s.name = device_name(device)
+    s.open.looked = Kernel.tick_ms()
+    hr = SoundCall.activate(vtable(device, SLOT_ACTIVATE), device, IID_AUDIO_CLIENT, CLSCTX_ALL, 0, mut s.open.client)
+    com_release(device)
+    if hr < 0 { return hr }
+    let client = s.open.client
+    hr = SoundCall.initialize(vtable(client, SLOT_INITIALIZE), client, 0, LOOPBACK | AUTOCONVERT | GOOD_CONVERSION, SLACK, 0, pcm16(RATE, CHANNELS), 0)
+    if hr < 0 { return hr }
+    hr = SoundCall.service(vtable(client, SLOT_SERVICE), client, IID_CAPTURE_CLIENT, mut s.open.capture)
+    if hr < 0 { return hr }
+    s.resampler = tinydictate.core.Resampler.new(RATE)
+    SoundCall.call(vtable(client, SLOT_START), client)
+}
+
+/// The device's own id, which tells one loudspeaker from another; "" when unknown.
+priv fn device_name(device: u64) -> str needs { std.Unsafe, SoundCall, SoundSys } {
+    let text: u64 = 0
+    if SoundCall.get_ptr(vtable(device, SLOT_DEVICE_ID), device, mut text) < 0 || text == 0 { return "" }
+    let units: Vec<u16> = []
+    for i in 0..MOST_NAME {
+        let unit = std.ffi.Ptr.from_raw<u16>(text).read_at(i)
+        units.push(unit)
+        if unit == 0 { break }
+    }
+    SoundSys.free_text(text)
+    from_wide(units)
+}
+
+const MOST_NAME: u64 = 512
+
+priv fn loop_read(mut s: LoopState, mut into: Vec<f32>) -> u64 needs { std.Unsafe, ComCall, SoundCall, WaveSys, Kernel, SecureSys, SoundSys } fails { tinydictate.platform.PlatformError } {
+    if s.open.capture == 0 { return 0 }
+    let before = into.len()
+    let hr = take_packets(mut s, mut into)
+    // Headphones were plugged in or taken out. Either way, go on with the loudspeaker of now.
+    if hr < 0 || has_moved(mut s) {
+        loop_close(mut s)
+        loop_open(mut s)?
+    }
+    into.len() - before
+}
+
+priv fn take_packets(mut s: LoopState, mut into: Vec<f32>) -> i32 needs { std.Unsafe, SoundCall, WaveSys } {
+    let c = s.open.capture
+    for _ in 0..MOST_PACKETS {
+        let waiting: u32 = 0
+        let hr = SoundCall.next_packet(vtable(c, SLOT_NEXT_PACKET), c, mut waiting)
+        if hr < 0 || waiting == 0 { return hr }
+        let data: u64 = 0
+        let frames: u32 = 0
+        let flags: u32 = 0
+        hr = SoundCall.get_buffer(vtable(c, SLOT_GET_BUFFER), c, mut data, mut frames, mut flags, 0, 0)
+        if hr < 0 || frames == 0 { return hr }
+        let units = (frames * CHANNELS).to_u64()
+        let raw: Vec<i16> = Vec.filled(units, 0)
+        if flags & FLAG_SILENT == 0 && data != 0 { WaveSys.get_samples(mut raw, addr(data), units * 2) }
+        hr = SoundCall.release_buffer(vtable(c, SLOT_RELEASE_BUFFER), c, frames)
+        s.resampler.push(to_mono(raw, CHANNELS.to_u64()), mut into)
+        if hr < 0 { return hr }
+    }
+    0
+}
+
+/// Whether Windows now plays through another loudspeaker.
+priv fn has_moved(mut s: LoopState) -> bool needs { std.Unsafe, ComCall, SoundCall, Kernel, SoundSys } {
+    let now = Kernel.tick_ms()
+    if now - s.open.looked < LOOK_MS { return false }
+    s.open.looked = now
+    let device: u64 = 0
+    if SoundCall.default_device(vtable(s.open.devices, SLOT_DEFAULT_DEVICE), s.open.devices, 0, 0, mut device) < 0 { return false }
+    let name = device_name(device)
+    com_release(device)
+    !name.is_empty() && name != s.name
+}
+
+priv fn loop_close(mut s: LoopState) needs { std.Unsafe, ComCall, SoundCall, SecureSys } {
+    let o = s.open
+    s.open = Loopback {}
+    if o.client != 0 { let _ = SoundCall.call(vtable(o.client, SLOT_STOP), o.client) }
+    com_release(o.capture)
+    com_release(o.client)
+    com_release(o.devices)
+    if o.com { SecureSys.co_uninit() }
+}

@@ -1,0 +1,69 @@
+namespace tinydictate.flow
+
+/// Monday 5 January 2026, 00:00 UTC
+const MONDAY: i64 = 1_767_571_200_000
+
+priv fn ics(events: str) -> str { "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n$BERLIN$events\r\nEND:VCALENDAR\r\n" }
+
+const BERLIN: str = "BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nBEGIN:DAYLIGHT\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nTZNAME:CEST\r\nDTSTART:19700329T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\nBEGIN:STANDARD\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nTZNAME:CET\r\nDTSTART:19701025T030000\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+
+priv fn event(body: str) -> str { "BEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Plan\r\n$body\r\nEND:VEVENT" }
+
+priv fn weeks(body: str, n: i64) -> Agenda { read_calendar(ics(body), Zone {}, MONDAY, MONDAY + n * 7 * DAY_MS) }
+
+/// Hours after `MONDAY` at which the meetings begin.
+priv fn hours(a: Agenda) -> Vec<i64> { [(e.start_ms - MONDAY) / HOUR_MS for e in a.events] }
+
+test "one meeting, with text unfolded, escapes undone and its link found" {
+    let a = weeks("BEGIN:VEVENT\r\nUID:1\r\nSUMMARY:Plans\\, and \r\n more\r\nDTSTART:20260106T090000Z\r\nDTEND:20260106T093000Z\r\nLOCATION:Room 4\r\nDESCRIPTION:Join\\nhttps://zoom.us/j/5?x=1 now\r\nBEGIN:VALARM\r\nDESCRIPTION:Reminder\r\nEND:VALARM\r\nEND:VEVENT", 1)
+    assert a.events == [Event { uid: "1", title: "Plans, and more", start_ms: MONDAY + 33 * HOUR_MS, end_ms: MONDAY + 33 * HOUR_MS + 30 * MINUTE_MS, place: "Room 4", link: "https://zoom.us/j/5?x=1" }]
+}
+
+test "times follow the zone in the file through daylight saving" {
+    let body = event("DTSTART;TZID=Europe/Berlin:20260105T100000\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY")
+    let a = read_calendar(ics(body), Zone {}, MONDAY, MONDAY + 91 * DAY_MS)
+    assert a.events.len() == 13
+    // 10:00 in Berlin is 9:00 UTC in winter and 8:00 from 29 March on.
+    assert (a.events[0].start_ms - MONDAY) % DAY_MS == 9 * HOUR_MS
+    assert (a.events[11].start_ms - MONDAY) % DAY_MS == 9 * HOUR_MS
+    assert (a.events[12].start_ms - MONDAY) % DAY_MS == 8 * HOUR_MS
+    assert a.events[0].end_ms - a.events[0].start_ms == HOUR_MS
+}
+
+test "a time without a zone, or with one the file leaves out, is on this computer's clock" {
+    let here = Zone { shifts: [Shift { from_ms: 0, offset_s: 7200 }] }
+    for start in ["DTSTART:20260105T100000", "DTSTART;TZID=Nowhere:20260105T100000"] {
+        let a = read_calendar(ics(event(start)), here, MONDAY, MONDAY + DAY_MS)
+        assert a.events.len() == 1 && a.events[0].start_ms == MONDAY + 8 * HOUR_MS
+    }
+}
+
+test "daily and weekly repeats, with intervals, days, counts and ends" {
+    assert hours(weeks(event("DTSTART:20251201T080000Z\r\nRRULE:FREQ=DAILY;INTERVAL=3"), 1)) == [32, 104]
+    assert hours(weeks(event("DTSTART:20260105T080000Z\r\nRRULE:FREQ=DAILY;COUNT=2"), 1)) == [8, 32]
+    assert hours(weeks(event("DTSTART:20260105T080000Z\r\nRRULE:FREQ=DAILY;UNTIL=20260106T080000Z"), 1)) == [8, 32]
+    assert hours(weeks(event("DTSTART:20260107T080000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR"), 2)) == [56, 104, 176, 224, 272]
+    assert hours(weeks(event("DTSTART:20251222T080000Z\r\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO"), 3)) == [8, 344]
+    assert hours(weeks(event("DTSTART:20260101T080000Z\r\nRRULE:FREQ=DAILY;BYDAY=MO,TU"), 1)) == [8, 32]
+}
+
+test "left out, moved and cancelled meetings" {
+    let series = "DTSTART:20260105T080000Z\r\nDTEND:20260105T090000Z\r\nRRULE:FREQ=DAILY;COUNT=5\r\nEXDATE:20260106T080000Z"
+    let moved = event("RECURRENCE-ID:20260107T080000Z\r\nDTSTART:20260107T120000Z\r\nDTEND:20260107T130000Z")
+    let off = event("RECURRENCE-ID:20260108T080000Z\r\nDTSTART:20260108T080000Z\r\nSTATUS:CANCELLED")
+    assert hours(weeks("${event(series)}\r\n$moved\r\n$off", 1)) == [8, 60, 104]
+    assert weeks(event("DTSTART:20260106T080000Z\r\nSTATUS:CANCELLED"), 1).events.len() == 0
+}
+
+test "whole days are no meetings, one that began earlier still counts, and monthly repeats are owned up to" {
+    assert weeks(event("DTSTART;VALUE=DATE:20260106\r\nDTEND;VALUE=DATE:20260107"), 1).events.len() == 0
+    assert hours(weeks(event("DTSTART:20260104T230000Z\r\nDTEND:20260105T010000Z"), 1)) == [-1]
+    let a = weeks(event("DTSTART:20260106T080000Z\r\nRRULE:FREQ=MONTHLY"), 8)
+    assert a.events.len() == 1 && a.partly == 1
+}
+
+test "nonsense is no calendar and does no harm" {
+    for text in ["", "BEGIN:VEVENT", "<html></html>", "BEGIN:VEVENT\nDTSTART:2026\nEND:VEVENT", "BEGIN:VEVENT\nDTSTART:99999999T999999\nRRULE:FREQ=DAILY;INTERVAL=0\nEND:VEVENT"] {
+        assert read_calendar(text, Zone {}, MONDAY, MONDAY + DAY_MS).events.len() == 0
+    }
+}

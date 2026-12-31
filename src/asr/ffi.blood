@@ -1,0 +1,81 @@
+/// Raw bindings to the tinyasr C API (`tinyasr.h`, version 10). Application code uses `Model`,
+/// `Live` and `Model.transcribe`; `Engine` is public only so that `main` can provide it.
+///
+/// `shareable`: the library is thread-safe per object, and one model may serve several threads.
+/// A returned `CStr` belongs to its object and is valid only until the next call on that object.
+/// `tinyasr_set_parallel_for` is not bound: the built-in thread pool covers this app.
+namespace tinydictate.asr
+
+@repr(transparent) @derive(Copy)
+pub struct ModelPtr { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+pub struct SessionPtr { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+pub struct FilePtr { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+pub struct LidPtr { priv raw: u64 }
+
+pub shareable extern service Engine {
+    fn version() -> u32 = "tinyasr_version"
+
+    fn load_file(asr: std.ffi.CStr, vad: std.ffi.CStr, mut err: [u8]) -> Option<ModelPtr> = "tinyasr_load_file"
+    fn set_para_file(m: ModelPtr, path: std.ffi.CStr, mut err: [u8]) -> i32 = "tinyasr_set_para_file"
+    fn set_threads(m: ModelPtr, n: u32) = "tinyasr_set_threads"
+    fn free(m: ModelPtr) = "tinyasr_free"
+    fn chunk_ms(m: ModelPtr) -> u32 = "tinyasr_chunk_ms"
+    fn lang_count(m: ModelPtr) -> u32 = "tinyasr_lang_count"
+    fn lang(m: ModelPtr, i: u32) -> Option<std.ffi.CStr> = "tinyasr_lang"
+
+    /// `clock` is an optional C callback; this binding always passes `.None`.
+    fn session_new(
+        m: ModelPtr,
+        lang: std.ffi.CStr,
+        clock: Option<std.ffi.Ptr<u8>>,
+        beam: u32,
+        low_cpu: i32,
+        mut err: [u8],
+    ) -> Option<SessionPtr> = "tinyasr_session_new"
+    fn session_push(s: SessionPtr, pcm: [f32]) -> Option<std.ffi.CStr> = "tinyasr_session_push"
+    fn session_finish(s: SessionPtr) -> Option<std.ffi.CStr> = "tinyasr_session_finish"
+    fn session_lang(s: SessionPtr) -> Option<std.ffi.CStr> = "tinyasr_session_lang"
+    fn session_set_context(
+        s: SessionPtr,
+        title: Option<std.ffi.CStr>,
+        description: Option<std.ffi.CStr>,
+        caption: Option<std.ffi.CStr>,
+        score: f32,
+    ) = "tinyasr_session_set_context"
+    fn session_free(s: SessionPtr) = "tinyasr_session_free"
+
+    fn file_new(m: ModelPtr, lang: std.ffi.CStr, beam: u32, mut err: [u8]) -> Option<FilePtr> = "tinyasr_file_new"
+    fn file_set_context(
+        f: FilePtr,
+        title: Option<std.ffi.CStr>,
+        description: Option<std.ffi.CStr>,
+        caption: Option<std.ffi.CStr>,
+        score: f32,
+    ) = "tinyasr_file_set_context"
+    fn file_push(f: FilePtr, pcm: [f32]) = "tinyasr_file_push"
+    fn file_finish(f: FilePtr) = "tinyasr_file_finish"
+    fn file_lang(f: FilePtr) -> Option<std.ffi.CStr> = "tinyasr_file_lang"
+    fn file_next(f: FilePtr) -> Option<std.ffi.CStr> = "tinyasr_file_next"
+    fn file_progress(f: FilePtr) -> f32 = "tinyasr_file_progress"
+    fn file_position(f: FilePtr) -> f32 = "tinyasr_file_position"
+    fn file_free(f: FilePtr) = "tinyasr_file_free"
+
+    // tinylid.h, in the same library. A detector may serve several threads.
+    fn lid_load(model: [u8]) -> Option<LidPtr> = "tinylid_load"
+    fn lid_free(m: LidPtr) = "tinylid_free"
+    fn lid_count(m: LidPtr) -> u32 = "tinylid_num_languages"
+    fn lid_language(m: LidPtr, i: u32) -> Option<std.ffi.CStr> = "tinylid_language"
+    fn lid_set_threads(m: LidPtr, n: u32) = "tinylid_set_threads"
+    fn lid_set_vad(m: LidPtr, vad: [u8]) -> i32 = "tinylid_set_vad"
+    /// `probs` holds `lid_count` numbers.
+    fn lid_predict(m: LidPtr, pcm: [f32], rate: u32, exact: i32, @ptr mut probs: [f32]) -> i32 = "tinylid_predict_parallel"
+    fn lid_restrict(m: LidPtr, @ptr probs: [f32], langs: std.ffi.CStr, @ptr mut out: [f32]) -> i32 = "tinylid_restrict"
+    /// `out` has room for as many samples as `pcm`.
+    fn lid_speech(m: LidPtr, pcm: [f32], @ptr mut out: [f32]) -> i64 = "tinylid_speech"
+}

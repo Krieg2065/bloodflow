@@ -1,0 +1,114 @@
+/// Which dictations a model should look at, and in what pieces.
+namespace tinydictate.clean
+
+/// Longer texts always go to the model: more can be wrong in them, and nobody expects them at once.
+const LONG_WORDS: u64 = 30
+/// Without any punctuation a text of so many words needs help.
+const BARE_WORDS: u64 = 8
+/// A piece is closed at the first sentence end after so many words.
+const PIECE_WORDS: u64 = 40
+/// A piece this long has no sentence ends to cut at, and would not fit into the model's memory.
+const MOST_WORDS: u64 = 160
+
+/// Whether there is anything a model could clean up. Most short dictations have nothing, and are typed at once.
+pub fn needs_model(text: str, lang: str) -> bool {
+    let s = plain_words(text)
+    if s.len() < 2 || s.len() > MOST_WORDS || text.contains("\n") { return false }
+    if s.len() >= LONG_WORDS { return true }
+    let paused = false
+    let cues = Cues.of(lang)
+    for i in 0..s.len() {
+        if s[i].gap != NO_PAUSE { paused = true }
+        if is_filler(s[i].w, lang) || i > 0 && cues.at(s, i) is .Some(_) { return true }
+        // The same two words again within a few: a new start, perhaps.
+        for k in (i + 1)..std.num.min(i + 9, s.len() - std.num.min(1, s.len())) {
+            if i + 1 < k && s[k].w == s[i].w && s[k + 1].w == s[i + 1].w && !(is_small_word(s[i].w) && is_small_word(s[i + 1].w)) { return true }
+        }
+        if s[i].w == "you" && i + 1 < s.len() && s[i + 1].w == "know" && s[i].gap == PAUSE { return true }
+    }
+    s.len() >= BARE_WORDS && !paused && !ends_with_stop(text)
+}
+
+priv fn ends_with_stop(text: str) -> bool {
+    let t = std.text.trim(text).clone()
+    for mark in [".", "!", "?", "…", "。", "！", "？"] { if t.ends_with(mark) { return true } }
+    false
+}
+
+/// A long text cut at sentence ends; joined they are the text again. A sentence that takes something back, or says the
+/// last one again, stays with the one before it.
+pub fn pieces(text: str, lang: str) -> Vec<str> {
+    let sentences = sentences_of(text)
+    let cues = Cues.of(lang)
+    let out: Vec<str> = []
+    let open = ""
+    let count: u64 = 0
+    let last: Vec<Tok> = []
+    for s in sentences {
+        let w = plain_words(s)
+        if count >= PIECE_WORDS && !continues(last, w, cues) {
+            out.push(std.mem.replace(mut open, ""))
+            count = 0
+        }
+        open.push(s)
+        count += w.len()
+        last = w
+    }
+    if !open.is_empty() { out.push(open) }
+    out
+}
+
+/// Each with the blanks after it.
+priv fn sentences_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    let ended = false
+    let blank = false
+    while at < text.len() {
+        let d = std.text.scalar_at(text, at)
+        let c = std.text.Char(d)
+        let space = std.text.is_whitespace(c)
+        let wide = d == 0x3002 || d == 0xFF01 || d == 0xFF1F
+        if ended && blank && !space {
+            out.push(text[from..at].clone())
+            from = at
+            ended = false
+        }
+        if !space { ended = d == '.' || d == '!' || d == '?' || d == 0x2026 || wide || ended && !blank && !std.text.is_alphanumeric(c) }
+        blank = space || wide
+        at += if d < 0x80 { 1 } else if d < 0x800 { 2 } else if d < 0x10000 { 3 } else { 4 }
+    }
+    if from < text.len() { out.push(text[from..].clone()) }
+    out
+}
+
+priv fn continues(before: [Tok], next: [Tok], cues: Cues) -> bool {
+    if next.len() == 0 { return true }
+    let both: Vec<Tok> = [Tok { w: "." }]
+    for i in 0..next.len() { both.push(Tok { w: next[i].w.clone(), gap: if i == 0 { STOP } else { next[i].gap } }) }
+    for i in 1..std.num.min(both.len(), 4) { if cues.at(both, i) is .Some(_) { return true } }
+    if next.len() < 2 { return false }
+    for i in 1..before.len() { if before[i - 1].w == next[0].w && before[i].w == next[1].w { return true } }
+    false
+}
+
+test "only what could be cleaned goes to the model" {
+    let clean = ["Thanks, that works for me.", "I actually like this design.", "Yes.", "", "Is it Tuesday or Wednesday?", "No, I do not want to go there.", "He said no, and then he left.", "Привет, как дела?"]
+    for t in clean { assert !needs_model(t, "en") }
+    let messy = ["My dog. No, I mean my cat.", "On Tuesday, no, Wednesday.", "Um, fine then.", "I want to, I just want to go.", "so we meet tomorrow at the station and go", "We can, you know, wait."]
+    for t in messy { assert needs_model(t, "en") }
+    assert needs_model("Am Montag, nein, am Dienstag.", "de") && !needs_model("Er kommt um drei Uhr.", "de")
+}
+
+test "long texts are cut at sentence ends, a correction stays with its sentence" {
+    let long = ""
+    for i in 1..10 { long.push("Day $i was a long walk along the river. ") }
+    let one = "${long}The dog was brown. No, I mean black. It ran away."
+    let p = pieces(one, "en")
+    assert p.len() == 3 && std.text.join(p, "") == one
+    for piece in p { assert !piece.starts_with("No,") }
+    assert pieces("Short. Text", "en").len() == 1 && pieces("", "en").len() == 0
+    let edge = "${long[..(40 * 5)]}No, wait, a short time. Then home."
+    assert pieces(edge, "en")[0].contains("No, wait")
+}

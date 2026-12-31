@@ -1,0 +1,150 @@
+/// The app's state on the main thread. `tick` in `loop.blood` drives it.
+namespace tinydictate.app
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Loading, Unavailable, Idle, Recording, Finalizing, Meeting }
+
+/// The dictation in progress.
+pub struct Current {
+    /// 0 when there is no dictation.
+    generation: u64 = 0
+    revision: u64 = 0
+    /// The program the text goes to.
+    app: tinydictate.platform.FrontApp = tinydictate.platform.FrontApp {}
+    screen: tinydictate.core.LiveText = tinydictate.core.LiveText.new(tinydictate.core.EraseUnit.host())
+    /// Where the text goes. `.None` until the first words when started from the menu, because the
+    /// menu itself had the focus then.
+    target: Option<tinydictate.platform.FocusId> = .None
+    /// Set once typing must stop for good: the user typed, clicked or moved elsewhere.
+    detached: bool = false
+    /// The style has chosen the first letter: joining must not change it.
+    as_is: bool = false
+    samples: u64 = 0
+    /// Wall clock at the key press.
+    pressed_ns: i64 = 0
+}
+
+pub struct App {
+    dir: str
+    /// The program's own path.
+    program: str = ""
+    settings: tinydictate.core.Settings
+    /// The dictionary's terms, as hints for the recogniser and for the menu.
+    words: tinydictate.core.Vocabulary
+    /// `vocabulary.json` could not be read this time, so it must not count as moved.
+    words_unread: bool = false
+    /// Changes from the menu waiting to be saved.
+    term_edits: Vec<TermEdit> = []
+    joins: tinydictate.core.Continuation
+    phase: Phase = Phase.Loading
+    current: Current = Current {}
+    /// Grows with every sign that the caret may have moved.
+    revision: u64 = 0
+    /// The languages that can be used now, and where their packs are.
+    languages: Vec<str> = []
+    library: tinydictate.lang.Library
+    /// Asked for in the window and still on their way.
+    awaited: Vec<str> = []
+    /// The packs the recogniser was last told to have ready.
+    warm: str = ""
+    last_transcript: str = ""
+    problem: str = ""
+    /// What the open menu's vocabulary ids refer to.
+    menu_terms: Vec<str> = []
+    menu_mics: Vec<str> = []
+    menu_languages: Vec<str> = []
+    /// The window should open on the list of languages.
+    show_languages: bool = false
+    quit: bool = false
+    /// The window should be open.
+    window: bool = false
+    /// Applied to every result before it is typed.
+    rules: tinydictate.flow.Rules = tinydictate.flow.Rules {}
+    /// Dictations waiting to be saved.
+    finished: Vec<tinydictate.flow.Finished> = []
+    /// The meeting being recorded or the file being transcribed, and what it left to be saved.
+    meeting: Option<MeetingRun> = .None
+    meeting_wish: Option<MeetingWish> = .None
+    meeting_news: Vec<MeetingNews> = []
+    /// The permission to listen for the talk key and to type, see `access.blood`.
+    access: tinydictate.flow.Access = tinydictate.flow.Access.Fine
+    /// The window was asked for during a recording and has to show it.
+    show_recording: bool = false
+    /// The recogniser gave up during a meeting, so its microphone and sound still have to be closed.
+    meeting_sources_open: bool = false
+    /// The meeting summary the AI provider is writing.
+    summing: Option<Summing> = .None
+    fetches: Vec<Fetching> = []
+    tools: tinydictate.flow.Tools = tinydictate.flow.Tools {}
+    /// The transforms behind the registered shortcuts, in their order.
+    chords: Vec<i64> = []
+    refused: Vec<i64> = []
+    has_key: bool = false
+    job: Option<Job> = .None
+    /// The dictation that was just typed, for the transform after dictation.
+    typed: Option<Typed> = .None
+    done: Option<Done> = .None
+    undo: Option<Undoing> = .None
+    /// A test of the AI provider under way; 0 for none.
+    ai_test: u64 = 0
+    mics: Vec<tinydictate.platform.MicDevice> = []
+    /// An older dictation waiting for the user to click where it should go.
+    insert: Option<Insert> = .None
+    clean: Cleaner = Cleaner {}
+    /// What the window asks about models; `clean_turn` empties it.
+    clean_wishes: Vec<tinydictate.flow.CleanRequest> = []
+    /// When to look for an AI assistant's questions again.
+    mail_ns: u64 = 0
+    updates: Updates = Updates {}
+}
+
+/// `from` "" adds a term, `to` "" deletes one.
+pub struct TermEdit { from: str, to: str, at_s: i64 }
+
+pub fn App.load(dir: str) -> App needs { std.sys.Fs, std.sys.Clock } {
+    let settings = tinydictate.core.Settings.load(dir)
+    let words = tinydictate.core.Vocabulary.load(dir)
+    log(dir, .Started)
+    log(dir, .SettingsLoaded(settings.status))
+    log(dir, .VocabularyLoaded { status: words.status, terms: words.vocabulary.len() })
+    let library = tinydictate.lang.Library.open(std.path.join(dir, "languages"), tinydictate.lang.all_packs())
+    App {
+        library: move library,
+        dir: dir.clone(),
+        settings: settings.settings.clone(),
+        words: words.vocabulary.clone(),
+        words_unread: words.status == tinydictate.core.LoadStatus.Unreadable,
+        joins: tinydictate.core.Continuation.new(),
+    }
+}
+
+/// Whether a dictation is recording or being finished.
+pub fn App.busy(a: App) -> bool { a.current.generation != 0 }
+
+/// Longest wait for the next OS message: short while audio is flowing.
+pub fn App.wait_ms(a: App) -> u32 { if a.window { 0 } else if a.busy() || a.phase == Phase.Meeting { 15 } else { 25 } }
+
+priv fn log(dir: str, event: tinydictate.core.LogEvent) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = tinydictate.core.write_log(dir, event)
+}
+
+pub fn App.log(a: App, event: tinydictate.core.LogEvent) needs { std.sys.Fs, std.sys.Clock } { log(a.dir, event) }
+
+/// Logs a system error and shows it once, as a notification.
+pub fn App.trouble(a: App, area: tinydictate.core.LogArea, title: str, e: tinydictate.platform.PlatformError)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell }
+{
+    a.log(.SystemError { area, code: e.code })
+    tinydictate.platform.Shell.notify(title, e.what)
+}
+
+pub fn App.cue(a: App, c: tinydictate.platform.Cue) needs { tinydictate.platform.Shell } {
+    if a.settings.sounds { tinydictate.platform.Shell.cue(c) }
+}
+
+pub fn App.save_settings(a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell } {
+    if (try a.settings.save(a.dir)).is_err() {
+        a.log(.SystemError { area: .Settings, code: 0 })
+        tinydictate.platform.Shell.notify("Settings not saved", "BloodFlow could not write its settings file.")
+    }
+}

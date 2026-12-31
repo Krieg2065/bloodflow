@@ -1,0 +1,200 @@
+/// `Dialogs` and `Vault` on Windows: common file dialogs, the shell's "open", and Credential Manager.
+namespace tinydictate.win.shell
+
+/// OPENFILENAMEW.
+@repr(C)
+pub struct FileDialog {
+    pub size: u32 = 152
+    pub owner: u64 = 0
+    pub instance: u64 = 0
+    pub filter: u64
+    pub custom_filter: u64 = 0
+    pub custom_filter_cap: u32 = 0
+    pub filter_index: u32 = 1
+    pub file: u64
+    pub file_cap: u32
+    pub file_title: u64 = 0
+    pub file_title_cap: u32 = 0
+    pub initial_dir: u64 = 0
+    pub title: u64
+    pub flags: u32
+    pub file_offset: u16 = 0
+    pub extension_offset: u16 = 0
+    pub default_extension: u64 = 0
+    pub hook_data: i64 = 0
+    pub hook: u64 = 0
+    pub template: u64 = 0
+    pub reserved: u64 = 0
+    pub reserved_count: u32 = 0
+    pub flags_ex: u32 = 0
+}
+
+/// CREDENTIALW.
+@repr(C)
+pub struct Credential {
+    pub flags: u32 = 0
+    pub kind: u32 = 1
+    pub target: u64 = 0
+    pub comment: u64 = 0
+    pub written_low: u32 = 0
+    pub written_high: u32 = 0
+    pub blob_size: u32 = 0
+    pub blob: u64 = 0
+    /// CRED_PERSIST_LOCAL_MACHINE: kept, and not copied to other computers.
+    pub persist: u32 = 2
+    pub attribute_count: u32 = 0
+    pub attributes: u64 = 0
+    pub alias: u64 = 0
+    pub user: u64 = 0
+}
+
+pub shareable extern service FileSys {
+    fn ask_open(mut d: FileDialog) -> i32 = "GetOpenFileNameW"
+    fn ask_save(mut d: FileDialog) -> i32 = "GetSaveFileNameW"
+    /// 0 when the user cancelled.
+    fn dialog_error() -> u32 = "CommDlgExtendedError"
+    fn execute(hwnd: u64, @ptr verb: [u16], @ptr file: [u16], params: u64, folder: u64, show: i32) -> u64 = "ShellExecuteW"
+    fn cred_write(c: Credential, flags: u32) -> i32 = "CredWriteW"
+    fn cred_read(@ptr target: [u16], kind: u32, flags: u32, mut out: u64) -> i32 = "CredReadW"
+    fn cred_delete(@ptr target: [u16], kind: u32, flags: u32) -> i32 = "CredDeleteW"
+    fn cred_free(memory: u64) = "CredFree"
+    fn read_cred(mut into: Credential, from: u64, bytes: u64) -> u64 = "memcpy"
+    fn read_bytes(@ptr mut into: [u8], from: u64, bytes: u64) -> u64 = "memcpy"
+    fn wipe(memory: u64, value: i32, bytes: u64) -> u64 = "memset"
+}
+
+priv const FILE_CAP: u64 = 32768
+/// EXPLORER, PATHMUSTEXIST, NOCHANGEDIR, HIDEREADONLY.
+priv const OFN_COMMON: u32 = 0x0008_080C
+priv const OFN_MUST_EXIST: u32 = 0x1000
+priv const OFN_ASK_OVERWRITE: u32 = 0x2
+priv const CRED_GENERIC: u32 = 1
+priv const CRED_BYTES: u64 = 80
+priv const ERROR_NOT_FOUND: u32 = 1168
+
+/// Pairs of name and pattern, each NUL-terminated, ended by one more NUL.
+pub fn file_filter(endings: [str]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if endings.len() > 0 {
+        let patterns: Vec<str> = []
+        for e in endings { patterns.push("*.$e") }
+        let list = std.text.join(patterns, ";")
+        for _ in 0..2 { for u in wide(list) { out.push(u) } }
+    }
+    for part in ["*.*", "*.*"] { for u in wide(part) { out.push(u) } }
+    out.push(0)
+    out
+}
+
+priv fn text_from_wide_bytes(bytes: [u8]) -> str {
+    let units: Vec<u16> = []
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        let u = bytes[i].to_u16() | bytes[i + 1].to_u16() << 8
+        if u == 0 { break }
+        units.push(u)
+        i += 2
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+priv fn ask_file(saving: bool, title: str, name: str, endings: [str]) -> Option<str>
+    needs { Kernel, FileSys } fails { tinydictate.platform.PlatformError }
+{
+    let path = wide_field(name, FILE_CAP)
+    path.reserve(FILE_CAP - path.len())
+    while path.len() < FILE_CAP { path.push(0) }
+    let file = wide_memory(path)
+    let filter = wide_memory(file_filter(endings))
+    let heading = wide_memory(wide(title))
+    defer { for memory in [file, filter, heading] { let _ = Kernel.free(memory) } }
+    let flags = OFN_COMMON | (if saving { OFN_ASK_OVERWRITE } else { OFN_MUST_EXIST })
+    let d = FileDialog { filter, file, file_cap: FILE_CAP.to_u32(), title: heading, flags }
+    let done = if saving { FileSys.ask_save(mut d) } else { FileSys.ask_open(mut d) }
+    if done == 0 {
+        let code = FileSys.dialog_error()
+        if code == 0 { return .None }
+        fail tinydictate.platform.PlatformError { what: "The file window could not be opened.", code: code.to_i64() }
+    }
+    let bytes: Vec<u8> = Vec.filled(FILE_CAP * 2, 0)
+    let _ = FileSys.read_bytes(mut bytes, file, FILE_CAP * 2)
+    .Some(text_from_wide_bytes(bytes).replace("\\", "/"))
+}
+
+priv fn open_with_shell(place: str) needs { FileSys } fails { tinydictate.platform.PlatformError } {
+    let code = FileSys.execute(0, wide("open"), wide(place), 0, 0, SW_SHOW)
+    if code <= 32 { fail tinydictate.platform.PlatformError { what: "Windows could not open it.", code: code.to_i64() } }
+}
+
+pub layer WinDialogs: tinydictate.platform.Dialogs needs { Os, FileSys } {
+    fn open_file(title: str, endings: [str]) -> Option<str> fails { tinydictate.platform.PlatformError } { ask_file(false, title, "", endings)? }
+    fn save_file(title: str, name: str) -> Option<str> fails { tinydictate.platform.PlatformError } { ask_file(true, title, name, [])? }
+    fn open_url(url: str) fails { tinydictate.platform.PlatformError } {
+        if !tinydictate.platform.may_open(url) { fail tinydictate.platform.PlatformError { what: "This address cannot be opened.", code: 0 } }
+        open_with_shell(url)?
+    }
+    fn open_folder(path: str) fails { tinydictate.platform.PlatformError } {
+        // "open" would also run a program.
+        if !path.ends_with("/") { open_with_shell("${path.replace("/", "\\")}\\")? } else { open_with_shell(path.replace("/", "\\"))? }
+    }
+    fn ask_secret(title: str, message: str) -> Option<str> {
+        let owner = own_shell_window()
+        let answer = ask_hidden(owner, title, message) ?? return .None
+        if answer.is_empty() { .None } else { .Some(answer) }
+    }
+}
+
+/// The hidden window of the running shell, which shows our dialogs.
+priv fn own_shell_window() -> u64 needs { User, Kernel } {
+    let hwnd = User.find_window(wide("BloodFlowShell"), .None)
+    let process: u32 = 0
+    if hwnd != 0 { let _ = User.window_process(hwnd, mut process) }
+    if process == Kernel.process_id() { hwnd } else { 0 }
+}
+
+priv fn credential_name(name: str) -> Vec<u16> { wide("BloodFlow/$name") }
+
+priv fn vault_error(what: str) -> tinydictate.platform.PlatformError needs { Kernel } {
+    tinydictate.platform.PlatformError { what: what.clone(), code: Kernel.last_error().to_i64() }
+}
+
+pub layer WinVault: tinydictate.platform.Vault needs { Kernel, FileSys } {
+    fn read(name: str) -> Option<str> fails { tinydictate.platform.PlatformError } {
+        let found: u64 = 0
+        if FileSys.cred_read(credential_name(name), CRED_GENERIC, 0, mut found) == 0 {
+            let e = vault_error("The key could not be read from Credential Manager.")
+            if e.code == ERROR_NOT_FOUND.to_i64() { return .None }
+            fail e
+        }
+        defer { FileSys.cred_free(found) }
+        let c = Credential {}
+        let _ = FileSys.read_cred(mut c, found, CRED_BYTES)
+        let size = c.blob_size.to_u64()
+        if size == 0 { return .None }
+        let bytes: Vec<u8> = Vec.filled(size, 0)
+        let _ = FileSys.read_bytes(mut bytes, c.blob, size)
+        (try std.text.from_utf8(bytes)).ok()
+    }
+    fn write(name: str, secret: str) fails { tinydictate.platform.PlatformError } {
+        let bytes = std.bytes.of_str(secret)
+        let target = wide_memory(credential_name(name))
+        let user = wide_memory(wide("BloodFlow"))
+        let blob = Kernel.alloc(0, bytes.len())
+        defer {
+            for memory in [target, user] { let _ = Kernel.free(memory) }
+            if blob != 0 {
+                let _ = FileSys.wipe(blob, 0, bytes.len())
+                let _ = Kernel.free(blob)
+            }
+        }
+        if blob == 0 || target == 0 || user == 0 { fail vault_error("There is not enough memory to save the key.") }
+        let _ = Kernel.fill(blob, bytes, bytes.len())
+        let c = Credential { target, user, blob, blob_size: bytes.len().to_u32() }
+        if FileSys.cred_write(c, 0) == 0 { fail vault_error("The key could not be saved in Credential Manager.") }
+    }
+    fn remove(name: str) fails { tinydictate.platform.PlatformError } {
+        if FileSys.cred_delete(credential_name(name), CRED_GENERIC, 0) != 0 { return }
+        let e = vault_error("The key could not be removed from Credential Manager.")
+        if e.code != ERROR_NOT_FOUND.to_i64() { fail e }
+    }
+}

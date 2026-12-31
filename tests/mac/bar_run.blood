@@ -1,0 +1,29 @@
+/// The real window with made-up rows, placed by the Mac's own shell code. tests/mac/run.sh bar builds it together with
+/// bar_probe.m, which clicks, drags and takes the pictures.
+namespace tinydictate.mac.bar
+
+pub fn main() -> u8 {
+    try {
+        provide { std.sys.Host, ui.WindowHost, tinydictate.mac.MacSys, tinydictate.mac.ShellLive, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+            let now = std.sys.Clock.wall().ns / 1_000_000
+            tinydictate.flow.demo.fill(now)?
+            let s = tinydictate.flow.Flow.load()?
+            s.now_ms = now
+            s.zone = tinydictate.flow.Zone.load(now)
+            s.status = tinydictate.flow.Status { ready: true, languages: ["en"], talk_key: "Ctrl + Option" }
+            s.open(.Home)?
+            tinydictate.platform.Shell.start()?
+            tinydictate.flow.show(mut s, "assets/fonts", { mut s =>
+                let _ = tinydictate.platform.Shell.poll(0)
+                if tinydictate.platform.Shell.window_buttons() is .Some(b) { s.place_buttons(b) }
+                if s.bar_clicked {
+                    s.bar_clicked = false
+                    tinydictate.platform.Shell.title_bar_clicked()
+                }
+                true
+            })
+            tinydictate.platform.Shell.stop()
+            0
+        }
+    } catch { _ => 1 }
+}

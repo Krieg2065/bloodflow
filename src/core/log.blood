@@ -1,0 +1,95 @@
+/// The diagnostic log. It takes only the events below, which have no place for dictated text,
+/// window titles or vocabulary terms: just counts, times and codes.
+namespace tinydictate.core
+
+const LOG_FILE: str = "BloodFlow.log"
+const OLD_LOG_FILE: str = "BloodFlow.old.log"
+/// Per file; one older file is kept, so the log never takes more than twice this.
+pub const MAX_LOG_BYTES: u64 = 262_144
+const MAX_REASON_BYTES: u64 = 300
+
+/// The part of the app a system error came from.
+@derive(Copy, Eq, Show)
+pub enum LogArea { Hotkey, Microphone, Typing, Shell, Settings, Vocabulary, Worker, Database, Meeting, Cleanup, Update }
+
+/// Why a dictation ended without text being kept.
+@derive(Copy, Eq, Show)
+pub enum StopReason { KeyInterrupted, FocusChanged, SecureField, Shutdown }
+
+pub enum LogEvent {
+    Started
+    ModelReady { languages: u64, load_ms: u64 }
+    /// `reason` is the engine's own message about a model file or language code.
+    EngineError { reason: str }
+    SettingsLoaded(LoadStatus)
+    VocabularyLoaded { status: LoadStatus, terms: u64 }
+    DictationStarted { generation: u64, live: bool, hints: u64 }
+    /// The microphone delivers sound, `wait_ms` after the key press.
+    Listening { generation: u64, wait_ms: i64 }
+    DictationFinished { generation: u64, audio_ms: u64, characters: u64, decode_ms: u64 }
+    /// A model looked at the text; `late` when it was not done in time.
+    Cleaned { generation: u64, pieces: u64, refused: u64, late: bool, ms: u64 }
+    CleanerReady { load_ms: u64 }
+    DictationStopped { generation: u64, reason: StopReason }
+    /// What a recorded meeting heard: the loudest moment of the microphone and of the computer's sound, 0 to 100.
+    MeetingRecorded { audio_ms: i64, mic_peak: i64, sound_peak: i64, lines: u64 }
+    /// The talk key is being listened for.
+    TalkKeyReady
+    SystemError { area: LogArea, code: i64 }
+}
+
+/// Appends one line. Returns false when it couldn't; a failing log must not stop a dictation.
+pub fn write_log(dir: str, event: LogEvent) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let line = "${std.time.format_rfc3339(std.sys.Clock.wall())} ${log_line(event)}\n"
+    (try append_line(dir, line)).is_ok()
+}
+
+priv fn append_line(dir: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, LOG_FILE)
+    if file_size(path) + line.len() > MAX_LOG_BYTES { std.sys.Fs.rename(path, std.path.join(dir, OLD_LOG_FILE))? }
+    let fd = std.sys.Fs.open(path, .Append)?
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str(line))
+    std.sys.Fs.close(move fd)?
+    written?
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st.len,
+        .Err(_) => 0,
+    }
+}
+
+priv fn log_line(event: LogEvent) -> str {
+    match event {
+        .Started => "started",
+        .ModelReady { languages, load_ms } => "model ready languages=$languages loadMs=$load_ms",
+        .EngineError { reason } => "engine error: ${one_line(reason)}",
+        .SettingsLoaded(status) => "settings ${bare("$status")}",
+        .VocabularyLoaded { status, terms } => "vocabulary ${bare("$status")} terms=$terms",
+        .DictationStarted { generation, live, hints } => "dictation $generation started live=$live hints=$hints",
+        .Listening { generation, wait_ms } => "dictation $generation listening waitMs=$wait_ms",
+        .DictationFinished { generation, audio_ms, characters, decode_ms } =>
+            "dictation $generation finished audioMs=$audio_ms characters=$characters decodeMs=$decode_ms",
+        .Cleaned { generation, pieces, refused, late, ms } => "dictation $generation cleaned pieces=$pieces refused=$refused late=$late ms=$ms",
+        .CleanerReady { load_ms } => "cleaner ready loadMs=$load_ms",
+        .DictationStopped { generation, reason } => "dictation $generation stopped ${bare("$reason")}",
+        .MeetingRecorded { audio_ms, mic_peak, sound_peak, lines } =>
+            "meeting recorded audioMs=$audio_ms micPeak=$mic_peak soundPeak=$sound_peak lines=$lines",
+        .TalkKeyReady => "talk key ready",
+        .SystemError { area, code } => "system error area=${bare("$area")} code=$code",
+    }
+}
+
+/// `Shell` for `LogArea.Shell`.
+priv fn bare(name: str) -> str {
+    let dot = name.find(".") ?? return name.clone()
+    name[(dot + 1)..].clone()
+}
+
+priv fn one_line(reason: str) -> str {
+    let flat = std.text.join(split_words(reason), " ")
+    if flat.len() <= MAX_REASON_BYTES { return flat }
+    flat[..flat.floor_char_boundary(MAX_REASON_BYTES)].clone()
+}

@@ -1,0 +1,32 @@
+/// The Dictionary page: words for the recogniser to know, and replacements.
+namespace tinydictate.flow
+
+pub struct DictionaryState { shelf: Shelf = Shelf { book: .Dictionary } }
+
+pub enum DictionaryMsg { Shelf(ShelfMsg) }
+
+/// Called when the page opens: read what it shows.
+pub fn enter_dictionary(mut s: Flow) needs { sql.Db } fails { sql.Error } { s.dictionary.shelf.refresh()? }
+
+pub fn on_dictionary(mut s: Flow, move msg: DictionaryMsg, mut cmds: ui.Cmds<Msg>) needs { sql.Db } fails { sql.Error } {
+    let now = s.now_ms
+    match move msg { .Shelf(m) => { let news = s.dictionary.shelf.on(move m, now)?; s.shelf_news(move news, mut cmds)? } }
+}
+
+priv fn to_dictionary(move m: ShelfMsg) -> Msg { .Dictionary(.Shelf(move m)) }
+priv fn close_dictionary() -> Msg { to_dictionary(.Close) }
+
+pub fn draw_dictionary(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let b = s.dictionary.shelf
+    page(mut v, p, "Dictionary", COLUMN, { mut v => shelf_actions(mut v, p, b, to_dictionary) }) { mut v =>
+        banner(mut v, "Words the way you write them", "Add names and terms so they are heard right, or have one phrase typed as another.") { mut v =>
+            v.row("examples", ui.Box { gap: 8.0 }) { mut v =>
+                example(mut v, "a", "Caliper")
+                example(mut v, "b", "Žižkov")
+                example(mut v, "c", "btw → by the way")
+                example(mut v, "d", "asap → as soon as possible")
+            }
+        }
+        draw_shelf(b, mut v, p, to_dictionary)
+    }
+}

@@ -1,0 +1,65 @@
+/// The language on the HUD, in letters of five by seven dots: like the wave they are drawn from squares of whole
+/// pixels, so they are sharp at every scale and need no font.
+namespace tinydictate.win.shell
+
+/// A to Z, the top row in the highest five of 35 bits.
+priv const LETTERS: [u64; 26] = [
+    0x3A31FC631, 0x7A31F463E, 0x3A308422E, 0x7A318C63E,
+    0x7E10F421F, 0x7E10F4210, 0x3A30BC62E, 0x4631FC631,
+    0x38842108E, 0x1C4210A4C, 0x4654C5251, 0x42108421F,
+    0x4775AC631, 0x47359C631, 0x3A318C62E, 0x7A31F4210,
+    0x3A318D64D, 0x7A31F5251, 0x3E107043E, 0x7C8421084,
+    0x46318C62E, 0x46318C544, 0x4631AD771, 0x462A22A31,
+    0x462A21084, 0x7C222221F,
+]
+priv const LETTER_WIDTH: u64 = 5
+priv const LETTER_HEIGHT: u64 = 7
+/// Between the last letter and the wave's own space.
+priv const LABEL_GAP: u64 = 2
+
+/// The letters of `text` in one number, for a window message. Anything else than A to Z is left out.
+pub fn pack_label(text: str) -> u64 {
+    let out: u64 = 0
+    for b in std.bytes.of_str(text) { if b >= 65 && b <= 90 && out < 0x100_0000 { out = out << 8 | b.to_u64() } }
+    out
+}
+
+priv fn letters_of(label: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..4u64 {
+        let b = label >> ((3 - i) * 8) & 0xFF
+        if b >= 65 && b <= 90 { out.push(b - 65) }
+    }
+    out
+}
+
+/// A dot of a letter, in pixels.
+priv fn label_dot(g: HudGrid) -> u64 { std.num.max((g.scale + 0.25).to_u64(), 1) }
+
+/// How much wider the label makes the HUD; even, so that the wave keeps its place on whole pixels.
+pub fn label_width(g: HudGrid, label: u64) -> u64 {
+    let n = letters_of(label).len()
+    if n == 0 { return 0 }
+    let width = (n * (LETTER_WIDTH + 1) - 1 + LABEL_GAP) * label_dot(g)
+    width + width % 2
+}
+
+/// Left of the wave, which takes the last `g.width` pixels.
+pub fn draw_label(mut c: Canvas, g: HudGrid, label: u64) {
+    let dot = label_dot(g)
+    let wave = 3.0 * g.column_step + g.dot
+    let end = (c.width.to_f32() - g.width.to_f32() / 2.0 - wave).to_u64() - LABEL_GAP * dot
+    let letters = letters_of(label)
+    let width = (letters.len() * (LETTER_WIDTH + 1) - std.num.min(letters.len(), 1)) * dot
+    let left = end - std.num.min(width, end)
+    let top = (c.height - LETTER_HEIGHT * dot) / 2
+    for i in 0..letters.len() {
+        for bit in 0..LETTER_WIDTH * LETTER_HEIGHT {
+            if LETTERS[letters[i]] >> (LETTER_WIDTH * LETTER_HEIGHT - 1 - bit) & 1 == 0 { continue }
+            let x = (left + (i * (LETTER_WIDTH + 1) + bit % LETTER_WIDTH) * dot).to_f32()
+            let y = (top + bit / LETTER_WIDTH * dot).to_f32()
+            let size = dot.to_f32()
+            c.round_rect(Rect4 { left: x, top: y, right: x + size, bottom: y + size }, 0.0, Ink { r: 0.86, g: 0.86, b: 0.88 })
+        }
+    }
+}

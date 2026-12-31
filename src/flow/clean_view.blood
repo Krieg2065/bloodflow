@@ -1,0 +1,220 @@
+/// Drawing how dictations are cleaned up, for the Style and the Settings page.
+namespace tinydictate.flow
+
+priv fn mode_words(s: Flow, mode: CleanMode) -> (str, str) {
+    match mode {
+        .Off => ("Off", "Your words are typed exactly as they were recognised.")
+        .Rules => ("Simple rules", "Leaves out sounds like “um”, stutters and sentences said twice. Instant.")
+        .Local => ("On this computer", "A tiny model also applies your corrections, like “no, I mean…”. Nothing is sent anywhere.")
+        .OpenRouter => ("OpenRouter", "Hundreds of models, with your own key. Dictated text is sent there.")
+        .Provider => ("My AI provider", if s.tools.ai.provider == .Off { "The service your transforms use. None is set up yet." } else { "${s.tools.ai.provider.title()}, as for your transforms. ${if s.tools.ai.stays_here() { "It runs on this computer." } else { "Dictated text is sent there." }}" })
+    }
+}
+
+pub fn draw_clean(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    v.col("modes", ui.Box { gap: 2.0 }) { mut v =>
+        for mode in CLEAN_MODES {
+            let (name, about) = mode_words(s, mode)
+            mode_row(mut v, p, mode, name, about, s.cleaning.mode == mode)
+        }
+    }
+    match s.cleaning.mode {
+        .Local => { rule(mut v, p, "r-local"); draw_local(s, mut v, p) }
+        .OpenRouter => { rule(mut v, p, "r-router"); draw_router(s, mut v, p) }
+        .Provider => {
+            rule(mut v, p, "r-provider")
+            say(mut v, "goes", if s.tools.ai.provider == .Off { "Choose a provider under “AI provider” in Settings. Until then the simple rules are used." } else { where_it_goes(s.tools.ai) }, 13.0, FACE_TEXT, p.soft)
+            say(mut v, "late", LATE, 13.0, FACE_TEXT, p.soft)
+        }
+        _ => {}
+    }
+}
+
+const LATE: str = "If the answer is late or changes what you said, the simple rules are used instead."
+
+priv fn mode_row(mut v: ui.View<Msg>, p: Palette, mode: CleanMode, name: str, about: str, on: bool) {
+    let st = v.style(ui.Style { bg: if on { .Some(p.accent_wash) } else { .None }, hover_bg: .Some(if on { p.accent_wash } else { p.well }), radius: 10.0, pad: ui.Insets.xy(12.0, 9.0) })
+    v.row(mode.name(), ui.Box { align: .Center, gap: 12.0, style: st }) { mut v =>
+        v.on_click(.Clean(.Mode(mode)))
+        v.describe_label("$name. $about${if on { " Chosen" } else { "" }}")
+        v.col("text", ui.Box { gap: 2.0 }) { mut v =>
+            say(mut v, "name", name, 14.5, FACE_MEDIUM, p.text)
+            say(mut v, "about", about, 13.0, FACE_TEXT, p.soft)
+        }
+        v.col("mark", ui.Box { w: .Fixed(20.0) }) { mut v => if on { icon(mut v, "on", ICON_CHECK, 16.0, p.accent) } }
+    }
+}
+
+priv fn spoken(s: tinydictate.core.Settings) -> Vec<str> { if s.languages.len() > 0 { s.languages.clone() } else { [s.language.clone()] } }
+
+/// Whether the usual model would be of any use.
+pub fn knows_some_language(s: tinydictate.core.Settings) -> bool {
+    for code in spoken(s) { if tinydictate.clean.is_known_language(code) { return true } }
+    false
+}
+
+priv fn draw_local(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let now = s.status.clean
+    if now.busy is .Some(b) { draw_busy(mut v, p, b) }
+    if now.problem != "" { say(mut v, "problem", now.problem, 13.0, FACE_MEDIUM, p.danger) }
+    let builtin_only = if s.cleaning.in_use() is .Some(m) { m.is_cleanup1() } else { true }
+    let strange: Vec<str> = []
+    for code in spoken(s.prefs) { if !tinydictate.clean.is_known_language(code) { strange.push(tinydictate.lang.english_name(code)) } }
+    if builtin_only && strange.len() > 0 {
+        say(mut v, "language", "$BUILTIN does not know ${std.text.join(strange, ", ")}. While you speak that, only the simple rules are used. It knows English, German, Spanish, French, Russian, Chinese and Japanese.", 13.0, FACE_MEDIUM, p.text)
+    }
+    if s.cleaning.models.len() > 0 {
+        v.col("models", ui.Box { gap: 4.0 }) { mut v =>
+            for m in s.cleaning.models { model_row(s, mut v, p, m) }
+        }
+    }
+    if !s.cleaning.has_builtin() && now.busy is .None {
+        action_row(mut v, p, "builtin", (BUILTIN, "Made for this and very small. A download of ${tinydictate.clean.size_text(tinydictate.clean.BUILTIN_BYTES)}, afterwards ${tinydictate.clean.size_text(tinydictate.clean.BUILTIN_SMALL_BYTES)}."), "Download", .Clean(.GetBuiltin))
+    }
+    if s.clean.adding { draw_adding(s, mut v, p) } else {
+        v.row("more", ui.Box { gap: 10.0 }) { mut v =>
+            button(mut v, p, "add", "Add a model", .Outline, .Clean(.Adding(true)))
+            button(mut v, p, "file", "Choose a file", .Outline, .Clean(.ChooseFile))
+        }
+    }
+    rule(mut v, p, "r-idle")
+    v.row("idle", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        v.col("text", ui.Box { gap: 2.0 }) { mut v =>
+            say(mut v, "name", "Keep it in memory", 14.5, FACE_MEDIUM, p.text)
+            say(mut v, "about", "Minutes after your last dictation. It starts again by itself, in less than a second.", 13.0, FACE_TEXT, p.soft)
+        }
+        for n in IDLE_CHOICES { button(mut v, p, "i-$n", "$n", if s.cleaning.idle_min == n { .Filled } else { .Outline }, .Clean(.Idle(n))) }
+    }
+}
+
+const BUILTIN: str = "Spokenly Cleanup 1"
+
+priv fn draw_busy(mut v: ui.View<Msg>, p: Palette, b: CleanBusy) {
+    let part = if b.total == 0 { 0.0 } else { std.num.clamp(b.bytes.to_f32() / b.total.to_f32(), 0.0, 1.0) }
+    let text = match b.step {
+        .Loading => "Downloading ${b.name}: ${tinydictate.clean.size_text(b.bytes)} of ${tinydictate.clean.size_text(b.total)}"
+        .Checking => "Checking ${b.name}"
+        .Converting => "Making ${b.name} smaller"
+        .Trying => "Trying ${b.name} with a few sentences"
+    }
+    let st = v.style(ui.Style { bg: .Some(p.well), radius: 12.0, pad: ui.Insets.xy(14.0, 12.0) })
+    v.row("busy", ui.Box { align: .Center, gap: 14.0, style: st }) { mut v =>
+        v.col("text", ui.Box { gap: 8.0 }) { mut v =>
+            say(mut v, "what", text, 13.5, FACE_MEDIUM, p.text)
+            bar(mut v, p, if b.step == .Loading || b.step == .Checking { part } else { 1.0 })
+            say(mut v, "until", "The simple rules are used until it is ready.", 12.5, FACE_TEXT, p.soft)
+        }
+        button(mut v, p, "stop", "Cancel", .Outline, .Clean(.Stop))
+    }
+}
+
+const BAR_PARTS: f32 = 400.0
+
+priv fn bar(mut v: ui.View<Msg>, p: Palette, part: f32) {
+    let back = v.style(ui.Style { bg: .Some(p.line), radius: 3.0, clip_children: true })
+    let front = v.style(ui.Style { bg: .Some(p.accent), radius: 3.0 })
+    v.row("bar", ui.Box { h: .Fixed(6.0), max_w: BAR_PARTS, style: back }) { mut v => v.rect("done", ui.Box { w: .Fixed(BAR_PARTS * part), h: .Fixed(6.0), style: front }) }
+}
+
+priv fn model_about(m: CleanModel) -> str {
+    let out = tinydictate.clean.size_text(m.bytes.to_u64())
+    if m.fitness != "" { out.push(" · ${tinydictate.clean.fitness_named(m.fitness).text()}") }
+    if m.pace > 0 { out.push(" · ${m.pace} ms a sentence") }
+    if m.license != "" { out.push(" · Licence: ${m.license}") }
+    if m.own == 0 { out.push(" · Your own file") }
+    out
+}
+
+priv fn model_row(s: Flow, mut v: ui.View<Msg>, p: Palette, m: CleanModel) {
+    let on = s.cleaning.chosen == m.id
+    let id = m.id
+    v.row("m-$id", ui.Box { align: .Center, gap: 8.0, min_h: 46.0 }) { mut v =>
+        v.col("text", ui.Box { gap: 2.0 }) { mut v =>
+            say(mut v, "name", shorten(m.name, 60), 14.5, FACE_MEDIUM, p.text)
+            say(mut v, "about", if s.clean.removing != id { model_about(m) } else if m.own == 1 { "Remove it and delete its file?" } else { "Remove it from the list? Your file stays." }, 13.0, FACE_TEXT, if s.clean.removing == id { p.danger } else { p.soft })
+        }
+        if s.clean.removing == id {
+            button(mut v, p, "keep", "Keep", .Quiet, .Clean(.AskRemove(0)))
+            button(mut v, p, "yes", "Remove", .Filled, .Clean(.Remove))
+        } else {
+            if on { say(mut v, "on", "In use", 13.0, FACE_MEDIUM, p.good) } else { button(mut v, p, "use", "Use", .Outline, .Clean(.Use(id))) }
+            if s.status.clean.busy is .None { button(mut v, p, "check", "Check", .Quiet, .Clean(.Check(id))) }
+            button(mut v, p, "remove", "Remove", .Quiet, .Clean(.AskRemove(id)))
+        }
+    }
+}
+
+priv fn draw_adding(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let t = s.clean
+    let st = v.style(ui.Style { bg: .Some(p.well), radius: 12.0, pad: ui.Insets.all(14.0) })
+    v.col("adding", ui.Box { gap: 10.0, style: st }) { mut v =>
+        say(mut v, "how", "Paste a link to a GGUF model on Hugging Face, or its name. Small instruct models of 0.5 to 2 GB fit best.", 13.0, FACE_TEXT, p.soft)
+        v.row("line", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.row("box", ui.Box {}) { mut v => input(mut v, p, "input", "owner/model", t.link, .Clean(.Look)) { move text => .Clean(.Link(move text)) } }
+            button(mut v, p, "look", if t.looking { "Looking…" } else { "Look up" }, .Filled, .Clean(.Look))
+            button(mut v, p, "close", "Close", .Quiet, .Clean(.Adding(false)))
+        }
+        if t.problem != "" { say(mut v, "problem", t.problem, 13.0, FACE_MEDIUM, p.danger) }
+        if t.repo is .Some(repo) {
+            say(mut v, "license", if repo.license == "" { "${repo.name} names no licence. Look at its page before you use it." } else { "${repo.name} · Licence: ${repo.license}" }, 13.0, FACE_MEDIUM, p.text)
+            for i in 0..repo.files.len() { file_row(s, mut v, p, i, repo.files[i]) }
+            if repo.split > 0 { say(mut v, "split", "Versions that come in several parts are not shown.", 12.5, FACE_TEXT, p.soft) }
+        }
+    }
+}
+
+priv fn file_row(s: Flow, mut v: ui.View<Msg>, p: Palette, i: u64, f: tinydictate.clean.HubFile) {
+    let (hint, warns) = tinydictate.clean.memory_hint(f.bytes, s.status.clean.memory)
+    v.row("f-$i", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.col("text", ui.Box { gap: 2.0 }) { mut v =>
+            say(mut v, "name", shorten(f.name, 60), 13.5, FACE_MEDIUM, p.text)
+            say(mut v, "about", "${tinydictate.clean.size_text(f.bytes)}, $hint", 12.5, FACE_TEXT, if warns { p.danger } else { p.soft })
+        }
+        if s.status.clean.busy is .None { button(mut v, p, "get", "Download", .Outline, .Clean(.Get(i))) }
+    }
+}
+
+const SHOWN_MODELS: u64 = 7
+
+priv fn draw_router(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let t = s.clean
+    let key = s.status.clean.router_key
+    let store = if std.os.target() is .Windows { "Windows Credential Manager" } else { "the Keychain" }
+    say(mut v, "goes", "What you dictate is sent to openrouter.ai and to the company behind the model you choose, unless there is nothing to clean up. No model is kept on this computer.", 13.0, FACE_MEDIUM, p.text)
+    v.row("key", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.col("text", ui.Box { gap: 2.0 }) { mut v =>
+            say(mut v, "name", "OpenRouter key", 14.5, FACE_MEDIUM, p.text)
+            say(mut v, "about", if key { "Saved in $store, and only there." } else { "Not set yet, so the simple rules are used. It will be kept in $store, and only there." }, 13.0, FACE_TEXT, p.soft)
+        }
+        if key { button(mut v, p, "remove", "Remove", .Quiet, .Clean(.RouterForget)) }
+        button(mut v, p, "set", if key { "Replace" } else { "Add key" }, if key { .Outline } else { .Filled }, .Clean(.RouterKey))
+    }
+    v.row("model", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+        say(mut v, "name", "Model", 14.5, FACE_MEDIUM, p.text)
+        v.space()
+        v.row("box", ui.Box { w: .Fixed(340.0) }) { mut v => input(mut v, p, "input", tinydictate.ai.Provider.OpenRouter.suggested_model(), t.router_text, .Clean(.RouterSave)) { move text => .Clean(.RouterText(move text)) } }
+    }
+    if t.router_open { draw_router_models(s, mut v, p) }
+    v.row("test", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.col("outcome", ui.Box {}) { mut v =>
+            if t.testing { say(mut v, "wait", "Waiting for an answer…", 13.0, FACE_MEDIUM, p.soft) }
+            else if t.outcome != "" { say(mut v, "said", t.outcome, 13.0, FACE_MEDIUM, if t.test_ok { p.good } else { p.danger }) }
+            else { say(mut v, "hint", LATE, 13.0, FACE_TEXT, p.soft) }
+        }
+        if std.text.trim(t.router_text) != s.cleaning.router_model { button(mut v, p, "save", "Save", .Filled, .Clean(.RouterSave)) }
+        button(mut v, p, "go", "Test", .Outline, .Clean(.RouterTest))
+    }
+}
+
+priv fn draw_router_models(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    option_list(mut v, p, "router-list") { mut v =>
+        let found = tinydictate.clean.find_router_models(s.clean.router_models, s.clean.router_text, SHOWN_MODELS)
+        if s.clean.router_problem != "" { say(mut v, "problem", if s.clean.router_problem == "…" { "Loading the list…" } else { s.clean.router_problem }, 13.0, FACE_TEXT, p.soft) }
+        else if found.len() == 0 { say(mut v, "none", "No model has this name.", 13.0, FACE_TEXT, p.soft) }
+        for i in 0..found.len() {
+            let m = found[i]
+            let price = if m.price == "" { "" } else if m.price == "free" { "free" } else { "${m.price} per million tokens" }
+            option_row(mut v, p, "o-$i", shorten(m.id, 44), price, m.id == s.cleaning.router_model, .Clean(.RouterUse(m.id.clone())))
+        }
+    }
+}

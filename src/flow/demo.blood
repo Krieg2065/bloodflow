@@ -1,0 +1,103 @@
+/// `BloodFlowDemo.exe [--page Home] [--dark] [--db FILE]`: the window alone, without the tray, hotkey or microphone.
+/// `--sample` fills the database with made-up rows, `--dialog` opens the page's add dialog, `--state NAME` opens the
+/// page in a state from `demo_rows.blood`. `--small` makes the smallest window, `--tall` shows a long page whole,
+/// `--longest` even the list of languages.
+/// With `--headless-render out.png --frames 20` it saves a picture instead of opening a window.
+namespace tinydictate.flow.demo
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let path = option(args, "--db") ?? ":memory:"
+        try {
+            if path == ":memory:" {
+                provide { sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } { run_demo(args)? }
+            } else {
+                provide { sql.sqlite.Open(path, .{}) } {
+                    let _ = sql.migrate(tinydictate.flow.migrations())?
+                    run_demo(args)?
+                }
+            }
+            0
+        } catch { e => {
+            std.sys.Stdio.eprintln("demo: $e")
+            1
+        } }
+    }
+}
+
+priv fn run_demo(args: [str]) needs { ui.WindowHost, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    if flag(args, "--sample") {
+        fill_lists()?
+        fill(now)?
+    }
+    let s = tinydictate.flow.Flow.load()?
+    s.now_ms = now
+    s.zone = tinydictate.flow.Zone.load(now)
+    if flag(args, "--small") { s.size = ui.Size { w: 900.0, h: 600.0 } }
+    if flag(args, "--tall") { s.size.h = 1500.0 }
+    if flag(args, "--longest") { s.size.h = 6500.0 }
+    s.status = tinydictate.flow.Status { ready: true, languages: ["en", "ru", "uk"], talk_key: "Ctrl + Option",
+        talk_keys: [(.CtrlOpt, "Ctrl + Option"), (.F9, "F9")], mics: [tinydictate.platform.MicDevice { id: "a", name: "Built-in microphone" }],
+        program: "/Applications/BloodFlow.app/Contents/MacOS/BloodFlow" }
+    s.status.stock = tinydictate.lang.Stock {
+        installed: ["fr-de", "ar", "th-lo"], queue: ["ja"], arriving: .Some(tinydictate.lang.Arriving { pack: "en-es-it-pt", percent: 62 }),
+        trouble: [tinydictate.lang.Trouble { pack: "am", text: "There is no connection to the internet." }],
+    }
+    s.prefs.languages = ["en", "uk", "de", "ar"]
+    s.prefs.detect = true
+    s.dark = flag(args, "--dark")
+    s.open(page_named(option(args, "--page") ?? "Home"))?
+    if flag(args, "--dialog") {
+        let cmds = ui.Cmds.new<tinydictate.flow.Msg>()
+        if s.page == .Dictionary { s.on(.Dictionary(.Shelf(.New { term: false })), mut cmds) }
+        if s.page == .Snippets && s.snippets.shelf.entries.len() > 0 {
+            let id = s.snippets.shelf.entries[0].id
+            s.on(.Snippets(.Shelf(.Edit(id))), mut cmds)
+        }
+    }
+    enter(mut s, option(args, "--state") ?? "")
+    tinydictate.flow.show(mut s, "assets/fonts", { mut _s => true })
+}
+
+priv fn flag(args: [str], name: str) -> bool {
+    for a in args { if a == name { return true } }
+    false
+}
+
+priv fn option(args: [str], name: str) -> Option<str> {
+    for i in 1..args.len() { if args[i - 1] == name { return .Some(args[i].clone()) } }
+    .None
+}
+
+priv const PAGES: [tinydictate.flow.Page; 10] = [.Home, .Notetaker, .Insights, .Dictionary, .Snippets, .Style, .Transforms, .Scratchpad, .Settings, .Help]
+
+priv fn page_named(name: str) -> tinydictate.flow.Page {
+    for page in PAGES { if "$page" == name || "$page" == "Page.$name" { return page } }
+    .Home
+}
+
+/// Made-up entries for pictures and trying the pages out.
+priv fn fill_lists() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let said: [(i64, str); 6] = [
+        (4, "Can you send me the latest numbers before the call? I would like to look at them once more."),
+        (95, "Thanks, that works for me."),
+        (1500, "Привет! Встреча переносится на четверг, время то же."),
+        (1560, "The second draft reads much better. Move the table to the end, shorten the first paragraph, and it is ready to go out to everyone who asked for it last week."),
+        (3000, "Дякую, все отримав."),
+        (12000, "Remember to water the plants."),
+    ]
+    for (minutes, text) in said {
+        tinydictate.flow.save_dictation(tinydictate.flow.Finished { at_ms: now - minutes * 60_000, text: text.clone(), heard: text.clone(), lang: "en", audio_ms: 4000 })?
+    }
+    let words: [(str, str); 5] = [("Caliper", ""), ("btw", "by the way"), ("Їжак", ""), ("asap", "as soon as possible"), ("Grünwald", "")]
+    let at = now - 100_000
+    for (phrase, body) in words {
+        at += 1000
+        tinydictate.flow.Entry { phrase: phrase.clone(), body: body.clone(), term: body.is_empty(), created_ms: at }.save(.Dictionary)?
+    }
+    tinydictate.flow.Entry { phrase: "meeting link", body: "https://meet.example.com/room", created_ms: at }.save(.Snippets)?
+    tinydictate.flow.Entry { phrase: "my sign-off", body: "Best wishes,\nSam\n\nExample Street 1\n12345 Example Town", created_ms: at + 1 }.save(.Snippets)?
+}

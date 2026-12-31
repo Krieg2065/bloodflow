@@ -1,0 +1,77 @@
+/// The C functions behind the Mac layers: native/*.m, and the CoreGraphics calls that type text.
+namespace tinydictate.mac
+
+/// Implemented in native/, declared in native/td_mac.h.
+@target(os: "macos")
+pub extern service MacSys {
+    fn can_control() -> bool = "td_mac_can_control"
+
+    fn hotkey_start(code: u32, swallow: bool) -> i32 = "td_mac_hotkey_start"
+    fn hotkey_stop() = "td_mac_hotkey_stop"
+    fn hotkey_next(mut kind: u32, mut code: u32, mut flags: u64) -> bool = "td_mac_hotkey_next"
+    fn hotkey_access() -> u32 = "td_mac_hotkey_access"
+    fn permission_ask(system: bool) = "td_mac_permission_ask"
+    fn reopen(window: bool) -> bool = "td_mac_reopen"
+    fn key_is_down(code: u32) -> bool = "td_mac_key_is_down"
+
+    fn mic_refresh() -> u32 = "td_mac_mic_refresh"
+    fn mic_device(index: u32, mut uid: [u8], mut uid_len: u64, mut name: [u8], mut name_len: u64) -> bool = "td_mac_mic_device"
+    fn mic_open(uid: [u8], mut detail: i64) -> i32 = "td_mac_mic_open"
+    fn mic_available(mut count: u64) -> i32 = "td_mac_mic_available"
+    fn mic_read(mut out: [f32]) -> u64 = "td_mac_mic_read"
+    fn mic_close() = "td_mac_mic_close"
+
+    fn sound_open(mut detail: i64) -> i32 = "td_mac_sound_open"
+    fn sound_available(mut count: u64, mut rate: u32, mut detail: i64) -> i32 = "td_mac_sound_available"
+    fn sound_read(mut out: [f32]) -> u64 = "td_mac_sound_read"
+    fn sound_is_refused() -> bool = "td_mac_sound_is_refused"
+    fn sound_is_muted() -> bool = "td_mac_sound_is_muted"
+    fn sound_close() = "td_mac_sound_close"
+
+    fn focus(mut window: u64, mut control: u64, mut process: u64) = "td_mac_focus"
+    fn is_secure() -> bool = "td_mac_is_secure"
+    fn window_title(mut out: [u8]) -> u64 = "td_mac_window_title"
+    fn front_app(mut id: [u8], mut id_len: u64, mut name: [u8], mut name_len: u64) = "td_mac_front_app"
+    fn copy(text: [u8]) -> bool = "td_mac_copy"
+
+    fn program(mut out: [u8]) -> u64 = "td_mac_program"
+    fn resources(mut out: [u8]) -> u64 = "td_mac_resources"
+    fn shell_start() -> i32 = "td_mac_shell_start"
+    fn shell_stop() = "td_mac_shell_stop"
+    fn shell_raise() = "td_mac_shell_raise"
+    fn window_buttons(mut end: f32, mut middle: f32) -> bool = "td_mac_window_buttons"
+    fn title_bar_clicked() = "td_mac_title_bar_clicked"
+    fn shell_poll(wait_ms: u32, mut kind: u32, mut id: u32) -> bool = "td_mac_shell_poll"
+    fn menu_begin() = "td_mac_menu_begin"
+    fn menu_add(id: u32, label: [u8], depth: u32, checked: bool, enabled: bool, separator: bool) = "td_mac_menu_add"
+    fn menu_commit() = "td_mac_menu_commit"
+    fn hud(state: u32, level: f32) = "td_mac_hud"
+    fn hud_label(text: [u8]) = "td_mac_hud_label"
+    fn cue(cue: u32) = "td_mac_cue"
+    fn notify(title: [u8], body: [u8]) = "td_mac_notify"
+    fn prompt(title: [u8], message: [u8], initial: [u8], mut out: [u8], mut out_len: u64) -> bool = "td_mac_prompt"
+    fn confirm(title: [u8], message: [u8]) -> bool = "td_mac_confirm"
+    fn launch_at_login(on: bool, mut detail: i64) -> i32 = "td_mac_launch_at_login"
+    fn claim_single_instance() -> bool = "td_mac_claim_single_instance"
+}
+
+@derive(Copy)
+@repr(transparent)
+pub struct EventSource { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+pub struct Event { priv raw: u64 }
+
+/// CoreGraphics event functions, called directly.
+@target(os: "macos")
+pub extern service EventSys {
+    fn source(state: i32) -> Option<EventSource> = "CGEventSourceCreate"
+    fn keyboard(source: Option<EventSource>, code: u16, down: bool) -> Option<Event> = "CGEventCreateKeyboardEvent"
+    fn set_text(event: Event, count: std.ffi.CSize, @ptr units: [u16]) = "CGEventKeyboardSetUnicodeString"
+    fn set_flags(event: Event, flags: u64) = "CGEventSetFlags"
+    fn set_field(event: Event, field: u32, value: i64) = "CGEventSetIntegerValueField"
+    fn post(tap: u32, event: Event) = "CGEventPost"
+    fn release_event(event: Event) = "CFRelease"
+    fn release_source(source: EventSource) = "CFRelease"
+}

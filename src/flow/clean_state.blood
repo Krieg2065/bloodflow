@@ -1,0 +1,252 @@
+/// The part of the Style and Settings pages about cleaning up: state and messages. It is drawn in `clean_view.blood`.
+namespace tinydictate.flow
+
+pub struct CleanState {
+    /// "Add a model" is open.
+    adding: bool = false
+    link: str = ""
+    /// Hugging Face is being asked about `link`.
+    looking: bool = false
+    repo: Option<tinydictate.clean.Repo> = .None
+    problem: str = ""
+    /// The model the user is asked about before it goes; 0 for none.
+    removing: i64 = 0
+    router_text: str = ""
+    router_open: bool = false
+    router_models: Vec<tinydictate.clean.RouterModel> = []
+    router_problem: str = ""
+    testing: bool = false
+    outcome: str = ""
+    test_ok: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum CleanStep { Loading, Checking, Converting, Trying }
+
+/// A model on its way.
+pub struct CleanBusy {
+    name: str
+    step: CleanStep
+    bytes: u64 = 0
+    total: u64 = 0
+}
+
+/// How the dictation loop is doing with it, refreshed every turn.
+pub struct CleanStatus {
+    busy: Option<CleanBusy> = .None
+    /// Why there is no model, or why it does not work.
+    problem: str = ""
+    router_key: bool = false
+    /// Of this computer, in bytes; 0 when unknown.
+    memory: u64 = 0
+}
+
+pub enum CleanMsg {
+    Mode(CleanMode)
+    Idle(i64)
+    GetBuiltin
+    Stop
+    Use(i64)
+    Check(i64)
+    AskRemove(i64)
+    Remove
+    Adding(bool)
+    Link(str)
+    Look
+    /// The position in `repo.files`.
+    Get(u64)
+    ChooseFile
+    RouterKey
+    RouterForget
+    RouterText(str)
+    RouterUse(str)
+    RouterSave
+    RouterTest
+}
+
+pub enum CleanRequest {
+    Fetch(tinydictate.clean.Wanted)
+    /// Asks the user for a file on this computer.
+    File
+    /// Ends the download or check under way, for good.
+    Stop
+    /// Out of the memory and, when it is ours, off the disk.
+    Remove(CleanModel)
+    Check(i64)
+    /// Asks for the OpenRouter key.
+    RouterKey
+    RouterForget
+    RouterTest
+}
+
+const HUB_TAG: str = "clean.hub"
+const ROUTER_TAG: str = "clean.router"
+const ROUTER_BYTES: u64 = 16_777_216
+
+/// Called when a page that shows this opens.
+pub fn enter_clean(mut s: Flow) needs { sql.Db } fails { sql.Error } {
+    s.reload_cleaning()?
+    if s.clean.router_text == "" { s.clean.router_text = s.cleaning.router_model.clone() }
+}
+
+pub fn on_clean(mut s: Flow, move msg: CleanMsg, mut cmds: ui.Cmds<Msg>) needs { sql.Db } fails { sql.Error } {
+    match move msg {
+        .Mode(mode) => {
+            put_setting("clean.mode", mode.name())?
+            s.clean.outcome = ""
+            s.clean.router_open = false
+            s.reload_cleaning()?
+        }
+        .Idle(minutes) => { put_setting("clean.idle", "$minutes")?; s.reload_cleaning()? }
+        .GetBuiltin => {
+            put_setting("clean.fetch", "")?
+            s.reload_cleaning()?
+            s.requests.push(.Clean(.Fetch(tinydictate.clean.builtin())))
+        }
+        .Stop => s.requests.push(.Clean(.Stop))
+        .Use(id) => { put_setting("clean.model", "$id")?; s.reload_cleaning()? }
+        .Check(id) => s.requests.push(.Clean(.Check(id)))
+        .AskRemove(id) => { s.clean.removing = id }
+        .Remove => {
+            let .Some(m) = s.cleaning.find(s.clean.removing) else { return }
+            s.clean.removing = 0
+            forget_model(m)?
+            s.reload_cleaning()?
+            s.requests.push(.Clean(.Remove(m)))
+        }
+        .Adding(open) => {
+            s.clean.adding = open
+            s.clean.link = ""
+            s.clean.repo = .None
+            s.clean.looking = false
+            s.clean.problem = ""
+        }
+        .Link(text) => { s.clean.link = text; s.clean.problem = ""; s.clean.repo = .None; s.clean.looking = false }
+        .Look => s.look_at_link()
+        .Get(i) => {
+            let .Some(repo) = s.clean.repo.clone() else { return }
+            if i >= repo.files.len() { return }
+            s.requests.push(.Clean(.Fetch(tinydictate.clean.wanted(repo, repo.files[i]))))
+            s.clean = CleanState { router_text: s.clean.router_text.clone(), router_models: s.clean.router_models.clone() }
+        }
+        .ChooseFile => s.requests.push(.Clean(.File))
+        .RouterKey => s.requests.push(.Clean(.RouterKey))
+        .RouterForget => s.requests.push(.Clean(.RouterForget))
+        .RouterText(text) => {
+            s.clean.router_text = text
+            s.clean.router_open = true
+            s.clean.outcome = ""
+            if s.clean.router_models.len() == 0 && s.clean.router_problem != "…" {
+                s.clean.router_problem = "…"
+                s.requests.push(.Fetch { page: s.page, tag: ROUTER_TAG, request: tinydictate.platform.WebRequest { url: tinydictate.clean.ROUTER_MODELS_URL, method: "GET", max_bytes: ROUTER_BYTES } })
+            }
+        }
+        .RouterUse(id) => {
+            s.clean.router_text = id
+            let _ = s.save_router()?
+        }
+        .RouterSave => { let _ = s.save_router()? }
+        .RouterTest => {
+            if !s.save_router()? { return }
+            s.clean.testing = true
+            s.clean.outcome = ""
+            s.requests.push(.Clean(.RouterTest))
+        }
+    }
+    let _ = cmds
+}
+
+/// False when this cannot be a model's name.
+priv fn Flow.save_router(mut s: Flow) -> bool needs { sql.Db } fails { sql.Error } {
+    let id = std.text.trim(s.clean.router_text).clone()
+    s.clean.router_open = false
+    if id != "" && !tinydictate.clean.is_router_id(id) {
+        s.clean.outcome = "A model's name looks like openai/gpt-6-luna."
+        s.clean.test_ok = false
+        return false
+    }
+    put_setting("clean.router_model", id)?
+    s.reload_cleaning()?
+    true
+}
+
+priv fn Flow.look_at_link(mut s: Flow) {
+    s.clean.repo = .None
+    s.clean.problem = ""
+    match (try tinydictate.clean.read_link(s.clean.link)) {
+        .Err(e) => { s.clean.problem = e.why.clone() }
+        .Ok(link) => {
+            s.clean.looking = true
+            s.requests.push(.Fetch { page: s.page, tag: HUB_TAG, request: tinydictate.platform.WebRequest { url: tinydictate.clean.describe_url(link), method: "GET" } })
+        }
+    }
+}
+
+/// Whether the answer was for this part of the page.
+pub fn Flow.clean_fetched(mut s: Flow, tag: str, reply: tinydictate.platform.WebReply) -> bool {
+    if tag == ROUTER_TAG {
+        s.clean.router_models = tinydictate.clean.read_router_models(reply.body)
+        s.clean.router_problem = if s.clean.router_models.len() > 0 { "" } else { "The list could not be loaded. You can still type a model's name." }
+        return true
+    }
+    if tag != HUB_TAG { return false }
+    // The link was changed meanwhile.
+    if !s.clean.looking { return true }
+    s.clean.looking = false
+    let link = (try tinydictate.clean.read_link(s.clean.link)).ok() ?? return true
+    match (try tinydictate.clean.read_repo(link, reply)) {
+        .Ok(repo) => { s.clean.repo = .Some(repo) }
+        .Err(e) => { s.clean.problem = e.why.clone() }
+    }
+    true
+}
+
+pub fn Flow.router_tested(mut s: Flow, text: str, ok: bool) {
+    s.clean.testing = false
+    s.clean.outcome = text.clone()
+    s.clean.test_ok = ok
+}
+
+test "a link is looked up, its file fetched, and a wrong one explained" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow.load()?
+        let cmds = ui.Cmds.new<Msg>()
+        s.on(.Clean(.Adding(true)), mut cmds)
+        s.on(.Clean(.Link("https://example.com/a/b")), mut cmds)
+        s.on(.Clean(.Look), mut cmds)
+        assert s.clean.problem != "" && s.requests.len() == 0
+        s.on(.Clean(.Link("me/m")), mut cmds)
+        s.on(.Clean(.Look), mut cmds)
+        assert s.requests.len() == 1 && s.clean.looking
+        let sha = "9217f5db79a29953eb74d5343926648285ec7e67"
+        let digest = "${sha}aaaaaaaaaaaaaaaaaaaaaaaa"
+        let body = "{\"sha\":\"$sha\",\"siblings\":[{\"rfilename\":\"m.gguf\",\"size\":9,\"lfs\":{\"sha256\":\"$digest\"}}]}"
+        s.on(.Fetched(.Settings, HUB_TAG, tinydictate.platform.WebReply { status: 200, body }), mut cmds)
+        assert !s.clean.looking && s.clean.repo is .Some(_)
+        s.on(.Clean(.Get(0)), mut cmds)
+        assert s.requests.len() == 2 && s.requests[1] is .Clean(.Fetch(w)) && w.sha256 == digest && !s.clean.adding
+    }
+}
+
+test "the choices are stored, removing asks first" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow.load()?
+        let cmds = ui.Cmds.new<Msg>()
+        s.on(.Clean(.Mode(.Off)), mut cmds)
+        assert !s.rules.cleanup && s.cleaning.mode == .Off
+        s.on(.Clean(.Mode(.OpenRouter)), mut cmds)
+        s.on(.Clean(.RouterText("bad name")), mut cmds)
+        s.on(.Clean(.RouterTest), mut cmds)
+        assert !s.clean.testing && s.clean.outcome != ""
+        s.on(.Clean(.RouterUse("acme/small")), mut cmds)
+        assert s.cleaning.router().model_name() == "acme/small" && s.rules.cleanup
+        let id = CleanModel { name: "A", speech: "cleanup1", file: "a.gguf", own: 1 }.add(1)?
+        s.reload_cleaning()?
+        s.on(.Clean(.Remove), mut cmds)
+        assert s.cleaning.models.len() == 1
+        s.on(.Clean(.AskRemove(id)), mut cmds)
+        s.requests = []
+        s.on(.Clean(.Remove), mut cmds)
+        assert s.cleaning.models.len() == 0 && s.cleaning.declined && s.requests.len() == 1
+    }
+}

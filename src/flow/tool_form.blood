@@ -1,0 +1,135 @@
+/// Adding or changing a transform.
+namespace tinydictate.flow
+
+const MAX_NAME: u64 = 40
+const MAX_PROMPT: u64 = 4000
+
+pub struct ToolForm {
+    id: i64 = 0
+    builtin: bool = false
+    name: str = ""
+    about: str = ""
+    prompt: Area = Area {}
+    mods: u32 = tinydictate.platform.MOD_ALT
+    key: str = ""
+    problem: str = ""
+}
+
+pub fn ToolForm.of(t: Transform) -> ToolForm {
+    let f = ToolForm { id: t.id, builtin: t.builtin != 0, name: t.name.clone(), about: t.about.clone(), prompt: Area.of(t.prompt) }
+    if hotkey_named(t.hotkey) is .Some(c) {
+        f.mods = c.mods
+        f.key = key_label(c.key)
+    }
+    f
+}
+
+priv fn ToolForm.chord(f: ToolForm) -> Option<tinydictate.platform.Chord> {
+    let key = key_named(f.key) ?? return .None
+    .Some(tinydictate.platform.Chord { mods: f.mods, key })
+}
+
+/// Why it cannot be saved, or "".
+pub fn ToolForm.check(f: ToolForm, others: [(str, str)], talk: tinydictate.platform.TalkKey) -> str {
+    let name = std.text.trim(f.name)
+    if name.is_empty() { return "Give it a name." }
+    if name.len() > MAX_NAME { return "The name is too long." }
+    if std.text.trim(f.prompt.text).is_empty() { return "Say what should happen to the text." }
+    if f.prompt.text.len() > MAX_PROMPT { return "The instruction is too long." }
+    if f.key.is_empty() { return "" }
+    let c = f.chord() ?? return "The key must be a letter, a digit or F1 to F12."
+    hotkey_problem(c, others, talk)
+}
+
+pub fn ToolForm.transform(f: ToolForm) -> Transform {
+    Transform {
+        id: f.id, name: std.text.trim(f.name).clone(), about: f.about.clone(), prompt: std.text.trim(f.prompt.text).clone(),
+        hotkey: if f.chord() is .Some(c) { hotkey_name(c) } else { "" }, builtin: if f.builtin { 1 } else { 0 },
+    }
+}
+
+priv fn close_transform() -> Msg { .Transforms(.Close) }
+
+pub fn draw_transform_dialog(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let .Some(f) = s.transforms.form else { return }
+    dialog(mut v, p, if f.id == 0 { "New transform" } else { "Edit transform" }, close_transform) { mut v =>
+        label(mut v, p, "name-label", "Name")
+        input(mut v, p, "name", "Shorter", f.name, .Transforms(.Save)) { move t => .Transforms(.Name(move t)) }
+        label(mut v, p, "prompt-label", "What should happen to the text")
+        let box = v.style(ui.Style { bg: .Some(p.sheet), radius: 9.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(12.0, 8.0) })
+        v.col("prompt", ui.Box { style: box }) { mut v =>
+            let look = AreaLook { font: font(14.0, FACE_TEXT), line: 21.0, width: 444.0, height: 147.0, hint: "Make it half as long. Keep names and numbers.", label: "What should happen to the text" }
+            text_area(mut v, p, "area", f.prompt, look) { move e => .Transforms(.Prompt(move e)) }
+        }
+        label(mut v, p, "key-label", "Shortcut (leave the key empty for none)")
+        v.row("shortcut", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            for bit in [tinydictate.platform.MOD_CTRL, tinydictate.platform.MOD_ALT, tinydictate.platform.MOD_SHIFT, tinydictate.platform.MOD_META] {
+                chip(mut v, p, "mod-$bit", mod_label(bit), f.mods & bit != 0, .Transforms(.Mod(bit)))
+            }
+            v.row("key-box", ui.Box { w: .Fixed(84.0) }) { mut v => input(mut v, p, "key", "1", f.key, .Transforms(.Save)) { move t => .Transforms(.Key(move t)) } }
+        }
+        if f.problem != "" { say(mut v, "problem", f.problem, 13.0, FACE_MEDIUM, p.danger) }
+        v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+            if f.id != 0 && !f.builtin { button(mut v, p, "delete", "Delete", .Outline, .Transforms(.Delete)) }
+            v.space()
+            button(mut v, p, "cancel", "Cancel", .Quiet, .Transforms(.Close))
+            button(mut v, p, "save", "Save", .Filled, .Transforms(.Save))
+        }
+        v.key(.Enter, ui.Mods { cmd: true }, .Transforms(.Save))
+    }
+}
+
+/// A small button that stays pressed.
+pub fn chip(mut v: ui.View<Msg>, p: Palette, key: str, text: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 8.0, bg: .Some(if on { p.accent_wash } else { p.card }), border_w: 1.0, border: .Some(if on { p.accent } else { p.line }), pad: ui.Insets.xy(11.0, 0.0),
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label("$text, ${if on { "on" } else { "off" }}")
+        say(mut v, "label", text, 13.0, FACE_MEDIUM, if on { p.accent } else { p.soft })
+    }
+}
+
+/// On or off, for a row that already says what.
+pub fn bare_switch(mut v: ui.View<Msg>, p: Palette, name: str, on: bool, move msg: Msg) {
+    let track = v.style(ui.Style { bg: .Some(if on { p.accent } else { p.line }), radius: 12.0, pad: ui.Insets.all(3.0) })
+    let thumb = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0)), radius: 9.0 })
+    v.row("track", ui.Box { w: .Fixed(42.0), h: .Fixed(24.0), align: .Center, justify: if on { .End } else { .Start }, style: track }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label("$name, ${if on { "on" } else { "off" }}")
+        v.rect("thumb", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: thumb })
+    }
+}
+
+test "own transforms are made, checked, kept and deleted" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow.load()?
+        let cmds = ui.Cmds.new<Msg>()
+        s.open(.Transforms)?
+        s.on(.Transforms(.New), mut cmds)
+        s.on(.Transforms(.Save), mut cmds)
+        assert s.transforms.form is .Some(f) && f.problem != ""
+        s.on(.Transforms(.Name("Short")), mut cmds)
+        s.on(.Transforms(.Prompt(AreaInput { event: .Type("Halve it"), scroll: 0.0 })), mut cmds)
+        s.on(.Transforms(.Key("1")), mut cmds)
+        s.on(.Transforms(.Save), mut cmds)
+        assert s.transforms.form is .Some(g) && g.problem.contains("Polish")
+        s.on(.Transforms(.Key("q")), mut cmds)
+        s.on(.Transforms(.Save), mut cmds)
+        assert s.transforms.form is .None && s.tools.items.len() == 3
+        assert s.tools.items[2].hotkey == "alt+q" && s.tools.items[2].prompt == "Halve it"
+        s.on(.Transforms(.Edit(s.tools.items[2].id)), mut cmds)
+        s.on(.Transforms(.Delete), mut cmds)
+        assert s.tools.items.len() == 2
+        s.on(.Transforms(.On(true)), mut cmds)
+        assert s.tools.on && !s.tools.auto_on
+    }
+}
+
+test "the page says where the text goes" {
+    assert where_it_goes(tinydictate.ai.Config {}).contains("nothing is sent")
+    assert where_it_goes(tinydictate.ai.Config { provider: .Ollama }).contains("on this computer")
+    assert where_it_goes(tinydictate.ai.Config { provider: .OpenRouter }).contains("openrouter.ai")
+    assert where_it_goes(tinydictate.ai.Config { provider: .Ollama, base: "https://far.example" }).contains("over the internet to Ollama (far.example)")
+}

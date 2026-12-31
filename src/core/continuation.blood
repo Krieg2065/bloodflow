@@ -1,0 +1,112 @@
+/// Dictations in a row with no typing, clicking or window switch between them read as one text:
+/// the next one joins the previous with a space and a fitting first letter. The caller bumps its
+/// `revision` on any user input, which ends the continuation.
+namespace tinydictate.core
+
+priv struct Previous { revision: u64, text: str }
+
+pub struct Continuation { priv previous: Option<Previous> }
+
+pub fn Continuation.new() -> Continuation { Continuation { previous: .None } }
+
+/// Call after a dictation has been typed, with exactly what was typed.
+pub fn Continuation.record(mut c: Continuation, revision: u64, inserted: str) {
+    c.previous = .Some(Previous { revision, text: inserted.clone() })
+}
+
+pub fn Continuation.clear(mut c: Continuation) { c.previous = .None }
+
+/// `next` joined onto the previous dictation, or `.None` when it stands alone.
+pub fn Continuation.join(c: Continuation, revision: u64, next: str, lang: str) -> Option<str> {
+    let .Some(previous) = c.previous else { return .None }
+    if previous.revision != revision { return .None }
+    .Some(join_texts(previous.text, next, lang))
+}
+
+/// What to type for `text`: joined to the previous dictation, else spaced from the character
+/// before the caret when the platform can read it (`""` when it can't). `lang` is what was spoken, "" for unknown.
+pub fn Continuation.place(c: Continuation, revision: u64, before_caret: str, text: str, lang: str) -> str {
+    if text.is_empty() { return "" }
+    if c.join(revision, text, lang) is .Some(joined) { return joined }
+    if needs_leading_space(before_caret, text, lang) { " $text" } else { text.clone() }
+}
+
+/// Like `place` with no character before the caret, but the letters stay as they are.
+pub fn Continuation.place_as_is(c: Continuation, revision: u64, text: str, lang: str) -> str {
+    let .Some(previous) = c.previous else { return text.clone() }
+    if previous.revision != revision || previous.text.is_empty() || text.is_empty() { return text.clone() }
+    if needs_join_space(last_char(previous.text), std.text.scalar_at(text, 0), lang) { " $text" } else { text.clone() }
+}
+
+/// Whether `text` needs a space after the last character of `before`, arbitrary existing text.
+pub fn needs_leading_space(before: str, text: str, lang: str) -> bool {
+    if before.is_empty() || text.is_empty() { return false }
+    let previous = last_char(before)
+    let first = std.text.scalar_at(text, 0)
+    if is_space(first) || one_of(first, CLOSING) || forbids_space(previous, first, lang) { return false }
+    is_letter_or_digit(previous) || one_of(previous, ".,;:!?…)]}\"”’»")
+}
+
+/// Takes no space before it: Latin, then Arabic, Indic and Armenian.
+priv const CLOSING: str = ",.?!;:)]}”،؛؟۔।॥։"
+
+priv fn join_texts(previous: str, next: str, lang: str) -> str {
+    let joined = set_initial_case(next, ends_sentence(previous, lang), lang)
+    if previous.is_empty() || joined.is_empty() { return joined }
+    if needs_join_space(last_char(previous), std.text.scalar_at(joined, 0), lang) { " $joined" } else { joined }
+}
+
+priv fn needs_join_space(previous: u32, first: u32, lang: str) -> bool {
+    !(is_space(previous)
+        || is_space(first)
+        || one_of(previous, "([{“")
+        || one_of(first, CLOSING)
+        || forbids_space(previous, first, lang))
+}
+
+/// Looks past closing quotes and brackets.
+priv fn ends_sentence(text: str, lang: str) -> bool {
+    let s = text.trim()
+    let end = s.len()
+    while end > 0 {
+        let at = std.text.prev_grapheme(s, end)
+        let c = std.text.scalar_at(s, at)
+        if !one_of(c, "'\"”’)]}）】」』》") { return one_of(c, ".?!。？！；：؟۔।॥։") || (c == ';' && tinydictate.lang.base(lang) == "el") }
+        end = at
+    }
+    false
+}
+
+/// Fits the first letter: a capital after a finished sentence; after an open one, lowercase, but
+/// only for known clause words, so names and acronyms keep their capitals.
+priv fn set_initial_case(text: str, sentence_start: bool, lang: str) -> str {
+    let at = first_letter(text)
+    if at >= text.len() { return text.clone() }
+    let c = std.text.scalar_at(text, at)
+    if sentence_start && is_lower(c) { return replace_char(text, at, capital_of(c, lang)) }
+    if !sentence_start && is_upper(c) && is_clause_word(leading_word(text, at), lang) { return replace_char(text, at, small_of(c, lang)) }
+    text.clone()
+}
+
+/// Byte offset of the first letter, or the text's length.
+priv fn first_letter(text: str) -> u64 {
+    loop (at: u64 = 0) {
+        if at >= text.len() || is_letter(std.text.scalar_at(text, at)) { break at }
+        continue(std.text.next_grapheme(text, at))
+    }
+}
+
+/// Letters and apostrophes from `start` on.
+priv fn leading_word(text: str, start: u64) -> str {
+    loop (at: u64 = start) {
+        if at >= text.len() { break text[start..].clone() }
+        let c = std.text.scalar_at(text, at)
+        if !is_letter(c) && c != '\'' && c != '’' { break text[start..at].clone() }
+        continue(std.text.next_grapheme(text, at))
+    }
+}
+
+priv fn replace_char(text: str, at: u64, with: u32) -> str {
+    let after = at + char_bytes(std.text.scalar_at(text, at))
+    "${text[..at]}${char_text(with)}${text[after..]}"
+}

@@ -1,0 +1,123 @@
+/// Shortcuts for transforms: how they are stored, shown and checked. Stored as "alt+1", modifiers in a fixed order.
+namespace tinydictate.flow
+
+const MOD_ORDER: [(u32, str); 4] = [
+    (tinydictate.platform.MOD_CTRL, "ctrl"), (tinydictate.platform.MOD_ALT, "alt"),
+    (tinydictate.platform.MOD_SHIFT, "shift"), (tinydictate.platform.MOD_META, "meta"),
+]
+
+pub fn hotkey_name(c: tinydictate.platform.Chord) -> str {
+    let out = ""
+    for (bit, name) in MOD_ORDER { if c.mods & bit != 0 { out.push("$name+") } }
+    "$out${std.text.ascii_lower_str(key_label(c.key))}"
+}
+
+/// `.None` for "" and anything that is not a shortcut.
+pub fn hotkey_named(name: str) -> Option<tinydictate.platform.Chord> {
+    let parts = std.text.ascii_lower_str(name).split("+")
+    if parts.len() == 0 { return .None }
+    let mods: u32 = 0
+    for i in 0..(parts.len() - 1) {
+        let bit = mod_bit(parts[i])
+        if bit == 0 { return .None }
+        mods = mods | bit
+    }
+    let key = key_named(parts[parts.len() - 1]) ?? return .None
+    .Some(tinydictate.platform.Chord { mods, key })
+}
+
+priv fn mod_bit(name: str) -> u32 {
+    for (bit, known) in MOD_ORDER { if known == name { return bit } }
+    0
+}
+
+/// A letter, a digit, or F1 to F12.
+pub fn key_named(name: str) -> Option<u32> {
+    let up = std.text.trim(name).clone()
+    if up.len() == 1 {
+        let c = up.byte(0).to_u32()
+        if c >= 'a' && c <= 'z' { return .Some(c - 32) }
+        if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { return .Some(c) }
+        return .None
+    }
+    if up.len() < 2 || !(up.starts_with("f") || up.starts_with("F")) { return .None }
+    let n = (try std.num.parse_u64(up[1..])).ok() ?? 0
+    if n >= 1 && n <= 12 { .Some(tinydictate.platform.FUNCTION_KEY + n.to_u32()) } else { .None }
+}
+
+pub fn key_label(key: u32) -> str {
+    if key > tinydictate.platform.FUNCTION_KEY { return "F${key - tinydictate.platform.FUNCTION_KEY}" }
+    let out = ""
+    out.push_char(std.text.Char(key))
+    out
+}
+
+/// The modifiers as this system calls them.
+pub fn mod_label(bit: u32) -> str {
+    let mac = std.os.target() is .MacOs
+    if bit == tinydictate.platform.MOD_CTRL { if mac { "Control" } else { "Ctrl" } }
+    else if bit == tinydictate.platform.MOD_ALT { if mac { "Option" } else { "Alt" } }
+    else if bit == tinydictate.platform.MOD_SHIFT { "Shift" }
+    else { if mac { "Command" } else { "Win" } }
+}
+
+/// "Option + 1"
+pub fn hotkey_label(c: tinydictate.platform.Chord) -> str {
+    let out = ""
+    for (bit, _) in MOD_ORDER { if c.mods & bit != 0 { out.push("${mod_label(bit)} + ") } }
+    "$out${key_label(c.key)}"
+}
+
+/// Why this shortcut cannot be used, or "". `others` are the other transforms' names and shortcuts.
+pub fn hotkey_problem(c: tinydictate.platform.Chord, others: [(str, str)], talk: tinydictate.platform.TalkKey) -> str {
+    let ctrl = tinydictate.platform.MOD_CTRL
+    let alt = tinydictate.platform.MOD_ALT
+    let meta = tinydictate.platform.MOD_META
+    let function = c.key > tinydictate.platform.FUNCTION_KEY
+    if !function && c.mods & (ctrl | alt | meta) == 0 {
+        return "Add ${mod_label(ctrl)}, ${mod_label(alt)} or ${mod_label(meta)}, or you could not type this key any more."
+    }
+    // Copy, paste, save, tabs: every program has these.
+    let main = if std.os.target() is .MacOs { meta } else { ctrl }
+    if !function && c.mods & (ctrl | alt | meta) == main { return "Programs use ${hotkey_label(c)} themselves. Add another key to it." }
+    if c.key == tinydictate.platform.FUNCTION_KEY + 4 && c.mods & (alt | meta) != 0 { return "${hotkey_label(c)} closes windows." }
+    let held = talk_mods(talk)
+    if held != 0 && c.mods & held == held { return "It contains the talk key, so it would start a dictation." }
+    if talk == .F9 && c.key == tinydictate.platform.FUNCTION_KEY + 9 { return "F9 is the talk key." }
+    let name = hotkey_name(c)
+    for (who, taken) in others { if taken == name { return "“$who” already uses ${hotkey_label(c)}." } }
+    ""
+}
+
+priv fn talk_mods(talk: tinydictate.platform.TalkKey) -> u32 {
+    match talk {
+        .RightCtrl => tinydictate.platform.MOD_CTRL
+        .RightAlt | .LeftAlt => tinydictate.platform.MOD_ALT
+        .CtrlWin => tinydictate.platform.MOD_CTRL | tinydictate.platform.MOD_META
+        .CtrlOpt => tinydictate.platform.MOD_CTRL | tinydictate.platform.MOD_ALT
+        .F9 | .CapsLock => 0
+    }
+}
+
+test "shortcuts are stored one way and read back" {
+    for name in ["alt+1", "ctrl+alt+shift+k", "shift+meta+z", "f8", "alt+f12"] {
+        let .Some(c) = hotkey_named(name) else { assert false; return }
+        assert hotkey_name(c) == name
+    }
+    assert hotkey_named("Shift+Alt+Q") is .Some(c) && hotkey_name(c) == "alt+shift+q"
+    for bad in ["", "alt", "alt+", "alt+ab", "f13", "foo+1", "alt+é"] { assert hotkey_named(bad) is .None }
+}
+
+priv fn why(name: str, talk: tinydictate.platform.TalkKey) -> str {
+    let c = hotkey_named(name) ?? tinydictate.platform.Chord { mods: 0, key: 'X' }
+    hotkey_problem(c, [("Polish", "alt+1")], talk)
+}
+
+test "shortcuts that would get in the way are refused" {
+    assert why("alt+2", .CtrlOpt) == "" && why("f8", .CtrlOpt) == ""
+    assert why("alt+1", .CtrlOpt).contains("Polish")
+    assert why("k", .CtrlOpt) != "" && why("shift+k", .CtrlOpt) != ""
+    assert why("ctrl+alt+2", .CtrlOpt).contains("talk key") && why("alt+2", .LeftAlt).contains("talk key") && why("f9", .F9) != ""
+    assert why("alt+f4", .CtrlOpt) != ""
+    assert why(if std.os.target() is .MacOs { "meta+c" } else { "ctrl+c" }, .CapsLock) != ""
+}

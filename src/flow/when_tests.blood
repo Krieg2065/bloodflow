@@ -1,0 +1,46 @@
+namespace tinydictate.flow
+
+/// 2026-03-29 01:00 UTC, when Central Europe moves its clocks.
+const SPRING: i64 = 1_774_746_000_000
+
+priv fn berlin() -> Zone { Zone { shifts: [Shift { from_ms: 0, offset_s: 3600 }, Shift { from_ms: SPRING, offset_s: 7200 }] } }
+
+test "local days and times follow daylight saving" {
+    let z = berlin()
+    assert z.clock(SPRING - MINUTE_MS) == "01:59"
+    assert z.clock(SPRING) == "03:00"
+    assert z.day(SPRING + 20 * HOUR_MS) == z.day(SPRING)
+    assert z.day(SPRING + 22 * HOUR_MS) == z.day(SPRING) + 1
+    let day = z.day(SPRING)
+    assert z.clock(z.moment(day, 30 * 60)) == "00:30"
+    assert z.clock(z.moment(day, 9 * 3600)) == "09:00"
+}
+
+test "short dates" {
+    let z = berlin()
+    let now = z.moment(z.day(SPRING), 12 * 3600)
+    assert z.brief(now, now) == "12:00"
+    assert z.brief(now - DAY_MS, now) == "Yesterday"
+    assert z.date(now + DAY_MS, now) == "Tomorrow"
+    assert z.brief(now - 26 * DAY_MS, now) == "3 Mar"
+    assert z.brief(now - 366 * DAY_MS, now) == "28 Mar 2025"
+}
+
+test "spans and counts read well" {
+    assert span_text(20_000) == "less than a minute"
+    assert span_text(45 * MINUTE_MS) == "45 min"
+    assert span_text(65 * MINUTE_MS) == "1 h 05 min"
+    assert clock_span(245_000) == "4:05"
+    assert clock_span(3_845_000) == "1:04:05"
+    assert counted(1, "word", "words") == "1 word"
+    assert counted(1_002_034, "word", "words") == "1,002,034 words"
+}
+
+test "the computer's zone loads" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        let z = Zone.load(now)
+        let here = std.time.local(std.sys.Clock.wall())?
+        assert z.local(now).date == here.date
+    }
+}

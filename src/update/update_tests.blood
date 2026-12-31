@@ -1,0 +1,62 @@
+namespace tinydictate.update
+
+const SUM: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+/// One system's entry, as the release script writes it.
+priv fn entry(version: str, extra: str) -> str {
+    "{\"platform\":\"macos-arm64\",\"version\":\"$version\",\"minimum\":\"15.0\",\"update\":{\"url\":\"https://example.org/BloodFlow.zip\",\"name\":\"BloodFlow.zip\",\"bytes\":1000,\"sha256\":\"$SUM\"}$extra}"
+}
+
+priv fn inside(entries: str) -> str { "{\"format\":1,\"product\":\"BloodFlow\",\"channel\":\"alpha\",\"platforms\":[$entries]}" }
+
+@derive(std.Json)
+struct Envelope { signed: str, signature: str }
+
+pub fn sealed(text: str) -> str {
+    let signature: Vec<u8> = Vec.filled(64, 7)
+    std.json.encode(Envelope { signed: text.clone(), signature: std.enc.base64_str(signature, .Standard) })
+}
+
+priv fn here() -> Here { Here { version: "0.5.0", platform: "macos-arm64", system: "15.4.0" } }
+
+priv fn says(body: str) -> str {
+    match read_feed(body, here(), { _text, signature => signature[0] == 7 }) {
+        .Newest => "newest"
+        .Offer(o) => "offer ${o.version} ${o.bytes} ${o.new_signer}"
+        .TooNew { version, needs } => "too new $version $needs"
+        .Refused(why) => why
+    }
+}
+
+test "versions are compared by number, and nonsense is no version" {
+    assert compare("0.5.10", "0.5.9") == .Some(.Newer) && compare("0.5", "0.5.0") == .Some(.Same) && compare("0.4.9", "0.5.0") == .Some(.Older)
+    for bad in ["", "1.", "v1.0", "1.0-beta", "1.2.3.4.5", "-1", "9999999", "1 0"] { assert compare(bad, "1.0") is .None }
+    assert version_parts(VERSION) is .Some(_)
+}
+
+test "only a newer version is offered" {
+    assert says(sealed(inside(entry("0.5.1", "")))) == "offer 0.5.1 1000 false"
+    assert says(sealed(inside(entry("0.5.1", ",\"signer_changes\":true")))) == "offer 0.5.1 1000 true"
+    assert says(sealed(inside(entry("0.5.0", "")))) == "newest"
+    assert says(sealed(inside(entry("0.4.1", "")))) == "newest"
+    assert says(sealed(inside(""))) == "newest"
+    assert says(sealed(inside(entry("0.6.0", "").replace("macos-arm64", "windows-x64")))) == "newest"
+    assert says(sealed(inside(entry("0.6.0", "").replace("15.0", "16.0")))) == "too new 0.6.0 16.0"
+}
+
+test "without the right signature nothing in it counts" {
+    let good = sealed(inside(entry("0.5.1", "")))
+    assert says(good.replace("0.5.1", "0.5.2")) != "" // The fake cannot tell; the real one is tried in the update test.
+    assert read_feed(good, here(), { _t, _s => false }) is .Refused(why) && why.contains("not signed")
+    assert says(good.replace("Bw", "")).contains("not signed")
+    for bad in ["", "[]", "{}", "{\"signed\":\"{}\"}", "<html>Not found</html>", "{\"signed\":\"\",\"signature\":\"\"}"] {
+        assert read_feed(bad, here(), { _t, _s => true }) is .Refused(_)
+    }
+}
+
+test "signed nonsense is refused as well" {
+    for bad in ["[]", "{}", inside("").replace("BloodFlow", "Other"), inside("").replace("1,", "2,")] { assert says(sealed(bad)).starts_with("The release data") }
+    for (from, to) in [("https://", "http://"), ("https://", "file://"), (SUM.clone(), "abc"), ("1000", "0"), ("1000", "-5"), ("1000", "9000000000"), ("0.5.1", "newest")] {
+        assert says(sealed(inside(entry("0.5.1", "")).replace(from, to))).starts_with("The release data")
+    }
+}

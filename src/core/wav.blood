@@ -1,0 +1,69 @@
+/// Reading WAV files for the command line and the tests: 16 kHz, 16-bit PCM or 32-bit float.
+/// Several channels are averaged.
+namespace tinydictate.core
+
+pub struct WavError { what: str }
+
+@derive(Copy)
+priv struct WavFormat { float: bool, channels: u64 }
+
+const WAVE_FORMAT_PCM: u32 = 1
+const WAVE_FORMAT_FLOAT: u32 = 3
+const WAVE_FORMAT_EXTENSIBLE: u32 = 0xFFFE
+
+/// Mono samples in [-1, 1].
+pub fn parse_wav(bytes: [u8]) -> Vec<f32> fails { WavError } {
+    if bytes.len() < 12 || !has_tag(bytes, 0, "RIFF") || !has_tag(bytes, 8, "WAVE") { fail WavError { what: "not a WAV file" } }
+    let format: Option<WavFormat> = .None
+    let at: u64 = 12
+    while at + 8 <= bytes.len() {
+        let from = at + 8
+        // A recorder that was cut off leaves a data size past the end: read what is there.
+        let to = std.num.min(from + std.bytes.load_u32_le(bytes, at + 4).to_u64(), bytes.len())
+        if has_tag(bytes, at, "fmt ") { format = .Some(parse_format(bytes[from..to])?) }
+        if has_tag(bytes, at, "data") {
+            let .Some(f) = format else { fail WavError { what: "WAV data comes before its format" } }
+            return mono_samples(bytes[from..to], f)
+        }
+        at = to + (to - from) % 2
+    }
+    fail WavError { what: "WAV file has no audio data" }
+}
+
+priv fn has_tag(bytes: [u8], at: u64, tag: str) -> bool {
+    for i in 0..4 { if bytes[at + i] != tag.byte(i) { return false } }
+    true
+}
+
+priv fn u16_at(bytes: [u8], at: u64) -> u32 { bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) }
+
+priv fn parse_format(chunk: [u8]) -> WavFormat fails { WavError } {
+    if chunk.len() < 16 { fail WavError { what: "WAV format is cut short" } }
+    let tag = u16_at(chunk, 0)
+    let kind = if tag == WAVE_FORMAT_EXTENSIBLE && chunk.len() >= 26 { u16_at(chunk, 24) } else { tag }
+    let bits = u16_at(chunk, 14)
+    let channels = u16_at(chunk, 2).to_u64()
+    let rate = std.bytes.load_u32_le(chunk, 4)
+    if rate != 16_000 { fail WavError { what: "WAV file is $rate Hz; 16000 Hz is needed" } }
+    let supported = (kind == WAVE_FORMAT_PCM && bits == 16) || (kind == WAVE_FORMAT_FLOAT && bits == 32)
+    if !supported || channels == 0 { fail WavError { what: "WAV samples must be 16-bit PCM or 32-bit float" } }
+    WavFormat { float: kind == WAVE_FORMAT_FLOAT, channels }
+}
+
+priv fn mono_samples(data: [u8], f: WavFormat) -> Vec<f32> {
+    let width: u64 = if f.float { 4 } else { 2 }
+    let frame = width * f.channels
+    let count = data.len() / frame
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let sum: f32 = 0.0
+        for c in 0..f.channels { sum += sample_at(data, i * frame + c * width, f.float) }
+        out.push(sum / f.channels.to_f32())
+    }
+    out
+}
+
+priv fn sample_at(data: [u8], at: u64, float: bool) -> f32 {
+    if float { return std.f32.from_bits(std.bytes.load_u32_le(data, at)) }
+    u16_at(data, at).to_i16().to_f32() / 32_768.0
+}

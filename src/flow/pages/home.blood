@@ -1,0 +1,200 @@
+/// The Home page: what was dictated, by day, and totals.
+namespace tinydictate.flow
+
+pub struct HomeState {
+    items: Vec<Dictation> = []
+    totals: Totals = Totals {}
+    query: str = ""
+    /// 0 has the newest dictations.
+    page: i64 = 0
+    older: bool = false
+    /// The dictation about to be deleted; 0 for none.
+    asking: i64 = 0
+}
+
+pub enum HomeMsg { Search(str), Page(i64), Copy(i64), Insert(i64), Ask(i64), Delete(i64) }
+
+/// Called when the page opens: read what it shows.
+pub fn enter_home(mut s: Flow) needs { sql.Db } fails { sql.Error } {
+    s.home.asking = 0
+    s.home.totals = totals(s.now_ms, s.offset_ms)?
+    s.home.read()?
+}
+
+priv fn HomeState.read(mut h: HomeState) needs { sql.Db } fails { sql.Error } {
+    let (items, older) = dictations(h.query, h.page)?
+    if items.len() == 0 && h.page > 0 {
+        h.page = 0
+        return h.read()?
+    }
+    h.items = items
+    h.older = older
+}
+
+priv fn HomeState.text_of(h: HomeState, id: i64) -> str {
+    for d in h.items { if d.id == id { return d.text.clone() } }
+    ""
+}
+
+pub fn on_home(mut s: Flow, move msg: HomeMsg, mut cmds: ui.Cmds<Msg>) needs { sql.Db } fails { sql.Error } {
+    match move msg {
+        .Search(text) => { s.home.query = text; s.home.page = 0; s.home.read()? }
+        .Page(n) => { s.home.page = std.num.max(n, 0); s.home.read()? }
+        .Copy(id) => {
+            s.requests.push(.Copy(s.home.text_of(id)))
+            s.say("Copied", mut cmds)
+        }
+        .Insert(id) => {
+            s.requests.push(.Insert(s.home.text_of(id)))
+            s.say("Now click where the text should go", mut cmds)
+        }
+        .Ask(id) => { s.home.asking = id }
+        .Delete(id) => {
+            delete_dictation(id)?
+            enter_home(mut s)?
+            s.say("Deleted", mut cmds)
+        }
+    }
+}
+
+/// Below this the cards move from the side to the top.
+const TWO_COLUMNS: f32 = 1040.0
+
+pub fn draw_home(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let wide = v.vp().w >= TWO_COLUMNS
+    v.scroll("page", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(40.0, 40.0) }) { mut v =>
+        v.col("column", ui.Box { max_w: WIDE, gap: 24.0 }) { mut v =>
+            access_card(s, mut v, p)
+            greeting(s, mut v, p)
+            if s.status.problem != "" { trouble(s.status.problem, mut v, p) }
+            if wide {
+                v.row("body", ui.Box { gap: 28.0 }) { mut v =>
+                    v.col("list", ui.Box { gap: 14.0 }) { mut v => history(s, mut v, p) }
+                    v.col("side", ui.Box { w: .Fixed(250.0), gap: 14.0 }) { mut v =>
+                        numbers(s.home.totals, mut v, p, false)
+                        to_notetaker(mut v, p)
+                    }
+                }
+            } else {
+                numbers(s.home.totals, mut v, p, true)
+                to_notetaker(mut v, p)
+                history(s, mut v, p)
+            }
+        }
+    }
+}
+
+priv fn greeting(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    if s.status.talk_key_doubt == "" { keys_to_hold(s, mut v, p); return }
+    v.col("greeting", ui.Box { gap: 8.0 }) { mut v =>
+        keys_to_hold(s, mut v, p)
+        hint_line(mut v, p, "talk-doubt", ICON_ALERT, s.status.talk_key_doubt, p.text)
+    }
+}
+
+priv fn keys_to_hold(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    v.row("head", ui.Box { align: .Center, gap: 9.0, min_h: 36.0 }) { mut v =>
+        if s.status.talk_key == "" { say(mut v, "title", "Hold the talk key and speak", 24.0, FACE_STRONG, p.text); return }
+        say(mut v, "hold", "Hold", 24.0, FACE_STRONG, p.text)
+        let keys = s.status.talk_key.split(" + ")
+        for i in 0..keys.len() {
+            let st = v.style(ui.Style { bg: .Some(p.card), radius: 8.0, border_w: 1.0, border: .Some(p.accent), pad: ui.Insets.xy(11.0, 5.0) })
+            v.row("key-$i", ui.Box { w: .Hug, style: st }) { mut v => say(mut v, "name", keys[i], 16.0, FACE_STRONG, p.accent) }
+        }
+        say(mut v, "speak", "and speak", 24.0, FACE_STRONG, p.text)
+    }
+}
+
+priv fn trouble(problem: str, mut v: ui.View<Msg>, p: Palette) {
+    let st = v.style(ui.Style { bg: .Some(p.accent_wash), radius: 12.0, pad: ui.Insets.all(16.0) })
+    v.col("trouble", ui.Box { gap: 4.0, style: st }) { mut v =>
+        say(mut v, "title", "Dictation is not working", 14.0, FACE_STRONG, p.danger)
+        let text = v.style(ui.Style { font: font(13.0, FACE_TEXT), color: .Some(p.text) })
+        v.text_box("text", problem, .Fill, .Hug, text)
+    }
+}
+
+priv fn history(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let h = s.home
+    v.row("search", ui.Box { align: .Center, gap: 8.0, style: input_box(mut v, p) }) { mut v =>
+        icon(mut v, "icon", ICON_SEARCH, 15.0, p.faint)
+        bare_input(mut v, p, "Search your dictations", h.query) { move text => .Home(.Search(move text)) }
+    }
+    if h.items.len() == 0 {
+        if h.query.trim() != "" { empty(mut v, p, ICON_SEARCH, "Nothing found", "No dictation contains “${h.query.trim()}”.") }
+        else { empty(mut v, p, ICON_MIC, "No dictations yet", "What you dictate is kept here, on this computer only.") }
+        return
+    }
+    let today = day_of(s.now_ms, s.offset_ms)
+    let from: u64 = 0
+    while from < h.items.len() {
+        let day = day_of(h.items[from].at_ms, s.offset_ms)
+        let to = from + 1
+        while to < h.items.len() && day_of(h.items[to].at_ms, s.offset_ms) == day { to += 1 }
+        say(mut v, "day-$day", day_name(day, today), 13.0, FACE_STRONG, p.soft)
+        card(mut v, p, "items-$day", 0.0, 0.0) { mut v =>
+            for i in from..to {
+                if i > from { rule(mut v, p, "rule-$i") }
+                dictation_row(s, h.items[i], mut v, p)
+            }
+        }
+        from = to
+    }
+    if h.page > 0 || h.older {
+        v.row("pages", ui.Box { gap: 8.0, justify: .Center }) { mut v =>
+            if h.page > 0 { button(mut v, p, "newer", "Newer", .Quiet, .Home(.Page(h.page - 1))) }
+            if h.older { button(mut v, p, "older", "Older", .Quiet, .Home(.Page(h.page + 1))) }
+        }
+    }
+}
+
+priv fn dictation_row(s: Flow, d: Dictation, mut v: ui.View<Msg>, p: Palette) {
+    v.row("said-${d.id}", ui.Box { gap: 12.0, pad: ui.Insets { left: 18.0, top: 8.0, right: 10.0, bottom: 8.0 }, min_h: 48.0 }) { mut v =>
+        let time = v.style(ui.Style { font: font(13.0, FACE_TEXT), color: .Some(p.faint), pad: ui.Insets.xy(0.0, 7.0) })
+        v.text_box("time", clock_time(d.at_ms, s.offset_ms), .Fixed(44.0), .Hug, time)
+        let text = v.style(ui.Style { font: font(14.0, FACE_TEXT), color: .Some(p.text), pad: ui.Insets.xy(0.0, 6.0) })
+        v.text_box("text", d.text, .Fill, .Hug, text)
+        if s.home.asking == d.id {
+            confirm_delete(mut v, p, .Home(.Delete(d.id)), .Home(.Ask(0)))
+        } else {
+            v.row("tools", ui.Box { w: .Hug }) { mut v =>
+                icon_button(mut v, p, "copy", ICON_COPY, "Copy", .Home(.Copy(d.id)))
+                icon_button(mut v, p, "insert", ICON_INSERT, "Insert again", .Home(.Insert(d.id)))
+                icon_button(mut v, p, "delete", ICON_DELETE, "Delete", .Home(.Ask(d.id)))
+            }
+        }
+    }
+}
+
+priv fn numbers(t: Totals, mut v: ui.View<Msg>, p: Palette, across: bool) {
+    card(mut v, p, "numbers", 20.0, 16.0) { mut v =>
+        if across {
+            v.row("all", ui.Box { gap: 20.0 }) { mut v => three_numbers(t, mut v, p) }
+        } else { three_numbers(t, mut v, p) }
+    }
+}
+
+priv fn three_numbers(t: Totals, mut v: ui.View<Msg>, p: Palette) {
+    number(mut v, p, ICON_WORDS, t.words, if t.words == 1 { "word dictated" } else { "words dictated" })
+    number(mut v, p, ICON_NOTETAKER, t.notes, if t.notes == 1 { "note recorded" } else { "notes recorded" })
+    number(mut v, p, ICON_FLAME, t.streak, "day streak")
+}
+
+priv fn number(mut v: ui.View<Msg>, p: Palette, glyph: str, value: i64, name: str) {
+    v.row(name, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        icon(mut v, "icon", glyph, 18.0, p.accent)
+        v.col("both", ui.Box { gap: 1.0 }) { mut v =>
+            say(mut v, "value", grouped(value), 24.0, FACE_SERIF, p.text)
+            say(mut v, "name", name, 13.0, FACE_TEXT, p.soft)
+        }
+    }
+}
+
+priv fn to_notetaker(mut v: ui.View<Msg>, p: Palette) {
+    card(mut v, p, "notetaker", 20.0, 10.0) { mut v =>
+        say(mut v, "title", "In a meeting?", 15.0, FACE_STRONG, p.text)
+        let text = v.style(ui.Style { font: font(13.0, FACE_TEXT), color: .Some(p.soft) })
+        v.text_box("text", "Notetaker writes down what is said, on this computer.", .Fill, .Hug, text)
+        v.row("go", ui.Box {}) { mut v => button(mut v, p, "open", "Open Notetaker", .Quiet, .Open(.Notetaker)) }
+    }
+}

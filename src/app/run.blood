@@ -1,0 +1,126 @@
+/// Starts everything, runs until Quit, and shuts down in order.
+namespace tinydictate.app
+
+pub const NAME: str = "BloodFlow"
+
+/// Started by an AI assistant to talk MCP, not by the user to dictate.
+pub fn wants_mcp() -> bool needs { std.sys.Env } {
+    let args = std.os.args()
+    !args.is_empty() && args[0] == "mcp"
+}
+
+/// `resources` holds the `models` folder, `program` is the program's own path.
+pub fn run(resources: str, program: str) -> u8
+    needs { ui.WindowHost, std.sys.Random, tinydictate.asr.Engine, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Dialogs, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Clip, tinydictate.platform.Chords, tinydictate.platform.Helper, tinydictate.platform.Downloads, tinydictate.platform.Updater }
+{
+    if !tinydictate.platform.Shell.claim_single_instance() { return 0 }
+    let dir = tinydictate.core.data_dir() ?? return 2
+    try {
+        tinydictate.platform.Shell.start()?
+        if !tinydictate.core.adopt_old_data() {
+            explain("Quit TinyDictate first", "BloodFlow replaces it and takes over its settings and history. Then start BloodFlow again.")
+            return 1
+        }
+        std.sys.Fs.make_dir_all(dir)?
+        provide { sql.sqlite.Open(std.path.join(dir, "BloodFlow.db"), .{}) } { serve(resources, program, dir)? }
+        0
+    } catch {
+        tinydictate.platform.PlatformError { code, .. } => {
+            log(dir, .SystemError { area: .Shell, code })
+            1
+        }
+        std.sys.IoError { .. } => {
+            log(dir, .SystemError { area: .Worker, code: 0 })
+            1
+        }
+        _ => {
+            log(dir, .SystemError { area: .Database, code: 0 })
+            explain("BloodFlow can't start", "Its database could not be opened. The log folder has details.")
+            1
+        }
+    }
+}
+
+priv fn serve(resources: str, program: str, dir: str)
+    needs { ui.WindowHost, sql.Db, tinydictate.asr.Engine, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Dialogs, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Clip, tinydictate.platform.Chords, tinydictate.platform.Helper, tinydictate.platform.Downloads, tinydictate.platform.Updater }
+    fails { std.sys.IoError, sql.Error }
+{
+    let a = App.load(dir)
+    a.program = program.clone()
+    let flow = open_flow()?
+    if !a.words_unread {
+        let terms: Vec<tinydictate.flow.Term> = []
+        for (text, added_s) in a.words.dated() { terms.push(tinydictate.flow.Term { text: text.clone(), added_s }) }
+        tinydictate.flow.adopt_terms(terms)?
+        flow.reload_rules()?
+    }
+    a.follow(flow)
+    tinydictate.assistant.clear_mail(dir)
+    a.count_languages()
+    let r = tinydictate.core.Recognizer.open_with(model_files(std.path.join(resources, "models")), a.library.path_of(a.settings.language) ?? "")?
+    defer tinydictate.core.Recognizer.close(move r)
+    let u = tinydictate.lang.Unpacker.open()
+    defer tinydictate.lang.Unpacker.close(move u)
+    let items = a.menu()
+    tinydictate.platform.Shell.set_menu(items)
+    a.listen()
+    let back = std.sys.Env.var_non_empty(REOPENED) == .Some("window")
+    let new = a.after_update()
+    a.welcome(back && !new)
+    if back { a.open_window() }
+    while !a.quit {
+        a.tick(mut r)
+        a.attend(mut r)
+        a.trade(mut flow)
+        a.clean_turn(mut flow)
+        a.tend_languages(r, u)
+        a.update_turn(mut flow)
+        if a.window {
+            tinydictate.flow.show(mut flow, std.path.join(resources, "fonts"), { mut flow =>
+                a.tick(mut r)
+                a.attend(mut r)
+                a.trade(mut flow)
+                a.clean_turn(mut flow)
+                a.tend_languages(r, u)
+                a.update_turn(mut flow)
+                a.window && !a.quit
+            })
+            a.window = false
+        }
+    }
+    a.deliver()
+    a.sleep_helper()
+    if a.busy() { a.log(.DictationStopped { generation: r.generation(), reason: .Shutdown }) }
+    a.abandon(mut r, .Cancel)
+    a.leave_meeting(mut r, mut flow)
+    a.update_on_quit()
+    tinydictate.platform.Hotkey.stop()
+    tinydictate.platform.Shell.stop()
+}
+
+priv fn open_flow() -> tinydictate.flow.Flow needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.migrate(tinydictate.flow.migrations())?
+    let _ = tinydictate.flow.recover_meetings()?
+    tinydictate.flow.prune_history(std.sys.Clock.wall().ns / 1_000_000)?
+    tinydictate.flow.Flow.load()?
+}
+
+priv fn model_files(dir: str) -> tinydictate.asr.ModelConfig {
+    tinydictate.asr.ModelConfig {
+        asr_path: std.path.join(dir, "en-ru-uk.tzf"),
+        vad_path: std.path.join(dir, "silero_vad.onnx"),
+        para_path: std.path.join(dir, "tinypar.tpar"),
+        lid_path: std.path.join(dir, "tinylid.bin"),
+    }
+}
+
+/// Leaving takes the notification with it, so stay a moment.
+priv fn explain(title: str, body: str) needs { std.sys.Clock, tinydictate.platform.Shell } {
+    tinydictate.platform.Shell.notify(title, body)
+    std.sys.Clock.sleep(std.time.millis(EXPLAIN_MS))
+}
+
+/// Set when the app has started itself again: "window" when its window was open. As in native/permissions.m.
+const REOPENED: str = "BLOODFLOW_REOPENED"
+
+const EXPLAIN_MS: i64 = 8000

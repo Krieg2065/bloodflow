@@ -1,0 +1,239 @@
+/// The Settings page: state and messages. It is drawn in `settings_view.blood`.
+namespace tinydictate.flow
+
+/// A row that shows its choices below it while it is open.
+@derive(Copy, Eq, Show)
+pub enum Picker { None, TalkKey, Mic, Language, Provider, Keep }
+
+@derive(Copy, Eq)
+pub enum Asking { Nothing, DeleteHistory, DeleteAll }
+
+pub struct SettingsState {
+    open: Picker = Picker.None
+    /// As typed, not saved yet.
+    model: str = ""
+    base: str = ""
+    problem: str = ""
+    testing: bool = false
+    /// The outcome of the last test, "" for none.
+    outcome: str = ""
+    test_ok: bool = false
+    keeping: Keeping = Keeping {}
+    mcp_on: bool = false
+    mcp_write: bool = false
+    asking: Asking = Asking.Nothing
+    languages: LanguagesState = LanguagesState {}
+}
+
+pub enum SettingsMsg {
+    Pick(Picker)
+    TalkKey(tinydictate.platform.TalkKey)
+    Mic(str)
+    Languages(LanguagesMsg)
+    Live(bool)
+    Sounds(bool)
+    Login(bool)
+    Updates(bool)
+    LookForUpdate
+    RestartToUpdate
+    Provider(tinydictate.ai.Provider)
+    Model(str)
+    Base(str)
+    SaveAi
+    Key
+    RemoveKey
+    Test
+    Mcp(bool)
+    McpWrite(bool)
+    CopyMcp
+    KeepOn(bool)
+    KeepDays(i64)
+    Export
+    Ask(Asking)
+    Delete
+}
+
+/// Called when the page opens: read what it shows.
+pub fn enter_settings(mut s: Flow) needs { sql.Db } fails { sql.Error } {
+    s.reload_tools()?
+    enter_clean(mut s)?
+    // Kept while a finished dictation reads the page again under the user's hands.
+    let old = s.settings.clone()
+    s.settings = SettingsState {
+        open: old.open, outcome: old.outcome.clone(), test_ok: old.test_ok, testing: old.testing, problem: old.problem.clone(),
+        model: s.tools.ai.model.clone(), base: s.tools.ai.base.clone(),
+        keeping: Keeping.load()?, mcp_on: setting("mcp.on")? == "1", mcp_write: setting("mcp.write")? == "1",
+        languages: old.languages.clone(),
+    }
+    s.requests.push(.ListMics)
+}
+
+pub fn on_settings(mut s: Flow, move msg: SettingsMsg, mut cmds: ui.Cmds<Msg>) needs { sql.Db } fails { sql.Error } {
+    let next = s.prefs.clone()
+    match move msg {
+        .Pick(which) => { s.settings.open = if s.settings.open == which { Picker.None } else { which } }
+        .TalkKey(key) => { next.talk_key = key; s.change_pref(next) }
+        .Mic(id) => { next.microphone = id; s.change_pref(next) }
+        .Languages(m) => on_languages(mut s, move m)
+        .Live(on) => { next.stream_while_speaking = on; s.change_pref(next) }
+        .Sounds(on) => { next.sounds = on; s.change_pref(next) }
+        .Login(on) => { next.launch_at_login = on; s.change_pref(next) }
+        .Updates(on) => { next.check_updates = on; s.change_pref(next) }
+        .LookForUpdate => s.requests.push(.LookForUpdate)
+        .RestartToUpdate => s.requests.push(.RestartToUpdate)
+        .Provider(p) => {
+            put_setting("ai.provider", p.name())?
+            s.settings.open = .None
+            s.follow_ai()?
+        }
+        .Model(text) => { s.settings.model = text }
+        .Base(text) => { s.settings.base = text }
+        .SaveAi => { let _ = s.save_ai_fields()? }
+        .Key => s.requests.push(.SaveKey)
+        .RemoveKey => s.requests.push(.RemoveKey)
+        .Test => {
+            if !s.save_ai_fields()? { return }
+            s.settings.testing = true
+            s.settings.outcome = ""
+            s.requests.push(.TestAi)
+        }
+        .Mcp(on) => {
+            put_setting("mcp.on", if on { "1" } else { "0" })?
+            s.settings.mcp_on = on
+        }
+        .McpWrite(on) => {
+            put_setting("mcp.write", if on { "1" } else { "0" })?
+            s.settings.mcp_write = on
+        }
+        .CopyMcp => {
+            s.requests.push(.Copy(mcp_config(s.status.program)))
+            s.say("Copied", mut cmds)
+        }
+        .KeepOn(on) => s.keep(Keeping { on, days: s.settings.keeping.days })?
+        .KeepDays(days) => {
+            s.settings.open = .None
+            s.keep(Keeping { on: s.settings.keeping.on, days })?
+            prune_history(s.now_ms)?
+        }
+        .Export => s.requests.push(.SaveText { name: "BloodFlow export.json", text: export_everything()? })
+        .Ask(what) => { s.settings.asking = what }
+        .Delete => {
+            let what = s.settings.asking
+            s.settings.asking = .Nothing
+            // Its next lines would have no meeting to go to.
+            if what == .DeleteAll && s.status.meeting is .Some(_) { return s.say("Stop the recording first.", mut cmds) }
+            match what {
+                .Nothing => return
+                .DeleteHistory => delete_history()?
+                .DeleteAll => {
+                    delete_everything()?
+                    s.reload_cleaning()?
+                    s.reload_tools()?
+                    s.notetaker = NotetakerState {}
+                }
+            }
+            s.change = .None
+            s.requests.push(.Forget { everything: what == .DeleteAll })
+            s.say(if what == .DeleteAll { "Everything is deleted" } else { "The dictation history is deleted" }, mut cmds)
+        }
+    }
+}
+
+/// Shown at once; the dictation loop has the last word a turn later.
+pub fn Flow.change_pref(mut s: Flow, next: tinydictate.core.Settings) {
+    s.settings.open = .None
+    s.prefs = next.clone()
+    s.requests.push(.Settings(next.clone()))
+}
+
+priv fn Flow.keep(mut s: Flow, k: Keeping) needs { sql.Db } fails { sql.Error } {
+    k.save()?
+    s.settings.keeping = k
+}
+
+/// Reads the provider's own model and address, and forgets an older test.
+priv fn Flow.follow_ai(mut s: Flow) needs { sql.Db } fails { sql.Error } {
+    s.reload_tools()?
+    s.settings.model = s.tools.ai.model.clone()
+    s.settings.base = s.tools.ai.base.clone()
+    s.settings.outcome = ""
+    s.settings.testing = false
+    s.settings.problem = ""
+}
+
+/// False when the address cannot be used; then nothing is saved.
+priv fn Flow.save_ai_fields(mut s: Flow) -> bool needs { sql.Db } fails { sql.Error } {
+    let c = tinydictate.ai.Config { provider: s.tools.ai.provider, model: std.text.trim(s.settings.model).clone(), base: std.text.trim(s.settings.base).clone() }
+    let problem = c.problem()
+    if problem != "" { s.settings.problem = problem; return false }
+    if c.model != s.tools.ai.model || c.base != s.tools.ai.base {
+        save_ai(c)?
+        s.follow_ai()?
+    }
+    s.settings.problem = ""
+    true
+}
+
+pub fn SettingsState.ai_changed(t: SettingsState, saved: tinydictate.ai.Config) -> bool {
+    std.text.trim(t.model) != saved.model || std.text.trim(t.base) != saved.base
+}
+
+pub fn Flow.tested(mut s: Flow, text: str, ok: bool) {
+    s.settings.testing = false
+    s.settings.outcome = text.clone()
+    s.settings.test_ok = ok
+}
+
+@derive(std.Json)
+struct McpServer { command: str, args: Vec<str> }
+@derive(std.Json)
+struct McpServers { bloodflow: McpServer }
+@derive(std.Json)
+struct McpConfig { mcpServers: McpServers }
+
+/// What an MCP client's configuration needs to start this program.
+pub fn mcp_config(program: str) -> str {
+    let flat = std.json.encode(McpConfig { mcpServers: McpServers { bloodflow: McpServer { command: program.clone(), args: ["mcp"] } } })
+    (try std.json.format_pretty(flat)).ok() ?? flat
+}
+
+test "settings go to the loop, the provider keeps its model, a bad address is refused" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow.load()?
+        let cmds = ui.Cmds.new<Msg>()
+        s.open(.Settings)?
+        s.requests = []
+        s.on(.Settings(.Sounds(false)), mut cmds)
+        assert s.requests.len() == 1 && s.requests[0] is .Settings(p) && !p.sounds
+        s.on(.Settings(.Provider(.OpenAi)), mut cmds)
+        s.on(.Settings(.Base("http://far.example/v1")), mut cmds)
+        s.on(.Settings(.Test), mut cmds)
+        assert s.settings.problem.contains("https://") && s.requests.len() == 1 && load_ai()?.base == ""
+        s.on(.Settings(.Base("https://far.example/v1")), mut cmds)
+        s.on(.Settings(.Model(" big ")), mut cmds)
+        assert s.settings.ai_changed(s.tools.ai)
+        s.on(.Settings(.Test), mut cmds)
+        assert s.settings.testing && s.requests.len() == 2 && load_ai()?.model == "big" && !s.settings.ai_changed(s.tools.ai)
+        s.on(.Tested("big answered.", true), mut cmds)
+        assert !s.settings.testing && s.settings.test_ok
+    }
+}
+
+test "deleting asks first, and tells the loop to forget" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow.load()?
+        let cmds = ui.Cmds.new<Msg>()
+        save_dictation(Finished { at_ms: 5, text: "a", heard: "a", lang: "en", audio_ms: 1 })?
+        s.on(.Settings(.Delete), mut cmds)
+        assert sql"SELECT count(*) FROM dictations".scalar<i64>()? == 1 && s.requests.len() == 0
+        s.on(.Settings(.Ask(.DeleteAll)), mut cmds)
+        s.on(.Settings(.Delete), mut cmds)
+        assert sql"SELECT count(*) FROM dictations".scalar<i64>()? == 0
+        assert s.requests.len() == 1 && s.requests[0] is .Forget { everything: true }
+    }
+}
+
+test "the MCP configuration is JSON with the program's path" {
+    let text = mcp_config("C:\\Apps\\Blood \"Flow\".exe")
+    assert (try std.json.decode<std.json.Value>(text)).is_ok() && text.contains("\"mcp\"") && text.contains("C:\\\\Apps")
+}

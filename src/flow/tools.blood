@@ -1,0 +1,154 @@
+/// The transforms: instructions a language model carries out on a text. Like `Rules`, a plain copy for the dictation
+/// loop; whoever changes something behind it calls `Flow.reload_tools`.
+namespace tinydictate.flow
+
+@derive(sql.Row)
+pub struct Transform {
+    id: i64 = 0
+    name: str = ""
+    about: str = ""
+    prompt: str = ""
+    /// As in `hotkeys.blood`; "" for none.
+    hotkey: str = ""
+    builtin: i64 = 0
+}
+
+pub struct Tools {
+    rev: u64 = 0
+    on: bool = false
+    /// Also change every dictation right after it was typed.
+    auto_on: bool = false
+    /// The transform used for that.
+    auto: i64 = 0
+    items: Vec<Transform> = []
+    ai: tinydictate.ai.Config = tinydictate.ai.Config {}
+}
+
+const POLISH: str = "Improve the text: fix grammar, spelling and punctuation, remove filler words and repetitions, and make unclear sentences clear. Keep the meaning, the tone, the language and the form (a list stays a list). Do not add anything new."
+const ENGINEER: str = "Turn the text into a clear instruction for an AI assistant. State the goal first, then the context, the requirements and the wanted form of the answer, as far as the text gives them. Use short sentences or a list. Keep the language and every fact; do not invent requirements."
+
+pub fn builtins() -> Vec<Transform> {
+    [
+        Transform { name: "Polish", about: "Clearer sentences and correct grammar, same meaning.", prompt: POLISH, hotkey: "alt+1", builtin: 1 },
+        Transform { name: "Prompt Engineer", about: "Turns loose thoughts into a clear prompt for an AI assistant.", prompt: ENGINEER, hotkey: "alt+2", builtin: 1 },
+    ]
+}
+
+pub fn Tools.load() -> Tools needs { sql.Db } fails { sql.Error } {
+    if setting("transforms.ready")? != "1" { reset_transforms()? }
+    Tools {
+        rev: 1,
+        on: setting("transforms.on")? == "1",
+        auto_on: setting("transforms.auto_on")? == "1",
+        auto: std.num.parse_i64(setting("transforms.auto")?) ?? 0,
+        items: sql"SELECT id, name, about, prompt, hotkey, builtin FROM transforms ORDER BY position, id".query_as<Transform>()?,
+        ai: load_ai()?,
+    }
+}
+
+pub fn Tools.find(t: Tools, id: i64) -> Option<Transform> {
+    for i in t.items { if i.id == id { return .Some(i.clone()) } }
+    .None
+}
+
+/// The one for dictations, when that is switched on and still exists.
+pub fn Tools.auto_item(t: Tools) -> Option<Transform> { if t.on && t.auto_on { t.find(t.auto) } else { .None } }
+
+/// The other transforms' names and shortcuts, for `hotkey_problem`.
+pub fn Tools.others(t: Tools, id: i64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in t.items { if i.id != id && !i.hotkey.is_empty() { out.push((i.name.clone(), i.hotkey.clone())) } }
+    out
+}
+
+/// Puts the two built-in ones back as they were. The user's own stay, but give up a shortcut a built-in one needs.
+pub fn reset_transforms() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM transforms WHERE builtin <> 0".exec()?
+    let position: i64 = -10
+    for t in builtins() {
+        let _ = sql"UPDATE transforms SET hotkey = '' WHERE hotkey = ${t.hotkey}".exec()?
+        let _ = sql"INSERT INTO transforms(name, about, prompt, hotkey, position, builtin) VALUES(${t.name}, ${t.about}, ${t.prompt}, ${t.hotkey}, $position, 1)".exec()?
+        position += 1
+    }
+    // Without a choice of its own, "after dictation" means Polish.
+    put_setting("transforms.auto", "${sql"SELECT id FROM transforms WHERE builtin <> 0 ORDER BY position LIMIT 1".scalar<i64>()?}")?
+    put_setting("transforms.ready", "1")?
+}
+
+/// Adds a transform (id 0) or changes one. Returns its id.
+pub fn Transform.save(t: Transform) -> i64 needs { sql.Db } fails { sql.Error } {
+    if t.id != 0 {
+        let _ = sql"UPDATE transforms SET name = ${t.name}, about = ${t.about}, prompt = ${t.prompt}, hotkey = ${t.hotkey} WHERE id = ${t.id}".exec()?
+        return t.id
+    }
+    sql"INSERT INTO transforms(name, about, prompt, hotkey, position) VALUES(${t.name}, ${t.about}, ${t.prompt}, ${t.hotkey}, (SELECT coalesce(max(position), 0) + 1 FROM transforms)) RETURNING id".scalar<i64>()?
+}
+
+/// Built-in ones stay.
+pub fn remove_transform(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM transforms WHERE id = $id AND builtin = 0".exec()?
+}
+
+pub fn load_ai() -> tinydictate.ai.Config needs { sql.Db } fails { sql.Error } {
+    let provider = tinydictate.ai.provider_named(setting("ai.provider")?)
+    tinydictate.ai.Config { provider, model: setting("ai.model.${provider.name()}")?, base: setting("ai.base.${provider.name()}")? }
+}
+
+/// Each provider remembers its own model and address.
+pub fn save_ai(c: tinydictate.ai.Config) needs { sql.Db } fails { sql.Error } {
+    put_setting("ai.provider", c.provider.name())?
+    if c.provider == .Off { return }
+    put_setting("ai.model.${c.provider.name()}", c.model)?
+    if c.provider.own_base() { put_setting("ai.base.${c.provider.name()}", c.base)? }
+}
+
+pub fn Flow.reload_tools(mut s: Flow) needs { sql.Db } fails { sql.Error } {
+    let rev = s.tools.rev + 1
+    s.tools = Tools.load()?
+    s.tools.rev = rev
+}
+
+/// A finished change, kept only in memory, until the next one or until BloodFlow quits.
+pub struct Change {
+    name: str
+    before: str
+    after: str
+    at_ms: i64 = 0
+    /// "" when it was put in place, otherwise why not.
+    problem: str = ""
+    undone: bool = false
+}
+
+test "the built-in transforms are there, can be changed and reset, and own ones stay" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let t = Tools.load()?
+        assert t.items.len() == 2 && t.items[0].name == "Polish" && t.items[1].hotkey == "alt+2"
+        assert !t.on && !t.auto_on && t.auto == t.items[0].id
+        let first = t.items[0].clone()
+        first.prompt = "Shout"
+        first.hotkey = "alt+9"
+        assert first.save()? == first.id
+        let own = Transform { name: "Short", prompt: "Shorten", hotkey: "alt+1" }.save()?
+        assert Tools.load()?.items[0].prompt == "Shout"
+        remove_transform(first.id)?
+        assert Tools.load()?.items.len() == 3
+        reset_transforms()?
+        let again = Tools.load()?
+        assert again.items.len() == 3 && again.items[0].prompt == POLISH && again.items[0].hotkey == "alt+1"
+        assert again.items[2].id == own && again.items[2].hotkey == ""
+        assert again.find(again.auto) is .Some(a) && a.name == "Polish"
+        remove_transform(own)?
+        assert Tools.load()?.items.len() == 2
+    }
+}
+
+test "each provider remembers its model" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        assert load_ai()?.provider == .Off
+        save_ai(tinydictate.ai.Config { provider: .OpenAi, model: "big", base: "https://a.example/v1" })?
+        save_ai(tinydictate.ai.Config { provider: .Ollama, model: "small" })?
+        assert load_ai()?.model == "small" && load_ai()?.base == ""
+        put_setting("ai.provider", "openai")?
+        assert load_ai()?.model == "big" && load_ai()?.base == "https://a.example/v1"
+    }
+}

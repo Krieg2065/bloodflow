@@ -1,0 +1,221 @@
+/// `Downloads` on Windows: like `WinWeb` a thread with blocking WinHTTP calls for each, but the bytes go to disk.
+namespace tinydictate.win.shell
+
+pub shareable extern service DiskSys {
+    fn create(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn write(file: u64, @ptr bytes: [u8], count: u32, mut written: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn delete(@ptr path: [u16]) -> i32 = "DeleteFileW"
+    fn size(file: u64, mut bytes: i64) -> i32 = "GetFileSizeEx"
+    /// `how` 0: from the beginning.
+    fn seek(file: u64, to: i64, now: u64, how: u32) -> i32 = "SetFilePointerEx"
+    /// Cuts it off where it stands.
+    fn cut(file: u64) -> i32 = "SetEndOfFile"
+}
+
+priv const GENERIC_WRITE: u32 = 0x4000_0000
+priv const CREATE_ALWAYS: u32 = 2
+priv const OPEN_ALWAYS: u32 = 4
+/// Others may read and delete it, so that it can go while its thread still ends.
+priv const SHARE_READ_DELETE: u32 = 5
+priv const NORMAL_FILE: u32 = 0x80
+priv const NO_FILE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const HANDLE_DISK_FULL: u32 = 39
+priv const DISK_FULL: u32 = 112
+priv const DISK_PIECE: u64 = 65_536
+
+priv struct DiskJob {
+    id: u64
+    /// The WinHTTP request while it runs. Whoever takes it out of here closes it.
+    handle: u64 = 0
+    cancelled: bool = false
+    state: tinydictate.platform.Download = tinydictate.platform.Download {}
+}
+
+priv struct DiskState { next: u64 = 1, jobs: Vec<DiskJob> = [] }
+
+priv linear struct DiskTask {
+    state: std.sync.Shared<std.sync.Mutex<DiskState>>
+    id: u64
+    url: str
+    path: str
+    limit: u64
+    /// The file outlives a failure, to go on from there.
+    keep: bool
+}
+
+priv fn disk_job(s: DiskState, id: u64) -> Option<u64> {
+    for i in 0..s.jobs.len() { if s.jobs[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn disk_problem(code: u32) -> tinydictate.platform.WebProblem { if code == DISK_FULL || code == HANDLE_DISK_FULL { .DiskFull } else { .NoFile } }
+
+priv fn run_download(move task: DiskTask) needs { Kernel, HttpSys, DiskSys } {
+    let DiskTask { state, id, url, path, limit, keep: stays } = move task
+    let file = if stays { DiskSys.create(wide(path), GENERIC_WRITE, SHARE_READ_DELETE, 0, OPEN_ALWAYS, NORMAL_FILE, 0) } else { DiskSys.create(wide(path), GENERIC_WRITE, 0, 0, CREATE_ALWAYS, NORMAL_FILE, 0) }
+    let have: u64 = 0
+    let ready = file != NO_FILE && (!stays || find_end(file, limit, mut have))
+    let problem = if !ready { disk_problem(Kernel.last_error()) } else { fetch(state, id, url, file, limit, have) }
+    if file != NO_FILE { let _ = Kernel.close(file) }
+    let keep = std.sync.Shared.with_mutex<DiskState, bool>(state, { mut s =>
+        let .Some(i) = disk_job(s, id) else { return false }
+        if s.jobs[i].cancelled {
+            let _ = (try s.jobs.remove(i)).ok()
+            return false
+        }
+        if problem == .None { return true }
+        s.jobs[i].state.done = true
+        s.jobs[i].state.problem = problem
+        false
+    })
+    // Its owner may start again as soon as it hears of the end, so a good file is reported last.
+    if !keep { if file != NO_FILE && !stays { let _ = DiskSys.delete(wide(path)) } } else {
+        std.sync.Shared.with_mutex<DiskState, ()>(state, { mut s => if disk_job(s, id) is .Some(i) { s.jobs[i].state.done = true } })
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Stands at the end of what an earlier try has left. A file as long as it should be was not accepted: it begins anew.
+priv fn find_end(file: u64, limit: u64, mut have: u64) -> bool needs { DiskSys } {
+    let bytes: i64 = 0
+    if DiskSys.size(file, mut bytes) == 0 { return false }
+    if bytes.to_u64() >= limit { bytes = 0 }
+    have = bytes.to_u64()
+    DiskSys.seek(file, bytes, 0, 0) != 0 && DiskSys.cut(file) != 0
+}
+
+/// `Failed` too when it was cancelled; nobody hears of that.
+priv fn fetch(state: view std.sync.Shared<std.sync.Mutex<DiskState>>, id: u64, url: str, file: u64, limit: u64, have: u64) -> tinydictate.platform.WebProblem
+    needs { Kernel, HttpSys, DiskSys }
+{
+    let .Some(place) = tinydictate.platform.split_url(url) else { return .BadAddress }
+    let session = HttpSys.open(wide("BloodFlow"), AUTOMATIC_PROXY, 0, 0, 0)
+    if session == 0 { return web_problem(Kernel.last_error()) }
+    defer { let _ = HttpSys.close(session) }
+    let idle = tinydictate.platform.DOWNLOAD_IDLE_MS.to_i32()
+    let _ = HttpSys.timeouts(session, idle, idle, idle, idle)
+    let connection = HttpSys.connect(session, wide(place.host), place.port, 0)
+    if connection == 0 { return web_problem(Kernel.last_error()) }
+    defer { let _ = HttpSys.close(connection) }
+    let handle = HttpSys.request(connection, wide("GET"), wide(place.path), 0, 0, 0, FLAG_SECURE)
+    if handle == 0 { return web_problem(Kernel.last_error()) }
+    let started = std.sync.Shared.with_mutex<DiskState, bool>(state, { mut s =>
+        if disk_job(s, id) is .Some(i) && !s.jobs[i].cancelled {
+            s.jobs[i].handle = handle
+            true
+        } else { false }
+    })
+    if !started {
+        let _ = HttpSys.close(handle)
+        return .Failed
+    }
+    let problem = pour(state, id, handle, file, limit, have)
+    let mine = std.sync.Shared.with_mutex<DiskState, u64>(state, { mut s =>
+        if disk_job(s, id) is .Some(i) { std.mem.replace(mut s.jobs[i].handle, 0) } else { 0 }
+    })
+    if mine != 0 { let _ = HttpSys.close(mine) }
+    problem
+}
+
+priv fn pour(state: view std.sync.Shared<std.sync.Mutex<DiskState>>, id: u64, handle: u64, file: u64, limit: u64, have: u64) -> tinydictate.platform.WebProblem
+    needs { Kernel, HttpSys, DiskSys }
+{
+    let _ = HttpSys.set_option(handle, OPTION_DISABLE, [DISABLE_COOKIES], 4)
+    if HttpSys.set_option(handle, OPTION_REDIRECTS, [REDIRECT_NOT_TO_HTTP], 4) == 0 { return web_problem(Kernel.last_error()) }
+    if HttpSys.send(handle, wide(if have > 0 { "Range: bytes=$have-" } else { "" }), if have > 0 { NUL_TERMINATED } else { 0 }, [], 0, 0, 0) == 0 { return web_problem(Kernel.last_error()) }
+    if HttpSys.receive(handle, 0) == 0 { return web_problem(Kernel.last_error()) }
+    let status: u32 = 0
+    let bytes: u32 = 4
+    if HttpSys.query(handle, QUERY_STATUS, 0, mut status, mut bytes, 0) == 0 { return web_problem(Kernel.last_error()) }
+    let total: u64 = have
+    if status == 200 && have > 0 {
+        // The file from its beginning, whatever is there already.
+        if DiskSys.seek(file, 0, 0, 0) == 0 || DiskSys.cut(file) == 0 { return disk_problem(Kernel.last_error()) }
+        total = 0
+    }
+    std.sync.Shared.with_mutex<DiskState, ()>(state, { mut s => if disk_job(s, id) is .Some(i) {
+        s.jobs[i].state.status = status
+        s.jobs[i].state.got = total
+    } })
+    if status != 200 && !(status == 206 && have > 0) { return .Failed }
+    let piece: Vec<u8> = Vec.filled(DISK_PIECE, 0)
+    loop {
+        let got: u32 = 0
+        if HttpSys.read(handle, mut piece, DISK_PIECE.to_u32(), mut got) == 0 { return web_problem(Kernel.last_error()) }
+        if got == 0 { return .None }
+        total += got.to_u64()
+        if total > limit { return .TooLarge }
+        let written: u32 = 0
+        if DiskSys.write(file, piece, got, mut written, 0) == 0 || written != got { return disk_problem(Kernel.last_error()) }
+        std.sync.Shared.with_mutex<DiskState, ()>(state, { mut s => if disk_job(s, id) is .Some(i) { s.jobs[i].state.got = total } })
+    }
+}
+
+priv fn end_downloads(move state: std.sync.Shared<std.sync.Mutex<DiskState>>) needs { HttpSys } {
+    let handles = std.sync.Shared.with_mutex<DiskState, Vec<u64>>(state, { mut s =>
+        let open: Vec<u64> = []
+        for i in 0..s.jobs.len() {
+            s.jobs[i].cancelled = true
+            open.push(std.mem.replace(mut s.jobs[i].handle, 0))
+        }
+        open
+    })
+    for h in handles { if h != 0 { let _ = HttpSys.close(h) } }
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub layer WinDownloads: tinydictate.platform.Downloads needs { Kernel, HttpSys, DiskSys, HelperSys, std.sys.Threads } {
+    let state: std.sync.Shared<std.sync.Mutex<DiskState>> = std.sync.Shared.new_mutex<DiskState>(DiskState {})
+    defer end_downloads(move state)
+
+    fn start(url: str, path: str, max_bytes: u64) -> u64 { begin(state, url, path, max_bytes, false, .None) }
+    fn resume(url: str, path: str, bytes: u64, spare: bool) -> u64 { begin(state, url, path, bytes, true, if spare && HelperSys.is_metered() { .Offline } else { .None }) }
+    fn poll(id: u64) -> Option<tinydictate.platform.Download> {
+        std.sync.Shared.with_mutex<DiskState, Option<tinydictate.platform.Download>>(state, { mut s =>
+            let .Some(i) = disk_job(s, id) else { return .None }
+            if s.jobs[i].cancelled { return .None }
+            let now = s.jobs[i].state
+            if now.done { let _ = (try s.jobs.remove(i)).ok() }
+            .Some(now)
+        })
+    }
+    fn cancel(id: u64) {
+        let handle = std.sync.Shared.with_mutex<DiskState, u64>(state, { mut s =>
+            let .Some(i) = disk_job(s, id) else { return 0 }
+            s.jobs[i].cancelled = true
+            std.mem.replace(mut s.jobs[i].handle, 0)
+        })
+        if handle != 0 { let _ = HttpSys.close(handle) }
+    }
+    fn free_space(dir: str) -> u64 { HelperSys.free_space(dir) }
+}
+
+priv fn begin(state: view std.sync.Shared<std.sync.Mutex<DiskState>>, url: str, path: str, bytes: u64, keep: bool, no: tinydictate.platform.WebProblem) -> u64
+    needs { Kernel, HttpSys, DiskSys, std.sys.Threads }
+{
+    let refused = if std.text.ascii_lower_str(url).starts_with("https://") && tinydictate.platform.url_problem(url) == "" { no } else { tinydictate.platform.WebProblem.BadAddress }
+    let id = std.sync.Shared.with_mutex<DiskState, u64>(state, { mut s =>
+        let id = s.next
+        s.next += 1
+        s.jobs.push(DiskJob { id, state: tinydictate.platform.Download { done: refused != .None, problem: refused } })
+        id
+    })
+    if refused != .None { return id }
+    let task = DiskTask { state: std.sync.Shared.share(state), id, url: url.clone(), path: path.clone(), limit: bytes, keep }
+    let options = std.sys.Thread.Options { name: .Some("download") }
+    match move std.sys.Thread.spawn(move task, options, { move t =>
+        run_download(move t)
+        0u64
+    }) {
+        .Ok(t) => forget_thread(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let DiskTask { state: share, .. } = move arg
+            std.sync.Shared.with_mutex<DiskState, ()>(share, { mut s =>
+                if disk_job(s, id) is .Some(i) { s.jobs[i].state = tinydictate.platform.Download { done: true, problem: .Failed } }
+            })
+            std.sync.Shared.release_mutex(move share)
+        }
+    }
+    id
+}

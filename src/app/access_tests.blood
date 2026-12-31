@@ -1,0 +1,130 @@
+/// The permission for the talk key: nothing asks by itself, and the window follows what the user does.
+namespace tinydictate.app
+
+/// Turns of the loop as in `run`, without a window or a recogniser.
+priv fn trades(mut a: App, mut flow: tinydictate.flow.Flow, turns: u64)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Dialogs, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Clip, tinydictate.platform.Chords, tinydictate.platform.Downloads }
+{
+    for _ in 0..turns { a.trade(mut flow) }
+}
+
+priv fn set_access(access: tinydictate.platform.Access) needs { Fake } {
+    let s = Fake.peek()
+    s.access = access
+    Fake.poke(s)
+}
+
+test "without the permission every start is quiet, and only the first opens the window" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        set_access(.Missing)
+        for start in 0..4 {
+            let flow = tinydictate.flow.Flow.load()?
+            let a = App.load(dir.path())
+            a.listen()
+            a.welcome(false)
+            trades(mut a, mut flow, 20)
+            assert a.window == (start == 0) && !a.quit
+            assert flow.status.access == .Missing && a.menu()[0].id == OPEN && a.menu()[0].label.contains("Accessibility")
+        }
+        let s = Fake.peek()
+        assert s.asked.len() == 0 && s.notes.len() == 0 && !s.mic_open && !s.sound_open && s.reopened.len() == 0
+    }
+}
+
+test "after an update from a version that asked, the window explains once and the button only opens the list" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write(std.path.join(dir.path(), "settings.json"), std.bytes.of_str("{\"version\":2,\"setup_done\":true}"))?
+        set_access(.Missing)
+        let flow = tinydictate.flow.Flow.load()?
+        let a = App.load(dir.path())
+        a.listen()
+        a.welcome(false)
+        assert a.window
+        flow.requests.push(.AskAccess)
+        trades(mut a, mut flow, 2)
+        assert Fake.peek().asked == [false]
+    }
+}
+
+test "the system's request comes once ever, with the first press, and later presses open the list" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        set_access(.Missing)
+        for _ in 0..2 {
+            let flow = tinydictate.flow.Flow.load()?
+            let a = App.load(dir.path())
+            a.listen()
+            a.welcome(false)
+            for _ in 0..2 {
+                flow.requests.push(.AskAccess)
+                trades(mut a, mut flow, 5)
+            }
+        }
+        assert Fake.peek().asked == [true, false, false, false]
+    }
+}
+
+test "the card turns to ready by itself, and back when the permission is taken away" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        set_access(.Missing)
+        let flow = tinydictate.flow.Flow.load()?
+        let a = App.load(dir.path())
+        a.listen()
+        a.welcome(false)
+        trades(mut a, mut flow, 1)
+        flow.stale = false
+        trades(mut a, mut flow, 1)
+        assert !flow.stale
+        set_access(.Fine)
+        trades(mut a, mut flow, 1)
+        assert flow.status.access == .Given && flow.stale && a.menu()[0].id == 0
+        assert std.sys.Fs.read_text(std.path.join(dir.path(), "BloodFlow.log"))?.contains("talk key ready")
+        set_access(.Missing)
+        trades(mut a, mut flow, 1)
+        assert flow.status.access == .Missing
+    }
+}
+
+test "where only a new process notices, the app starts itself again, but not under a meeting" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        set_access(.Restart)
+        let a = App.load(dir.path())
+        a.window = true
+        a.phase = Phase.Meeting
+        a.watch_access()
+        assert !a.quit && Fake.peek().reopened.len() == 0 && a.access == .Missing
+        a.phase = Phase.Idle
+        a.watch_access()
+        a.watch_access()
+        assert a.quit && Fake.peek().reopened == [true]
+        // The new process: the window is back and says that it worked.
+        set_access(.Fine)
+        let b = App.load(dir.path())
+        b.listen()
+        b.welcome(true)
+        assert b.window && b.access == .Given
+    }
+}
+
+test "with the permission a new user is greeted once, and nothing is said about it" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for _ in 0..2 {
+            let a = App.load(dir.path())
+            a.listen()
+            a.welcome(false)
+            assert !a.window && a.access == .Fine
+        }
+        assert Fake.peek().notes.len() == 1 && Fake.peek().asked.len() == 0 && !Fake.peek().mic_open
+    }
+}

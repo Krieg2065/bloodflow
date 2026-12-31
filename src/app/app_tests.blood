@@ -1,0 +1,299 @@
+/// The whole app on the real engine and a desktop in memory.
+namespace tinydictate.app
+
+const SAID: str = "hello world! this is a test of the dictation engine running on windows."
+const TURNS: u64 = 60_000
+
+priv fn open_engine() -> tinydictate.core.Recognizer needs { tinydictate.asr.Engine, std.sys.Threads, std.sys.Fs } fails { std.sys.IoError } {
+    tinydictate.core.Recognizer.open_with(tinydictate.asr.ModelConfig {
+        asr_path: "assets/models/en-ru-uk.tzf",
+        vad_path: "assets/models/silero_vad.onnx",
+        para_path: "assets/models/tinypar.tpar",
+        lid_path: "assets/models/tinylid.bin",
+    }, "")?
+}
+
+priv fn speech() -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, tinydictate.core.WavError } {
+    tinydictate.core.parse_wav(std.sys.Fs.read("tests/audio/hello.wav")?)?
+}
+
+priv fn turn(mut a: App, mut r: tinydictate.core.Recognizer)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.Shell, tinydictate.platform.Typer }
+{
+    a.tick(mut r)
+    let until = std.perf.now_ns() + 1_000_000
+    while std.perf.now_ns() < until {}
+}
+
+/// Runs until the phase is reached.
+priv fn reach(mut a: App, mut r: tinydictate.core.Recognizer, phase: Phase) -> bool
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.Shell, tinydictate.platform.Typer }
+{
+    for _ in 0..TURNS {
+        turn(mut a, mut r)
+        if a.phase == phase { return true }
+    }
+    false
+}
+
+priv fn press(key: tinydictate.platform.KeyEvent) needs { Fake } {
+    let s = Fake.peek()
+    s.keys.push(key)
+    Fake.poke(s)
+}
+
+priv fn pick(id: u32) needs { Fake } {
+    let s = Fake.peek()
+    s.shell.push(.Menu { id })
+    Fake.poke(s)
+}
+
+priv fn say(audio: [f32]) needs { Fake } {
+    let s = Fake.peek()
+    s.audio = audio.to_vec()
+    Fake.poke(s)
+}
+
+/// Runs until the first words are on the page.
+priv fn first_words(mut a: App, mut r: tinydictate.core.Recognizer) -> bool
+    needs { Fake, std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.Shell, tinydictate.platform.Typer }
+{
+    for _ in 0..TURNS {
+        turn(mut a, mut r)
+        if !a.current.screen.typed().is_empty() { return true }
+    }
+    false
+}
+
+test "hold, speak, release: live text, then joined to the next dictation" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let audio = speech()?
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        assert reach(mut a, mut r, Phase.Idle)
+        say(audio)
+        press(.Pressed)
+        assert first_words(mut a, mut r)
+        assert Fake.peek().hud == tinydictate.platform.HudState.Recording
+        press(.Released)
+        assert reach(mut a, mut r, Phase.Idle)
+        let s = Fake.peek()
+        assert std.text.ascii_lower_str(s.document) == SAID
+        assert s.hud == tinydictate.platform.HudState.Hidden && !s.mic_open && s.notes.len() == 0
+        assert a.last_transcript == s.document
+        // Straight after, with nothing in between: one space joins the two.
+        say(audio)
+        press(.Pressed)
+        press(.Released)
+        turn(mut a, mut r)
+        assert reach(mut a, mut r, Phase.Idle)
+        assert std.text.ascii_lower_str(Fake.peek().document) == "$SAID $SAID"
+    }
+}
+
+test "the start cue waits for the microphone's first sound" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        assert reach(mut a, mut r, Phase.Idle)
+        press(.Pressed)
+        for _ in 0..5u64 { turn(mut a, mut r) }
+        assert a.phase == Phase.Recording && Fake.peek().cues.len() == 0
+        assert Fake.peek().hud == tinydictate.platform.HudState.Hidden
+        say(speech()?)
+        for _ in 0..3u64 { turn(mut a, mut r) }
+        assert Fake.peek().cues.len() == 1 && Fake.peek().cues[0] == tinydictate.platform.Cue.Start
+        assert Fake.peek().hud == tinydictate.platform.HudState.Recording
+        press(.Released)
+        assert reach(mut a, mut r, Phase.Idle)
+    }
+}
+
+test "moving away keeps the transcript and leaves the other window alone" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        assert reach(mut a, mut r, Phase.Idle)
+        say(speech()?)
+        press(.Pressed)
+        assert first_words(mut a, mut r)
+        let s = Fake.peek()
+        s.window = 2
+        s.document = ""
+        Fake.poke(s)
+        press(.Released)
+        assert reach(mut a, mut r, Phase.Idle)
+        assert Fake.peek().document == "" && Fake.peek().notes.len() == 1
+        pick(COPY_LAST)
+        turn(mut a, mut r)
+        assert std.text.ascii_lower_str(Fake.peek().clipboard) == SAID
+    }
+}
+
+test "interrupting stops typing and erases nothing" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        assert reach(mut a, mut r, Phase.Idle)
+        say(speech()?)
+        press(.Pressed)
+        assert first_words(mut a, mut r)
+        press(.Interrupted)
+        turn(mut a, mut r)
+        let page = Fake.peek().document
+        assert a.phase == Phase.Idle && !Fake.peek().mic_open && !page.is_empty()
+        for _ in 0..300u64 { turn(mut a, mut r) }
+        assert Fake.peek().document == page
+    }
+}
+
+test "password fields and a blocked microphone never start a dictation" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        assert reach(mut a, mut r, Phase.Idle)
+        let s = Fake.peek()
+        s.secure = true
+        Fake.poke(s)
+        press(.Pressed)
+        turn(mut a, mut r)
+        assert a.phase == Phase.Idle && !Fake.peek().mic_open
+        s = Fake.peek()
+        s.secure = false
+        s.mic_broken = true
+        Fake.poke(s)
+        press(.Pressed)
+        turn(mut a, mut r)
+        assert a.phase == Phase.Idle && Fake.peek().notes[0] == "Microphone unavailable"
+    }
+}
+
+priv fn f9_item() -> u32 {
+    let id = TALK_KEY
+    for (key, _) in talk_keys() {
+        if key == tinydictate.platform.TalkKey.F9 { return id }
+        id += 1
+    }
+    0
+}
+
+test "the menu offers the default talk key first, and only keys that work here" {
+    let keys = talk_keys()
+    assert keys[0].0 == tinydictate.core.default_talk_key()
+    for (key, _) in keys { assert tinydictate.core.talk_key_works(key) }
+    let label = talk_key_label(keys[0].0)
+    if std.os.target() is .Windows { assert label == "Ctrl + Win" }
+    if std.os.target() is .MacOs { assert label == "Ctrl + Option" }
+}
+
+test "menu choices are kept, and vocabulary asks again after a bad term" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        assert reach(mut a, mut r, Phase.Idle)
+        let s = Fake.peek()
+        s.answers = ["", "Caliper"]
+        s.shell = [.Menu { id: ADD_TERM }, .Menu { id: STREAM }, .Menu { id: f9_item() }, .MenuOpening, .Menu { id: MIC + 1 }, .Menu { id: LANGUAGE + 1 }, .Menu { id: DETECT }]
+        Fake.poke(s)
+        for _ in 0..9u64 { turn(mut a, mut r) }
+        let flow = tinydictate.flow.Flow.load()?
+        a.trade(mut flow)
+        assert flow.rules.terms.len() == 1 && flow.rules.terms[0].text == "Caliper"
+        assert a.words.list().len() == 1 && a.words.list()[0] == "Caliper"
+        let again = App.load(dir.path())
+        assert !again.settings.stream_while_speaking && again.settings.microphone == "usb"
+        assert again.settings.talk_key == tinydictate.platform.TalkKey.F9 && again.settings.languages == ["en", "ru"] && again.settings.detect
+        // Without streaming the text arrives once, at the end.
+        a.settings.speak("en")
+        say(speech()?)
+        press(.Pressed)
+        press(.Released)
+        turn(mut a, mut r)
+        assert reach(mut a, mut r, Phase.Idle)
+        assert std.text.ascii_lower_str(Fake.peek().document) == SAID
+    }
+}
+
+test "loudness runs from silence to full" {
+    assert level_of([]) == 0.0 && level_of(tinydictate.asr.silence(100)) == 0.0
+    assert level_of([1.0, -1.0]) == 1.0
+    let speech = level_of([0.05, -0.05])
+    assert speech > 0.6 && speech < 0.7
+}
+
+test "rules, app and style shape the text, and the dictation is saved with its app" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        tinydictate.flow.Entry { phrase: "dictation engine", body: "BloodFlow", created_ms: 1 }.save(.Dictionary)?
+        tinydictate.flow.put_setting("style.personal", "very_casual")?
+        let flow = tinydictate.flow.Flow.load()?
+        a.trade(mut flow)
+        assert reach(mut a, mut r, Phase.Idle)
+        let s = Fake.peek()
+        s.front = tinydictate.platform.FrontApp { name: "Telegram", id: "telegram.exe" }
+        Fake.poke(s)
+        say(speech()?)
+        press(.Pressed)
+        press(.Released)
+        turn(mut a, mut r)
+        assert reach(mut a, mut r, Phase.Idle)
+        let typed = Fake.peek().document
+        assert typed.contains("BloodFlow running") && typed.starts_with("hello") && !typed.ends_with(".")
+        a.trade(mut flow)
+        assert sql"SELECT app FROM dictations".scalar<str>()? == "Telegram"
+        assert sql"SELECT app_kind FROM dictations".scalar<str>()? == "personal"
+        assert flow.home.items.len() == 1 && flow.home.items[0].text == typed
+    }
+}
+
+test "an older dictation is inserted once the user has settled in another program" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = App.load(dir.path())
+        a.insert_later("again")
+        let until = std.perf.now_ns() + 700_000_000
+        while std.perf.now_ns() < until { a.try_insert() }
+        assert Fake.peek().document == "" && a.insert is .Some(_)
+        let s = Fake.peek()
+        s.process = 2
+        Fake.poke(s)
+        a.try_insert()
+        assert Fake.peek().document == ""
+        until = std.perf.now_ns() + 900_000_000
+        while std.perf.now_ns() < until { a.try_insert() }
+        assert Fake.peek().document == "again" && a.insert is .None
+        s = Fake.peek()
+        s.secure = true
+        Fake.poke(s)
+        a.insert_later("secret")
+        s = Fake.peek()
+        s.process = 1
+        Fake.poke(s)
+        until = std.perf.now_ns() + 900_000_000
+        while std.perf.now_ns() < until { a.try_insert() }
+        assert Fake.peek().document == "again" && a.insert is .None && Fake.peek().notes[0] == "Not inserted"
+    }
+}

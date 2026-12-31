@@ -1,0 +1,56 @@
+/// `service-probe packs DIR [PACK...]`: fetches language packs into DIR with the real layers, as the app does.
+namespace tinydictate.probe
+
+priv fn packs(dir: str, wanted: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Threads, tinydictate.platform.Downloads }
+{
+    let failed: u8 = 0
+    let u = tinydictate.lang.Unpacker.open()
+    defer tinydictate.lang.Unpacker.close(move u)
+    let l = tinydictate.lang.Library.open(dir, tinydictate.lang.all_packs())
+    std.sys.Stdio.eprintln("there already: ${std.text.join(l.stock.installed.clone(), " ")}")
+    if wanted.len() == 0 {
+        // Stopped half-way, then a server that refuses, a name nobody has, and a folder that isn't there.
+        l.want("fr-de")
+        let most: u64 = 0
+        for _ in 0..4000 {
+            let _ = l.turn(u)
+            if l.stock.arriving is .Some(a) { most = a.percent }
+            if most > 5 { break }
+            std.sys.Clock.sleep(std.time.millis(STEP_MS))
+        }
+        l.cancel("fr-de")
+        std.sys.Clock.sleep(std.time.millis(500))
+        check("cancelled at $most % without a file left", most > 5 && (std.sys.Fs.list(dir) ?? []).len() == 0, mut failed)
+        let part = std.path.join(dir, "x.part")
+        check("a missing file", ends("https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/none", part) == .Failed, mut failed)
+        check("nobody there", ends("https://nobody.invalid/x", part) == .NoAnswer, mut failed)
+        check("plain http", ends("http://example.com/", part) == .BadAddress, mut failed)
+        check("a bad certificate", ends("https://self-signed.badssl.com/", part) == .Certificate, mut failed)
+        check("too large", ends(tinydictate.lang.PACKS[0].url(), part) == .TooLarge, mut failed)
+        check("no folder", ends(tinydictate.lang.PACKS[0].url(), std.path.join(dir, "none/x.part")) == .NoFile, mut failed)
+        check("nothing left behind", (std.sys.Fs.list(dir) ?? []).len() == 0, mut failed)
+        return failed
+    }
+    for w in wanted { l.want(w) }
+    while l.stock.is_busy() {
+        let started = std.perf.now_ns()
+        if l.turn(u) is .Some(name) { std.sys.Stdio.eprintln("arrived: $name") }
+        let ms = (std.perf.now_ns() - started) / 1_000_000
+        if ms > 5 { std.sys.Stdio.eprintln("a turn took $ms ms") }
+        std.sys.Clock.sleep(std.time.millis(STEP_MS))
+    }
+    for t in l.stock.trouble { check("${t.pack}: ${t.text}", false, mut failed) }
+    failed
+}
+
+/// How a download of at most 1 MB ends.
+priv fn ends(url: str, path: str) -> tinydictate.platform.WebProblem needs { std.sys.Clock, tinydictate.platform.Downloads } {
+    let id = tinydictate.platform.Downloads.start(url, path, 1_000_000)
+    for _ in 0..4000 {
+        let .Some(d) = tinydictate.platform.Downloads.poll(id) else { return .None }
+        if d.done { return d.problem }
+        std.sys.Clock.sleep(std.time.millis(STEP_MS))
+    }
+    .None
+}

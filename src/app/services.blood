@@ -1,0 +1,199 @@
+/// What the window's pages ask of the system: files, addresses and web requests. Answers go to `Flow.inbox`.
+namespace tinydictate.app
+
+/// Files the user picks are lists and exports; anything larger is a mistake.
+const MAX_FILE_BYTES: u64 = 10_485_760
+
+/// A web request a page is waiting for.
+pub struct Fetching { id: u64, page: tinydictate.flow.Page, tag: str }
+
+/// Asks for a file to open. `.None` when cancelled.
+pub fn App.pick_path(a: App, title: str, endings: [str]) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Dialogs, tinydictate.platform.Hotkey, tinydictate.platform.Shell }
+{
+    let chosen = try tinydictate.platform.Dialogs.open_file(title, endings)
+    a.answered(move chosen)
+}
+
+/// Asks where to save something.
+pub fn App.pick_place(a: App, name: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Dialogs, tinydictate.platform.Hotkey, tinydictate.platform.Shell }
+{
+    let chosen = try tinydictate.platform.Dialogs.save_file("Save", name)
+    a.answered(move chosen)
+}
+
+priv fn App.answered(a: App, move chosen: Result<Option<str>, tinydictate.platform.PlatformError>) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Shell }
+{
+    a.forget_keys()
+    match move chosen {
+        .Ok(path) => path
+        .Err(e) => {
+            a.trouble(.Shell, "Could not open the file window", e)
+            .None
+        }
+    }
+}
+
+/// The text of a file the user chooses. `.None` when cancelled; a problem is in `PickedFile.problem`.
+pub fn App.pick_text(a: App, title: str, endings: [str]) -> Option<tinydictate.flow.PickedFile>
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Dialogs, tinydictate.platform.Hotkey, tinydictate.platform.Shell }
+{
+    let .Some(path) = a.pick_path(title, endings) else { return .None }
+    let name = leaf(path)
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .Some(unreadable(name)) }
+    if stat.len > MAX_FILE_BYTES { return .Some(tinydictate.flow.PickedFile { name, problem: "This file is too large." }) }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .Some(unreadable(name)) }
+    .Some(tinydictate.flow.PickedFile { name, text })
+}
+
+/// The file's name, on either system.
+pub fn leaf(path: str) -> str {
+    let start: u64 = 0
+    for mark in ["/", "\\"] { if (try path.rfind(mark)).ok() is .Some(at) { start = std.num.max(start, at + 1) } }
+    path[start..].clone()
+}
+
+priv fn unreadable(name: str) -> tinydictate.flow.PickedFile {
+    tinydictate.flow.PickedFile { name: name.clone(), problem: "This file could not be read. It must be a text file." }
+}
+
+/// Asks where to save `text`. Returns what to tell the user, or "" when cancelled.
+pub fn App.save_text(a: App, name: str, text: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Dialogs, tinydictate.platform.Hotkey, tinydictate.platform.Shell }
+{
+    let .Some(path) = a.pick_place(name) else { return "" }
+    if (try std.sys.Fs.write(path, std.bytes.of_str(text).clone())).is_err() { return "The file could not be saved there." }
+    "Saved as ${leaf(path)}"
+}
+
+/// Keys pressed while a dialog was open must not start a dictation now.
+pub fn App.forget_keys(a: App) needs { tinydictate.platform.Hotkey } {
+    if !a.busy() { while tinydictate.platform.Hotkey.poll() is .Some(_) {} }
+}
+
+pub fn App.open_url(a: App, url: str) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Dialogs, tinydictate.platform.Shell } {
+    try { tinydictate.platform.Dialogs.open_url(url)? } catch { e => a.trouble(.Shell, "Could not open the page", e) }
+}
+
+pub fn App.open_logs(a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Dialogs, tinydictate.platform.Shell } {
+    try { tinydictate.platform.Dialogs.open_folder(a.dir)? } catch { e => a.trouble(.Shell, "Could not open the folder", e) }
+}
+
+/// Once a turn: hands finished web requests to the pages that asked.
+pub fn App.poll_fetches(mut a: App, mut flow: tinydictate.flow.Flow) needs { tinydictate.platform.Web } {
+    let waiting: Vec<Fetching> = []
+    for f in std.mem.replace(mut a.fetches, []) {
+        match tinydictate.platform.Web.poll(f.id) {
+            .Some(reply) => flow.inbox.push(.Fetched(f.page, f.tag.clone(), reply))
+            .None => waiting.push(f.clone())
+        }
+    }
+    a.fetches = move waiting
+}
+
+/// Settings from the window. Like the menu's, they can't change under a running dictation.
+pub fn App.change_settings(mut a: App, next: tinydictate.core.Settings)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Shell }
+{
+    if a.busy() { return }
+    let old = a.settings.clone()
+    a.settings = next.clone()
+    if next.launch_at_login != old.launch_at_login {
+        try { tinydictate.platform.Shell.set_launch_at_login(next.launch_at_login)? } catch {
+            e => {
+                a.trouble(.Shell, "Start at Login not changed", e)
+                a.settings.launch_at_login = old.launch_at_login
+            }
+        }
+    }
+    a.settings.tidy(a.languages)
+    if next.talk_key != old.talk_key { a.listen() }
+    a.save_settings()
+}
+
+/// Whether the chosen AI provider has a key. The key itself is only read when a request is sent.
+pub fn App.look_for_key(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Vault } {
+    a.has_key = false
+    let provider = a.tools.ai.provider
+    if provider == .Off || provider == .Ollama { return }
+    match (try tinydictate.platform.Vault.read(provider.key_name())) {
+        .Ok(key) => { a.has_key = key is .Some(_) }
+        .Err(e) => a.trouble(.Shell, "Key store not available", e)
+    }
+}
+
+/// Asks for the provider's key in the system's own hidden field. Returns what to tell the user, or "" when cancelled.
+pub fn App.save_key(mut a: App) -> str needs { tinydictate.platform.Dialogs, tinydictate.platform.Hotkey, tinydictate.platform.Vault } {
+    a.save_key_of(a.tools.ai.provider)
+}
+
+pub fn App.save_key_of(mut a: App, provider: tinydictate.ai.Provider) -> str
+    needs { tinydictate.platform.Dialogs, tinydictate.platform.Hotkey, tinydictate.platform.Vault }
+{
+    let answer = tinydictate.platform.Dialogs.ask_secret("${provider.title()} key", "Paste the API key. It is kept in ${key_store_name()} on this computer.")
+    a.forget_keys()
+    let .Some(typed) = answer else { return "" }
+    let key = std.text.trim(typed).clone()
+    let problem = tinydictate.ai.key_problem(key)
+    if problem != "" { return problem }
+    if (try tinydictate.platform.Vault.write(provider.key_name(), key)) is .Err(e) { return e.what.clone() }
+    if provider == a.tools.ai.provider { a.has_key = true }
+    "Key saved"
+}
+
+pub fn key_store_name() -> str { if std.os.target() is .Windows { "Windows Credential Manager" } else { "the Keychain" } }
+
+pub fn App.remove_key(mut a: App) -> str needs { tinydictate.platform.Vault } { a.remove_key_of(a.tools.ai.provider) }
+
+pub fn App.remove_key_of(mut a: App, provider: tinydictate.ai.Provider) -> str needs { tinydictate.platform.Vault } {
+    if (try tinydictate.platform.Vault.remove(provider.key_name())) is .Err(e) { return e.what.clone() }
+    if provider == a.tools.ai.provider { a.has_key = false }
+    "Key removed"
+}
+
+const TEST_SENTENCE: str = "This is a test. Reply with the word OK."
+
+/// Starts a test of the AI provider. A second one replaces the first.
+pub fn App.test_ai(mut a: App, mut flow: tinydictate.flow.Flow) needs { tinydictate.platform.Web, tinydictate.platform.Vault } {
+    if a.ai_test != 0 { tinydictate.platform.Web.cancel(a.ai_test) }
+    a.ai_test = 0
+    match (try tinydictate.ai.start(a.tools.ai, "Reply in one word.", TEST_SENTENCE)) {
+        .Ok(id) => { a.ai_test = id }
+        .Err(e) => flow.inbox.push(.Tested(e.why.clone(), false))
+    }
+}
+
+pub fn App.poll_test(mut a: App, mut flow: tinydictate.flow.Flow) needs { tinydictate.platform.Web } {
+    if a.ai_test == 0 { return }
+    let .Some(answer) = tinydictate.ai.poll(a.tools.ai, a.ai_test) else { return }
+    a.ai_test = 0
+    flow.inbox.push(if answer.problem == "" { .Tested("${a.tools.ai.model_name()} answered.", true) } else { .Tested(answer.problem, false) })
+}
+
+/// After the user deleted their data: the copies outside the database go too.
+pub fn App.forget(mut a: App, everything: bool)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Vault, tinydictate.platform.Web }
+{
+    a.last_transcript = ""
+    a.done = .None
+    a.undo = .None
+    a.typed = .None
+    a.insert = .None
+    a.finished = []
+    if a.clean.held is .Some(_) {
+        a.clean.held = .None
+        a.settle()
+    }
+    if !everything { return }
+    a.term_edits = []
+    a.forget_meetings()
+    let words = tinydictate.core.vocabulary_path(a.dir)
+    if ((try std.sys.Fs.exists(words)).ok() ?? false) && (try std.sys.Fs.remove(words)).is_err() { a.log(.SystemError { area: .Vocabulary, code: 0 }) }
+    for provider in tinydictate.ai.PROVIDERS {
+        if provider == .Off || provider == .Ollama { continue }
+        if (try tinydictate.platform.Vault.remove(provider.key_name())) is .Err(e) { a.trouble(.Shell, "A key could not be deleted", e) }
+    }
+    a.has_key = false
+}

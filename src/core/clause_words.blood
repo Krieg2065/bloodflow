@@ -1,0 +1,49 @@
+/// Words that start a clause, joined in lowercase when the earlier dictation left its sentence open.
+namespace tinydictate.core
+
+/// `word` is one capitalised word: letters and apostrophes. Only English and French have a list; "" asks both.
+/// Elsewhere the same letters are another word: German "So" and "An", Italian "A".
+priv fn is_clause_word(word: str, lang: str) -> bool {
+    let which = tinydictate.lang.base(lang)
+    let folded = ""
+    let index: u64 = 0
+    for ch in word.chars() {
+        let c: u32 = ch
+        // "UN" and "OR" are acronyms, not capitalised words.
+        if index > 0 && is_upper(c) { return false }
+        // French elision ("Qu'il"): only the part before the apostrophe counts.
+        if c == '\'' || c == '’' { return (which == "" || which == "fr") && is_elided_word(folded) }
+        folded.push(char_text(lower(c)))
+        index += 1
+    }
+    match which {
+        "" => is_english_clause_word(folded) || is_french_clause_word(folded),
+        "en" => is_english_clause_word(folded),
+        "fr" => is_french_clause_word(folded),
+        _ => false,
+    }
+}
+
+priv fn is_elided_word(word: str) -> bool {
+    match word {
+        "qu" | "lorsqu" | "puisqu" | "jusqu" => true,
+        _ => false,
+    }
+}
+
+priv fn is_english_clause_word(word: str) -> bool {
+    match word {
+        "a" | "an" | "and" | "as" | "because" | "but" | "for" | "if" | "nor" | "or" | "so" | "the" => true,
+        "then" | "though" | "to" | "when" | "while" | "yet" => true,
+        _ => false,
+    }
+}
+
+priv fn is_french_clause_word(word: str) -> bool {
+    match word {
+        "alors" | "avec" | "car" | "comme" | "dans" | "donc" | "ensuite" | "et" | "lorsque" | "mais" => true,
+        "ni" | "ou" | "où" | "parce" | "pour" | "puis" | "puisque" | "quand" | "que" | "qui" | "sans" => true,
+        "si" | "sinon" | "sur" | "un" | "une" => true,
+        _ => false,
+    }
+}

@@ -1,0 +1,153 @@
+/// The languages in the Settings: which are here, which the user speaks. Drawn in `languages_view.blood`.
+namespace tinydictate.flow
+
+pub struct LanguagesState {
+    /// The full list is open in place of the settings.
+    all: bool = false
+    query: str = ""
+    /// The pack that "Remove" was pressed for.
+    removing: str = ""
+}
+
+pub enum LanguagesMsg {
+    ShowAll(bool)
+    Search(str)
+    Tick(str, bool)
+    /// Only this one from now on.
+    Speak(str)
+    /// Find out by listening, among the ticked ones.
+    Detect
+    Fetch(str)
+    FetchAll
+    /// A pack, or "" for all.
+    Stop(str)
+    /// "" for not after all.
+    AskRemove(str)
+    Remove(str)
+}
+
+pub fn on_languages(mut s: Flow, move msg: LanguagesMsg) {
+    let next = s.prefs.clone()
+    match move msg {
+        .ShowAll(on) => { s.settings.languages = LanguagesState { all: on } }
+        .Search(text) => { s.settings.languages.query = text }
+        .Tick(code, on) => { next.tick(code, on); s.change_pref(next) }
+        .Speak(code) => { next.speak(code); s.change_pref(next) }
+        .Detect => {
+            if next.languages.len() > 1 { next.detect = true; s.change_pref(next) }
+        }
+        .Fetch(code) => s.requests.push(.FetchLanguage(code))
+        .FetchAll => s.requests.push(.FetchAll)
+        .Stop(pack) => s.requests.push(.StopFetching(pack))
+        .AskRemove(pack) => { s.settings.languages.removing = pack }
+        .Remove(pack) => {
+            s.settings.languages.removing = ""
+            s.requests.push(.RemovePack(pack))
+        }
+    }
+}
+
+/// From the menu's "More Languages…".
+pub fn Flow.show_languages(mut s: Flow) needs { sql.Db } {
+    let _ = try s.open(.Settings)
+    s.settings.languages = LanguagesState { all: true }
+    s.stale = true
+}
+
+/// Whether the search finds the language: by either name, its code, or the start of a word in them.
+pub fn language_matches(l: tinydictate.lang.Language, query: str) -> bool {
+    let q = std.text.lower(query.trim())
+    if q == "" { return true }
+    std.text.lower(l.english).contains(q) || std.text.lower(l.own).contains(q) || std.text.lower(l.code) == q
+}
+
+/// The languages found, those that can be used now apart from those that have to be downloaded.
+pub fn split_languages(s: Flow) -> (Vec<tinydictate.lang.Language>, Vec<tinydictate.lang.Language>) {
+    let here: Vec<tinydictate.lang.Language> = []
+    let away: Vec<tinydictate.lang.Language> = []
+    for l in tinydictate.lang.LANGUAGES {
+        if !language_matches(l, s.settings.languages.query) { continue }
+        if s.status.stock.pack_of(l.code) is .Some(_) { here.push(l.clone()) } else { away.push(l.clone()) }
+    }
+    (here, away)
+}
+
+/// "41 MB", "1.2 GB": as the systems count, in powers of ten.
+pub fn size_label(bytes: u64) -> str {
+    if bytes >= 1_000_000_000 {
+        let tenths = (bytes + 50_000_000) / 100_000_000
+        return "${tenths / 10}.${tenths % 10} GB"
+    }
+    "${std.num.max((bytes + 500_000) / 1_000_000, 1)} MB"
+}
+
+/// The other languages of the pack, which come and go with this one: "French", "Hindi and Urdu". Forms of one
+/// language are named once: "other forms of Arabic".
+pub fn companions(code: str, pack: str) -> str {
+    let own = plain_name(tinydictate.lang.english_name(code))
+    let names: Vec<str> = []
+    let forms = false
+    for l in tinydictate.lang.languages_in(pack) {
+        let name = plain_name(l.english)
+        if l.code == code { continue }
+        if name == own { forms = true } else if !names.contains(name) { names.push(name) }
+    }
+    if forms { names.push("other forms of $own") }
+    and_list(names)
+}
+
+/// "Arabic" for "Arabic (Egypt)".
+priv fn plain_name(english: str) -> str { if (try english.find(" (")).ok() is .Some(at) { english[..at].clone() } else { english.clone() } }
+
+pub fn and_list(names: [str]) -> str {
+    if names.len() < 2 { return if names.len() == 1 { names[0].clone() } else { "" } }
+    "${std.text.join(names[..names.len() - 1].to_vec(), ", ")} and ${names[names.len() - 1]}"
+}
+
+/// What the Settings say is spoken.
+pub fn spoken_label(p: tinydictate.core.Settings) -> str {
+    if p.detect && p.languages.len() > 1 { "Detect automatically" } else { tinydictate.lang.english_name(p.language) }
+}
+
+test "ticks, a fixed choice and detection go to the loop" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow.load()?
+        s.prefs = tinydictate.core.Settings { language: "en", languages: ["en"] }
+        on_languages(mut s, .Detect)
+        assert s.requests.len() == 0
+        on_languages(mut s, .Tick("ru", true))
+        assert s.prefs.detect && spoken_label(s.prefs) == "Detect automatically"
+        on_languages(mut s, .Speak("ru"))
+        assert !s.prefs.detect && spoken_label(s.prefs) == "Russian"
+        on_languages(mut s, .Detect)
+        assert s.requests.len() == 3 && s.requests[2] is .Settings(p) && p.detect
+        on_languages(mut s, .Fetch("de"))
+        on_languages(mut s, .AskRemove("ko"))
+        assert s.settings.languages.removing == "ko"
+        on_languages(mut s, .Remove("ko"))
+        assert s.requests[3] is .FetchLanguage("de") && s.requests[4] is .RemovePack("ko") && s.settings.languages.removing == ""
+    }
+}
+
+test "a search finds both names and codes; what is here comes apart" {
+    let s = Flow {}
+    s.status.stock = tinydictate.lang.Stock { installed: ["fr-de"] }
+    let (here, away) = split_languages(s)
+    assert here.len() + away.len() == tinydictate.lang.LANGUAGES.len()
+    assert here.len() == tinydictate.lang.languages_in("en-ru-uk").len() + tinydictate.lang.languages_in("fr-de").len()
+    s.settings.languages.query = " deut"
+    let (german, none) = split_languages(s)
+    assert german.len() == 1 && german[0].code == "de" && none.len() == 0
+    s.settings.languages.query = "УКР"
+    let (ukrainian, _) = split_languages(s)
+    assert ukrainian.len() == 1 && ukrainian[0].code == "uk"
+    s.settings.languages.query = "ko"
+    let (_, korean) = split_languages(s)
+    assert korean.len() > 0
+}
+
+test "sizes and lists of names" {
+    assert size_label(37_771_646) == "38 MB" && size_label(1_249_000_000) == "1.2 GB" && size_label(12) == "1 MB"
+    assert and_list([]) == "" && and_list(["A"]) == "A" && and_list(["A", "B", "C"]) == "A, B and C"
+    assert companions("de", "fr-de") == "French" && companions("ar", "ar") == "other forms of Arabic" && companions("", "ar") == "Arabic"
+}

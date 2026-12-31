@@ -1,0 +1,76 @@
+/// Finding microphones: full names, ids that survive replugging, and privacy settings.
+namespace tinydictate.win.input
+
+const DRV_INSTANCE_ID_SIZE: u32 = 0x812
+const DRV_INSTANCE_ID: u32 = 0x811
+const CAPTURE_KEY: str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture"
+const PROP_DESCRIPTION: str = "{a45c254e-df1c-4efd-8020-67d146a850e0},2"
+const PROP_INTERFACE: str = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6"
+const CONSENT_KEY: str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+
+pub fn list_mics() -> Vec<tinydictate.platform.MicDevice> needs { WaveSys, RegSys } {
+    let out: Vec<tinydictate.platform.MicDevice> = []
+    for i in 0..WaveSys.count() {
+        let id = endpoint_id(i)
+        // A device unplugged since the count.
+        if id == "" { continue }
+        let name = full_name(id, i)
+        out.push(tinydictate.platform.MicDevice { id, name })
+    }
+    out
+}
+
+/// The waveIn index of an endpoint id right now; indexes shift when devices come and go.
+pub fn mic_index(id: str) -> Option<u32> needs { WaveSys } {
+    if id == "" { return .Some(WAVE_MAPPER) }
+    for i in 0..WaveSys.count() {
+        if endpoint_id(i) == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The Windows endpoint id, such as `{0.0.1.00000000}.{guid}`.
+priv fn endpoint_id(index: u32) -> str needs { WaveSys } {
+    let bytes: u32 = 0
+    if WaveSys.message_size(index.to_u64(), DRV_INSTANCE_ID_SIZE, mut bytes, 0) != 0 || bytes == 0 { return "" }
+    let out: Vec<u16> = Vec.filled(bytes.to_u64() / 2 + 1, 0)
+    if WaveSys.message_text(index.to_u64(), DRV_INSTANCE_ID, mut out, bytes.to_u64()) != 0 { return "" }
+    from_wide(out)
+}
+
+/// waveIn cuts names at 31 characters, so the full one comes from the registry.
+priv fn full_name(id: str, index: u32) -> str needs { WaveSys, RegSys } {
+    let key = "$CAPTURE_KEY\\${endpoint_guid(id)}\\Properties"
+    let what = reg_string(HKLM, key, PROP_DESCRIPTION) ?? ""
+    let device = reg_string(HKLM, key, PROP_INTERFACE) ?? ""
+    let full = join_name(what, device)
+    if full != "" { return full }
+    let caps: Vec<u16> = Vec.filled(WAVE_CAPS_UNITS, 0)
+    if WaveSys.caps(index.to_u64(), mut caps, WAVE_CAPS_UNITS.to_u32() * 2) != 0 { return "Microphone ${index + 1}" }
+    from_wide(caps.view_of()[WAVE_CAPS_NAME..WAVE_CAPS_NAME + 32])
+}
+
+/// `Microphone (Realtek Audio)`, as Windows shows it; `""` when either part is unusable.
+pub fn join_name(what: str, device: str) -> str {
+    let bad = what == "" || device == "" || what.starts_with("@") || device.starts_with("@")
+    if bad { "" } else { "$what ($device)" }
+}
+
+pub fn endpoint_guid(id: str) -> str {
+    let dot = id.find("}.{") ?? { return id.clone() }
+    id[dot + 2..]
+}
+
+/// True when a Windows privacy switch keeps desktop apps from the microphone.
+pub fn mic_blocked() -> bool needs { RegSys } {
+    any_denied([
+        reg_string(HKLM, CONSENT_KEY, "Value") ?? "",
+        reg_string(HKCU, CONSENT_KEY, "Value") ?? "",
+        reg_string(HKCU, "$CONSENT_KEY\\NonPackaged", "Value") ?? "",
+    ])
+}
+
+pub fn any_denied(values: [str]) -> bool {
+    for v in values { if v == "Deny" { return true } }
+    false
+}

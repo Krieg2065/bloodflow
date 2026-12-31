@@ -1,0 +1,101 @@
+/// Character classes for spacing and capitalisation. A visible character is classified by its
+/// first code point, as Swift's `Character` properties do.
+namespace tinydictate.core
+
+/// Whether `set` holds the code point `c`.
+priv fn one_of(c: u32, set: str) -> bool {
+    for member in set.chars() {
+        let m: u32 = member
+        if m == c { return true }
+    }
+    false
+}
+
+priv fn is_space(c: u32) -> bool { std.text.is_whitespace(std.text.Char(c)) }
+
+priv fn is_letter(c: u32) -> bool { std.text.is_alphabetic(std.text.Char(c)) }
+
+priv fn is_letter_or_digit(c: u32) -> bool { std.text.is_alphanumeric(std.text.Char(c)) }
+
+/// The capital used at the start of a sentence. Georgian has capitals for headlines only, and never one alone.
+/// Turkish and Azerbaijani pair i with İ, and ı with I.
+pub fn capital_of(c: u32, lang: str) -> u32 {
+    if c >= 0x10D0 && c <= 0x10FF { return c }
+    if c == 'i' && dots_its_i(lang) { return 0x130 }
+    std.text.upper_char(std.text.Char(c))
+}
+
+pub fn small_of(c: u32, lang: str) -> u32 {
+    if dots_its_i(lang) {
+        if c == 'I' { return 0x131 }
+        if c == 0x130 { return 'i' }
+    }
+    std.text.lower_char(std.text.Char(c))
+}
+
+/// Whether `lang` is written with capital letters. "" is.
+pub fn has_capitals(lang: str) -> bool {
+    if lang == "ku-Sorani" { return false }
+    match tinydictate.lang.base(lang) {
+        "ar" | "he" | "fa" | "ur" | "hi" | "mr" | "bn" | "gu" | "pa" | "or" | "as" | "si" | "ta" | "te" | "kn" | "ml" => false,
+        "th" | "lo" | "km" | "my" | "zh" | "yue" | "ja" | "ko" | "ka" | "am" => false,
+        _ => true,
+    }
+}
+
+priv fn dots_its_i(lang: str) -> bool {
+    let b = tinydictate.lang.base(lang)
+    b == "tr" || b == "az"
+}
+
+priv fn upper(c: u32) -> u32 { capital_of(c, "") }
+
+priv fn lower(c: u32) -> u32 { std.text.lower_char(std.text.Char(c)) }
+
+priv fn is_upper(c: u32) -> bool { lower(c) != c }
+
+priv fn is_lower(c: u32) -> bool { upper(c) != c }
+
+/// First code point of the last visible character of a non-empty text.
+priv fn last_char(s: str) -> u32 { std.text.scalar_at(s, std.text.prev_grapheme(s, s.len())) }
+
+priv fn is_wide_punctuation(c: u32) -> bool { (c >= 0x3000 && c <= 0x303F) || (c >= 0xFF00 && c <= 0xFFEF) }
+
+priv fn is_han(c: u32) -> bool { (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x3FFFF) }
+
+/// Thai, Lao, Burmese and Khmer: a space there ends a phrase, and only the speaker knows where that is.
+priv fn is_south_east(c: u32) -> bool {
+    (c >= 0x0E00 && c <= 0x0EFF) || (c >= 0x1000 && c <= 0x109F) || (c >= 0x1780 && c <= 0x17FF) || (c >= 0xA9E0 && c <= 0xA9FF) || (c >= 0xAA60 && c <= 0xAA7F)
+}
+
+priv fn is_spaceless(c: u32) -> bool {
+    is_han(c) || (c >= 0x3040 && c <= 0x30FF) || (c >= 0x31F0 && c <= 0x31FF) || is_south_east(c)
+}
+
+priv fn is_ascii_letter(c: u32) -> bool { c < 128 && is_letter(c) }
+
+/// Whether a dictation in `lang` must not put a space between the two.
+priv fn forbids_space(previous: u32, first: u32, lang: str) -> bool {
+    cjk_forbids_space(previous, first) || (writes_no_spaces(lang) && (is_spaceless(previous) || is_spaceless(first)))
+}
+
+/// Chinese and Japanese text takes no space inside itself, around wide punctuation, or between
+/// Chinese and Latin letters.
+priv fn cjk_forbids_space(previous: u32, first: u32) -> bool {
+    is_wide_punctuation(previous)
+        || is_wide_punctuation(first)
+        || (is_spaceless(previous) && is_spaceless(first))
+        || (is_han(previous) && is_ascii_letter(first))
+        || (is_ascii_letter(previous) && is_han(first))
+}
+
+priv fn char_text(c: u32) -> str {
+    let b = std.text.Builder.new()
+    b.push_char(std.text.Char(c))
+    b.finish()
+}
+
+/// UTF-8 length of a code point.
+priv fn char_bytes(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}

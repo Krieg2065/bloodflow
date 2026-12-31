@@ -1,0 +1,36 @@
+/// Which kind of writing a program is for. Known by its id alone; a browser, which could show anything, and every
+/// program not listed here is `Other`.
+namespace tinydictate.flow
+
+pub fn kind_of(app: tinydictate.platform.FrontApp) -> AppKind {
+    match std.text.ascii_lower_str(app.id) {
+        // macOS
+        "com.apple.mobilesms" | "net.whatsapp.whatsapp" | "desktop.whatsapp" | "ru.keepcoder.telegram" | "org.telegram.desktop"
+            | "com.tdesktop.telegram" | "org.whispersystems.signal-desktop" | "com.hnc.discord" | "com.viber.osx"
+            | "com.facebook.archon" | "com.facebook.archon.developerid" => .Personal,
+        "com.tinyspeck.slackmacgap" | "com.microsoft.teams2" | "com.microsoft.teams" | "us.zoom.xos" | "com.cisco.webexmeetingsapp"
+            | "mattermost.desktop" | "com.linear" => .Work,
+        "com.apple.mail" | "com.microsoft.outlook" | "org.mozilla.thunderbird" | "com.readdle.smartemail-mac" | "com.readdle.sparkdesktop"
+            | "com.superhuman.electron" | "com.mimestream.mimestream" | "it.bloop.airmail2" => .Email,
+        "com.openai.chat" | "com.openai.codex" | "com.anthropic.claudefordesktop" | "ai.perplexity.mac" | "com.electron.ollama"
+            | "ai.elementlabs.lmstudio" | "com.todesktop.230313mzl4w4u92" => .Prompt,
+        "com.microsoft.word" | "com.apple.iwork.pages" | "com.apple.notes" | "com.apple.textedit" | "notion.id" | "md.obsidian"
+            | "org.libreoffice.script" | "com.microsoft.onenote.mac" | "net.shinyfrog.bear" | "com.lukilabs.lukiapp" => .Document,
+        // Windows
+        "whatsapp.exe" | "whatsapp.root.exe" | "telegram.exe" | "signal.exe" | "discord.exe" | "viber.exe" | "messenger.exe" => .Personal,
+        "slack.exe" | "ms-teams.exe" | "teams.exe" | "zoom.exe" | "webex.exe" | "mattermost.exe" | "linear.exe" => .Work,
+        "outlook.exe" | "olk.exe" | "hxoutlook.exe" | "thunderbird.exe" | "spark desktop.exe" | "superhuman.exe" | "mailclient.exe" => .Email,
+        "chatgpt.exe" | "codex.exe" | "claude.exe" | "perplexity.exe" | "ollama app.exe" | "lm studio.exe" | "cursor.exe" => .Prompt,
+        "winword.exe" | "notepad.exe" | "wordpad.exe" | "notion.exe" | "obsidian.exe" | "soffice.bin" | "soffice.exe" | "onenote.exe" => .Document,
+        _ => .Other,
+    }
+}
+
+priv fn kind(id: str) -> AppKind { kind_of(tinydictate.platform.FrontApp { name: "Mail", id: id.clone() }) }
+
+test "programs are sorted by id, and browsers stay other" {
+    assert kind("com.apple.MobileSMS") == .Personal && kind("Telegram.exe") == .Personal
+    assert kind("com.tinyspeck.slackmacgap") == .Work && kind("com.apple.mail") == .Email
+    assert kind("claude.exe") == .Prompt && kind("com.microsoft.Word") == .Document
+    for id in ["com.apple.Safari", "com.google.Chrome", "chrome.exe", "msedge.exe", "firefox.exe", ""] { assert kind(id) == .Other }
+}

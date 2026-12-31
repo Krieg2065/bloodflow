@@ -1,0 +1,107 @@
+/// Turning what is already typed into what should be there with Backspace presses and new text.
+///
+/// The common prefix ends on a grapheme boundary of both texts, so neither a code point, a
+/// surrogate pair nor a visible character is ever split; a changed accent retypes its letter.
+///
+/// How much one Backspace deletes differs. macOS (text views and web pages, measured on macOS 27) removes one grapheme,
+/// like Swift's `Character`, but in Arabic, Hebrew, Indic and South-East Asian scripts one code point, taking a
+/// zero-width joiner along.
+/// Windows controls (Edit, RichEdit, Chromium) remove one code point, an entire surrogate pair at a time, so
+/// `e` + U+0301 takes two presses; but they treat CR LF and emoji sequences (joined, flags, skin
+/// tones, variation selectors) as one. `EraseUnit` picks the rule. Precomposed text, which is
+/// what the engine writes, counts the same under both.
+namespace tinydictate.core
+
+@derive(Copy, Eq)
+pub enum EraseUnit { Grapheme, CodePoint }
+
+pub fn EraseUnit.host() -> EraseUnit {
+    if std.os.target() is .Windows { .CodePoint } else { .Grapheme }
+}
+
+/// Press Backspace `backspaces` times, then type `text`.
+@derive(Eq)
+pub struct Edit { backspaces: u64, text: str }
+
+pub fn Edit.is_empty(e: Edit) -> bool { e.backspaces == 0 && e.text.is_empty() }
+
+pub fn diff(typed: str, target: str, unit: EraseUnit) -> Edit {
+    let keep = common_graphemes(typed, target)
+    Edit { backspaces: erase_count(typed, keep, unit), text: target[keep..].clone() }
+}
+
+/// Bytes of the leading graphemes both texts share.
+priv fn common_graphemes(a: str, b: str) -> u64 {
+    loop (at: u64 = 0) {
+        if at >= a.len() || at >= b.len() { break at }
+        let end = std.text.next_grapheme(a, at)
+        if std.text.next_grapheme(b, at) != end || !same_bytes(a, b, at, end) { break at }
+        continue(end)
+    }
+}
+
+priv fn same_bytes(a: str, b: str, from: u64, to: u64) -> bool {
+    for i in from..to {
+        if a.byte(i) != b.byte(i) { return false }
+    }
+    true
+}
+
+priv fn erase_count(typed: str, from: u64, unit: EraseUnit) -> u64 {
+    loop (at: u64 = from, presses: u64 = 0) {
+        if at >= typed.len() { break presses }
+        let end = std.text.next_grapheme(typed, at)
+        let taken = if is_complex(std.text.scalar_at(typed, at)) { complex_presses(typed, at, end, unit) }
+            else if unit == .Grapheme { 1 }
+            else { code_point_presses(typed, at, end) }
+        continue(end, presses + taken)
+    }
+}
+
+/// Scripts whose letters carry marks that are typed, and deleted, on their own: Hebrew to Burmese, Khmer to Vedic,
+/// and the later blocks of the same scripts.
+priv fn is_complex(c: u32) -> bool {
+    (c >= 0x0590 && c <= 0x109F) || (c >= 0x1700 && c <= 0x1CFF) || (c >= 0xA800 && c <= 0xA95F) || (c >= 0xA980 && c <= 0xABFF)
+}
+
+priv fn complex_presses(s: str, from: u64, to: u64, unit: EraseUnit) -> u64 {
+    let count: u64 = 0
+    let at = from
+    while at < to {
+        let c = std.text.scalar_at(s, at)
+        if c != 0x200D || unit == .CodePoint { count += 1 }
+        at += char_bytes(c)
+    }
+    count
+}
+
+priv fn code_point_presses(s: str, from: u64, to: u64) -> u64 {
+    let count: u64 = 0
+    let at = from
+    while at < to {
+        let c = std.text.scalar_at(s, at)
+        if c == '\r' || erases_whole(c) { return 1 }
+        count += 1
+        at += char_bytes(c)
+    }
+    count
+}
+
+/// A code point that only occurs in sequences Windows deletes in one press.
+priv fn erases_whole(c: u32) -> bool {
+    c == 0x200D || c == 0xFE0F || c == 0x20E3 || (c >= 0x1F1E6 && c <= 0x1F1FF) || (c >= 0x1F3FB && c <= 0x1F3FF)
+}
+
+/// Remembers what has been typed during one dictation.
+pub struct LiveText { priv typed: str, priv unit: EraseUnit }
+
+pub fn LiveText.new(unit: EraseUnit) -> LiveText { LiveText { typed: "", unit } }
+
+/// The keystrokes that turn the typed text into `target`. Assumes the caller sends them.
+pub fn LiveText.edit_to(mut t: LiveText, target: str) -> Edit {
+    let edit = diff(t.typed, target, t.unit)
+    t.typed = target.clone()
+    edit
+}
+
+pub fn LiveText.typed(t: LiveText) -> str { t.typed.clone() }

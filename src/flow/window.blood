@@ -1,0 +1,90 @@
+/// The window next to the dictation loop, on the same thread. While it is closed it costs nothing: the
+/// runner, with its graphics memory, exists only while the window is open.
+namespace tinydictate.flow
+
+const TITLE: str = "BloodFlow"
+/// One turn waits at most this long for a window event, so that dictation stays prompt.
+const TURN_MS: u64 = 15
+
+/// While a meeting runs, its clock and levels are drawn this often.
+const METER_MS: i64 = 250
+const TOAST_MS: i64 = 3_500
+
+/// Runs the window until it is closed. `between` runs once a turn and returns false to close it.
+pub fn show(mut s: Flow, font_dir: str, between: |mut Flow| -> bool) needs { ui.WindowHost, sql.Db, std.sys.Clock } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_fonts(fonts(font_dir))
+    r.set_idle_wait_ms(TURN_MS)
+    let open = true
+    let drawn_ms: i64 = 0
+    let metering = false
+    set_clock(mut s)
+    s.zone = Zone.load(s.now_ms)
+    // What the page read while the window was closed has no idea of today.
+    s.reopen()
+    while open {
+        set_clock(mut s)
+        let more = r.next(mut s,
+            { s, mut shell => shell.window_with(ui.app.MAIN, TITLE, window_spec(s.size)) },
+            { _id, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut cmds => s.on(move msg, mut cmds) })
+        if caret_moved(mut r, mut s) { r.invalidate(ui.app.MAIN) }
+        open = more && between(mut s)
+        let waiting = s.waiting()
+        while (try waiting.pop()).ok() is .Some(m) {
+            let _ = r.send(mut s, ui.app.MAIN, move m, { mut s, move msg, mut cmds => s.on(move msg, mut cmds) })
+        }
+        if s.wants_paste {
+            s.wants_paste = false
+            let text = ui.engine.host_clipboard_read(r.window_handle(ui.app.MAIN)) ?? ""
+            let _ = r.send(mut s, ui.app.MAIN, .Pasted(text), { mut s, move msg, mut cmds => s.on(move msg, mut cmds) })
+        }
+        if s.told_ms > 0 && s.now_ms - s.told_ms > TOAST_MS {
+            s.told_ms = 0
+            s.toast = ""
+            s.stale = true
+        }
+        // Once more after the meeting, so that its clock goes away.
+        let running = s.status.meeting is .Some(_)
+        if (running || metering) && s.now_ms - drawn_ms >= METER_MS {
+            metering = running
+            drawn_ms = s.now_ms
+            s.stale = true
+        }
+        if s.stale {
+            s.stale = false
+            r.invalidate_all()
+        }
+    }
+}
+
+priv fn caret_moved(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Flow) -> bool {
+    let .Some(at) = r.find_slot(ui.app.MAIN) else { return false }
+    let .Some(slot) = r.take_slot(at) else { return false }
+    let moved = s.follow_caret(slot.session.scene)
+    r.restore_slot(at, move slot)
+    moved
+}
+
+priv fn set_clock(mut s: Flow) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    s.now_ms = now.ns / 1_000_000
+    let local = std.time.local(now) catch { std.sys.IoError { .. } => std.time.utc(now) }
+    s.offset_ms = seconds_of(local) * 1000 - seconds_of(std.time.utc(now)) * 1000
+}
+
+priv fn seconds_of(t: std.time.DateTime) -> i64 {
+    let hour: u8 = t.time.hour
+    let minute: u8 = t.time.minute
+    let second: u8 = t.time.second
+    std.time.days_from_civil(t.date) * 86_400 + hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64()
+}
+
+pub fn window_spec(size: ui.Size) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard { initial_size: size, min: .Some(ui.Size { w: 900.0, h: 600.0 }) },
+        theme: .Light,
+        capacity: 4096,
+    }
+}

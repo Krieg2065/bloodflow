@@ -1,0 +1,102 @@
+/// Formal, casual and very casual: capitals and the end of the text. Scripts without capitals keep their text.
+namespace tinydictate.flow
+
+priv fn restyle(mut d: Draft, style: WritingStyle, terms: [Term]) {
+    if !tinydictate.core.has_capitals(d.lang) { return }
+    match style {
+        .Off => {}
+        .Formal => {
+            each_i(mut d, true)
+            capitalise_sentences(mut d)
+            add_stop(mut d)
+        }
+        .Casual => {
+            each_i(mut d, true)
+            capitalise_sentences(mut d)
+            drop_stop(mut d)
+        }
+        .VeryCasual => {
+            each_i(mut d, false)
+            lower_sentences(mut d, terms)
+            drop_stop(mut d)
+        }
+    }
+}
+
+/// The English word I, alone or as in I'm.
+priv fn each_i(mut d: Draft, capital: bool) {
+    if !is_at_home(d.lang) { return }
+    let out = ""
+    for run in runs_of(d.text) {
+        if is_blank_run(run) { out.push(run); continue }
+        let w = word_of(run)
+        let is_i = match phrase_key(w.core) { "i" | "i'm" | "i'll" | "i'd" | "i've" => true, _ => false }
+        // "i." and "I.e" are something else, and so is I in capitals as a numeral's neighbour.
+        out.push(if is_i && w.lead != "." { with_first_letter(run, w.lead.len(), capital, d.lang) } else { run.clone() })
+    }
+    d.text = out
+}
+
+/// Small letters at sentence starts, but not for the user's own terms or words like USA and iPhone.
+priv fn lower_sentences(mut d: Draft, terms: [Term]) {
+    let out = ""
+    let start = true
+    for run in runs_of(d.text) {
+        if is_blank_run(run) {
+            if run.contains("\n") { start = true }
+            out.push(run)
+            continue
+        }
+        let w = word_of(run)
+        let lower = start && !w.core.is_empty() && is_only_capitalised(w.core) && !begins_term(w.core, terms)
+        out.push(if lower { with_first_letter(run, w.lead.len(), false, d.lang) } else { run.clone() })
+        if !w.core.is_empty() { start = closes_sentence(run, d.slots, d.lang) }
+    }
+    d.text = out
+}
+
+/// One capital, at the front.
+priv fn is_only_capitalised(core: str) -> bool {
+    let first = true
+    for c in core.chars() {
+        let u: u32 = c
+        if is_slot(u) || first != (lower_of(u) != u) { return false }
+        first = false
+    }
+    true
+}
+
+priv fn begins_term(core: str, terms: [Term]) -> bool {
+    for t in terms { if t.text == core || t.text.starts_with("$core ") { return true } }
+    false
+}
+
+priv fn last_run(text: str) -> str {
+    let runs = runs_of(text.trim())
+    if runs.len() == 0 { "" } else { runs[runs.len() - 1].clone() }
+}
+
+priv fn drop_stop(mut d: Draft) {
+    let run = last_run(d.text)
+    // At the very end a stop is a stop, however short the word: "" for no doubts.
+    if run.is_empty() || !closes_sentence(run, d.slots, "") || word_of(run).tail != "." { return }
+    let text = d.text.trim()
+    d.text = text[..(text.len() - 1)].clone()
+}
+
+/// Not after an address, where a stop would become part of it, nor after a snippet.
+priv fn add_stop(mut d: Draft) {
+    let run = last_run(d.text)
+    if run.is_empty() { return }
+    let w = word_of(run)
+    if w.core.is_empty() || !w.tail.is_empty() { return }
+    let last = std.text.scalar_at(w.core, std.text.char_start_before(w.core, w.core.len()))
+    let ending = w.core.clone()
+    if is_slot(last) {
+        let s = d.slots[(last - SLOT).to_u64()]
+        if s.verbatim || !word_of(last_run(s.text)).tail.is_empty() { return }
+        ending = last_run(s.text)
+    }
+    if ending.is_empty() || ending.contains(".") || ending.contains("@") || ending.contains("/") { return }
+    d.text = "${d.text.trim()}."
+}

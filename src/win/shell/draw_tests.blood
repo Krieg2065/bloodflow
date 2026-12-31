@@ -1,0 +1,176 @@
+/// Tests of the pure parts: drawing, image files, the wave, layouts and text fields.
+namespace tinydictate.win.shell
+
+priv const WHITE: Ink = Ink { r: 1.0, g: 1.0, b: 1.0 }
+
+priv fn alpha_sum(c: Canvas) -> f32 {
+    let sum: f32 = 0.0
+    for p in c.px { sum += (p >> 24).to_f32() / 255.0 }
+    sum
+}
+
+test "a disc covers its true area and stays inside its bounds" {
+    let c = Canvas.new(24, 24)
+    c.disc(Point { x: 12.0, y: 12.0 }, 8.0, WHITE)
+    assert std.f32.abs(alpha_sum(c) - 201.06) < 1.5
+    assert c.px[12 * 24 + 12] == 0xFFFF_FFFF
+    assert c.px[0] == 0
+}
+
+test "shapes over the edge are clipped" {
+    let c = Canvas.new(8, 8)
+    c.disc(Point { x: 0.0, y: 0.0 }, 100.0, WHITE)
+    assert c.px[63] == 0xFFFF_FFFF
+    c.clear()
+    c.round_rect(Rect4 { left: -5.0, top: -5.0, right: 4.0, bottom: 4.0 }, 0.0, WHITE)
+    assert alpha_sum(c) == 16.0
+}
+
+test "a polygon fills like the rectangle it is" {
+    let c = Canvas.new(10, 10)
+    c.polygon([Point { x: 2.0, y: 2.0 }, Point { x: 8.0, y: 2.0 }, Point { x: 8.0, y: 5.0 }, Point { x: 2.0, y: 5.0 }], WHITE, WHITE)
+    assert alpha_sum(c) == 18.0
+}
+
+test "half-transparent pixels are premultiplied, and undone for files" {
+    let c = Canvas.new(1, 1)
+    c.round_rect(Rect4 { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 }, 0.0, Ink { r: 1.0, g: 0.5, b: 0.0, a: 0.5 })
+    assert c.px[0] == 0x8080_4000
+    assert unpremultiply(c.px[0]) == 0x80FF_8000
+    assert unpremultiply(0) == 0
+}
+
+test "tray icons are centred, stay in their box and differ by taskbar colour" {
+    for size in [16u64, 20u64, 24u64, 32u64, 40u64, 48u64] {
+        let dark = draw_tray_icon(size, false)
+        let light = draw_tray_icon(size, true)
+        assert std.f32.abs(alpha_sum(dark) - alpha_sum(light)) < 0.1 && alpha_sum(dark) > size.to_f32()
+        assert dark.px.contains(0xFFFF_FFFF) && !light.px.contains(0xFFFF_FFFF)
+        let first = size
+        let last: u64 = 0
+        for i in 0..size * size {
+            if dark.px[i] == 0 { continue }
+            first = std.num.min(first, i % size)
+            last = std.num.max(last, i % size)
+        }
+        assert first > 0 && last < size - 1
+        let right = size - 1 - last
+        assert std.num.max(first, right) - std.num.min(first, right) <= 1
+    }
+}
+
+test "an ico file lists every size, with a PNG for 256" {
+    let file = ico_file([draw_app_icon(16), draw_app_icon(256)])
+    let d = file.view_of()
+    assert d[2] == 1 && d[4] == 2
+    assert d[6] == 16 && d[6 + 16] == 0
+    // 40-byte header, 16 rows of colour, 16 rows of mask.
+    assert d[14].to_u64() + d[15].to_u64() * 256 == 40 + 16 * 16 * 4 + 16 * 4
+    let second = d[6 + 16 + 12].to_u64() + d[6 + 16 + 13].to_u64() * 256
+    assert d[second] == 0x89 && d[second + 1] == 'P'
+}
+
+test "every DPI gives a HUD whose dots land on whole pixels" {
+    for dpi in 96u32..289u32 {
+        let g = hud_grid(dpi)
+        assert (g.width + g.dot.to_u64()) % 2 == 0 && (g.height + g.dot.to_u64()) % 2 == 0
+        assert g.column_step > g.dot && g.row_step > g.dot
+        assert g.width.to_f32() >= 6.0 * g.column_step + g.dot
+        assert g.height.to_f32() >= 6.0 * g.row_step + g.dot
+    }
+}
+
+test "the HUD's label takes room of its own" {
+    assert pack_label("EN") == 0x454E && pack_label("") == 0 && pack_label("é1") == 0
+    for dpi in 96u32..289u32 {
+        let g = hud_grid(dpi)
+        assert label_width(g, 0) == 0 && label_width(g, pack_label("EN")) % 2 == 0
+        assert label_width(g, pack_label("YUE")) > label_width(g, pack_label("EN"))
+        let label = pack_label("NN")
+        let c = Canvas.new(g.width + label_width(g, label), g.height)
+        c.clear()
+        draw_label(mut c, g, label)
+        let first = c.width
+        let last: u64 = 0
+        for i in 0..c.px.len() { if c.px[i] != 0 { first = std.num.min(first, i % c.width); last = std.num.max(last, i % c.width) } }
+        // Clear of the rounded end and of the wave.
+        assert first >= g.height / 4 && last.to_f32() < c.width.to_f32() - g.width.to_f32() / 2.0 - 3.0 * g.column_step
+    }
+}
+
+test "the HUD sits bottom centre of its monitor's work area" {
+    let p = hud_position(Rect { left: -1920, top: 0, right: 0, bottom: 1040 }, 52, 28, 16)
+    assert p.x == -986 && p.y == 996
+}
+
+test "the wave ignores room tone, follows speech and keeps its pace over missed frames" {
+    let quiet = Wave.new()
+    for _ in 0..50 { quiet = quiet.advance(0.016, false, 0.08) }
+    assert quiet.amplitude(3, false) == 0.0
+    let loud = Wave.new()
+    for _ in 0..50 { loud = loud.advance(0.016, false, 0.9) }
+    for column in 0..WAVE_COLUMNS { assert loud.amplitude(column, false) > 0.95 }
+    // The middle column hears a new sound first.
+    let start = Wave.new().advance(0.02, false, 0.9)
+    assert start.amplitude(3, false) > start.amplitude(6, false)
+    let stalled = loud.advance(10.0, false, 0.0)
+    assert stalled.amplitude(0, false) < 0.01
+    assert Wave.new().advance(0.016, false, std.f32.from_bits(0x7FC0_0000)).amplitude(3, false) == 0.0
+}
+
+test "finalizing pulses, and holds still when motion is reduced" {
+    let w = Wave.new()
+    let low: f32 = 1.0
+    let high: f32 = 0.0
+    for _ in 0..100 {
+        w = w.advance(0.016, true, 0.0)
+        low = std.f32.min(low, w.amplitude(3, false))
+        high = std.f32.max(high, w.amplitude(3, false))
+        assert w.amplitude(3, true) == w.amplitude(0, true)
+    }
+    assert high - low > 0.4
+}
+
+test "dialog layout grows with the message, the text box and the DPI" {
+    let plain = dialog_layout(96, 40, false)
+    let prompt = dialog_layout(96, 40, true)
+    assert prompt.client.cy > plain.client.cy
+    assert prompt.ok.top > prompt.edit.bottom && prompt.edit.top > prompt.message.bottom
+    assert prompt.ok.right < prompt.cancel.left && prompt.cancel.right < prompt.client.cx
+    assert dialog_layout(192, 80, true).client.cx == prompt.client.cx * 2
+}
+
+test "menu labels are literal text" {
+    assert menu_label("Mic & Line") == "Mic && Line"
+    assert menu_label("a\tb") == "a b"
+}
+
+test "fixed text fields end in NUL and never split a surrogate pair" {
+    assert wide_field("ab", 4).len() == 3
+    let cut = wide_field("abcdef", 4)
+    assert cut.len() == 4 && cut[3] == 0
+    // Two units for the emoji; only one would fit.
+    let emoji = wide_field("ab\u{1F600}", 4)
+    assert emoji.len() == 3 && emoji[2] == 0
+}
+
+test "tray coordinates are signed 16-bit" {
+    assert coordinate(0xFFFF) == -1
+    assert coordinate(0x0001_0005) == 5
+}
+
+test "the login command quotes the path" {
+    assert run_command("C:\\Program Files\\T\\t.exe") == "\"C:\\Program Files\\T\\t.exe\""
+}
+
+test "cue volume scales samples and leaves the header alone" {
+    let wav: Vec<u8> = Vec.filled<u8>(48, 9)
+    wav[44] = 0x18
+    wav[45] = 0xFC
+    wav[46] = 0xE8
+    wav[47] = 0x03
+    let quiet = at_cue_volume(wav)
+    assert quiet[0] == 9 && quiet[43] == 9
+    // -1000 and 1000 become -700 and 700.
+    assert quiet[44] == 0x44 && quiet[45] == 0xFD && quiet[46] == 0xBC && quiet[47] == 0x02
+}

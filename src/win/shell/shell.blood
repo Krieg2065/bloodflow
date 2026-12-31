@@ -1,0 +1,210 @@
+/// The Windows `Shell` layer: the main thread's side. Everything visible happens on the UI thread;
+/// this side posts messages to it and turns its events into `ShellEvent`s.
+namespace tinydictate.win.shell
+
+priv const START_MS: u32 = 10000
+priv const PM_NOREMOVE: u32 = 0
+/// Only messages other threads are waiting on: PM_QS_SENDMESSAGE.
+priv const PM_SENT_ONLY: u32 = 0x0040_0000
+priv const QS_SENDMESSAGE: u32 = 0x40
+priv const GWL_STYLE: i32 = -16
+priv const WS_MINIMIZE: i64 = 0x2000_0000
+priv const SW_RESTORE: i32 = 9
+
+/// Handles of a running shell, all 0 before `start` and after `stop`.
+@derive(Copy)
+priv struct Running { priv owner: u64 = 0, priv thread: u64 = 0, priv second_launch: u64 = 0, priv events: u64 = 0, priv cues: Cues = Cues { at: [0; 4] } }
+
+/// `app` names the tray tooltip, the login item and the single-instance lock. Provide it together
+/// with `Os` and `std.sys.Threads.Live`, and call it from one thread only.
+pub layer Live(move app: str): tinydictate.platform.Shell needs { Os, std.sys.Threads } {
+    let running: std.cell.Cell<Running> = std.cell.Cell.new<Running>(Running {})
+    let lock: std.cell.Cell<u64> = std.cell.Cell.new<u64>(0)
+    defer release_lock(lock)
+    defer stop_shell(running)
+
+    fn start() fails { tinydictate.platform.PlatformError } {
+        if running.get().owner == 0 { running.set(start_shell(app)?) }
+    }
+    fn stop() { stop_shell(running) }
+    fn poll(wait_ms: u32) -> Option<tinydictate.platform.ShellEvent> { poll_events(running.get().events, wait_ms) }
+    fn set_menu(items: [tinydictate.platform.MenuItem]) { post_box(running.get().owner, UI_SET_MENU, items.to_vec()) }
+    fn raise_window() { raise_own_window() }
+    /// Windows keeps them in its own bar.
+    fn window_buttons() -> Option<tinydictate.platform.WindowButtons> { .None }
+    fn title_bar_clicked() {}
+    fn hud(state: tinydictate.platform.HudState, level: f32) {
+        let _ = User.post(running.get().owner, UI_HUD, hud_code(state), level.to_bits().to_i64())
+    }
+    fn hud_label(text: str) {
+        let _ = User.post(running.get().owner, UI_HUD_LABEL, pack_label(text), 0)
+    }
+    fn cue(c: tinydictate.platform.Cue) { let _ = play_cue(running.get().cues, c) }
+    fn notify(title: str, body: str) { post_box(running.get().owner, UI_NOTIFY, (title.clone(), body.clone())) }
+    fn prompt(title: str, message: str, initial: str) -> Option<str> { ask(running.get().owner, title, message, .Some(initial.clone())) }
+    fn confirm(title: str, message: str) -> bool { ask(running.get().owner, title, message, .None).is_some() }
+    fn set_launch_at_login(on: bool) fails { tinydictate.platform.PlatformError } { set_autostart(app, on)? }
+    fn claim_single_instance() -> bool {
+        if lock.get() != 0 { return true }
+        let .Some(mutex) = claim_instance(app) else { return false }
+        lock.set(mutex)
+        true
+    }
+}
+
+/// The app's window lives on this thread; everything of the shell itself lives on the UI thread.
+priv fn raise_own_window() needs { Os } {
+    let process: u32 = 0
+    let window = User.top_window(0)
+    while window != 0 {
+        if User.window_process(window, mut process) == Kernel.thread_id() && User.is_visible(window) != 0 {
+            if User.get_long(window, GWL_STYLE) & WS_MINIMIZE != 0 { let _ = User.show_window(window, SW_RESTORE) }
+            let _ = User.set_foreground(window)
+            return
+        }
+        window = User.next_window(window, GW_HWNDNEXT)
+    }
+}
+
+priv fn hud_code(state: tinydictate.platform.HudState) -> u64 {
+    match state {
+        .Hidden => 0
+        .Recording => 1
+        .Finalizing => 2
+        .Meeting => 3
+    }
+}
+
+/// Posts an owned value to the UI thread, which takes it out of its box again.
+priv fn post_box<T: std.Portable + std.Storable>(owner: u64, msg: u32, move value: T) needs { User } {
+    if owner == 0 { return }
+    let raw = std.hot.box_new_shared<T>(move value)
+    if User.post(owner, msg, 0, raw.to_i64()) == 0 { let _ = std.hot.try_box_drop<T>(raw) }
+}
+
+priv fn start_shell(app: str) -> Running needs { Os, std.sys.Threads } fails { tinydictate.platform.PlatformError } {
+    // Gives this thread a message queue before the UI thread can post to it.
+    let m = Msg.new()
+    let _ = User.peek(mut m, 0, 0, 0, PM_NOREMOVE)
+    let ready = Kernel.create_event(0, 1, 0, .None)
+    let second_launch = second_launch_event(app)
+    let events = Kernel.create_port(std.u64.MAX, 0, 0, 1)
+    if events == 0 {
+        let code = Kernel.last_error().to_i64()
+        let _ = Kernel.close(ready)
+        let _ = Kernel.close(second_launch)
+        fail tinydictate.platform.PlatformError { what: "create the event queue", code }
+    }
+    let boot = std.hot.box_new_shared<Boot>(Boot { app: app.clone(), main_thread: Kernel.thread_id(), events, ready, second_launch })
+    let options = std.sys.Thread.Options { name: .Some("shell-ui") }
+    let thread = match move std.sys.Thread.spawn(boot, options, { move b => run_ui(b) }) {
+        .Ok(t) => t
+        .Err(e) => {
+            let _ = std.hot.try_box_drop<Boot>(boot)
+            fail tinydictate.platform.PlatformError { what: "start the UI thread: ${e.error}", code: 0 }
+        }
+    }
+    let waited = Kernel.wait(ready, START_MS)
+    let _ = Kernel.close(ready)
+    let (owner, error) = std.hot.try_with_box<Boot, (u64, u32)>(boot) { b => (b.owner, b.error) } ?? (0, 0)
+    if owner == 0 {
+        let _ = std.sys.Thread.join(move thread)
+        let _ = std.hot.try_box_drop<Boot>(boot)
+        fail tinydictate.platform.PlatformError { what: "create the shell window", code: if waited == 0 { error.to_i64() } else { waited.to_i64() } }
+    }
+    let _ = std.hot.try_box_drop<Boot>(boot)
+    Running { owner, thread: keep_thread(move thread), second_launch, events, cues: load_cues() }
+}
+
+priv fn run_ui(boot: u64) -> u64 needs { Os } {
+    ui_thread(boot)
+    0
+}
+
+/// The thread handle is linear; a box holds it between `start` and `stop`.
+priv fn keep_thread(move thread: std.sys.Thread<u64>) -> u64 {
+    match move std.hot.try_box_new<std.sys.Thread<u64>>(move thread) {
+        .Ok(raw) => raw
+        .Err(t) => {
+            let _ = std.sys.Thread.join(move t)
+            0
+        }
+    }
+}
+
+priv fn stop_shell(running: std.cell.Cell<Running>) needs { Os } {
+    let r = running.replace(Running {})
+    if r.owner == 0 { return }
+    let _ = User.post(r.owner, UI_STOP, 0, 0)
+    if std.hot.try_box_into_inner<std.sys.Thread<u64>>(r.thread) is .Some(t) { let _ = std.sys.Thread.join(move t) }
+    free_cues(r.cues)
+    let _ = Kernel.close(r.second_launch)
+    let _ = Kernel.close(r.events)
+}
+
+priv fn release_lock(lock: std.cell.Cell<u64>) needs { Kernel } {
+    let mutex = lock.replace(0)
+    if mutex != 0 { let _ = Kernel.close(mutex) }
+}
+
+priv fn shell_event(events: u64) -> Option<tinydictate.platform.ShellEvent> needs { Kernel } {
+    let event: u32 = 0
+    let id: u64 = 0
+    let ov: u64 = 0
+    if events == 0 || Kernel.port_take(events, mut event, mut id, mut ov, 0) == 0 { return .None }
+    match event {
+        EVENT_MENU => .Some(.Menu { id: id.to_u32() })
+        EVENT_MENU_OPENING => .Some(.MenuOpening)
+        EVENT_REOPEN => .Some(.Reopen)
+        EVENT_QUIT => .Some(.Quit)
+        _ => .None
+    }
+}
+
+/// Dispatches what is queued for this thread. True when Windows wants the thread to end.
+priv fn dispatch_all() -> bool needs { User } {
+    let m = Msg.new()
+    while User.peek(mut m, 0, 0, 0, PM_REMOVE) != 0 {
+        if m.message == WM_QUIT { return true }
+        let _ = User.translate(m)
+        let _ = User.dispatch(m)
+    }
+    false
+}
+
+/// Sleeps at most `wait_ms`, less if any message arrives, and never spins: the queues are empty
+/// before every wait.
+priv fn poll_events(events: u64, wait_ms: u32) -> Option<tinydictate.platform.ShellEvent> needs { User, Kernel } {
+    if dispatch_all() { return .Some(.Quit) }
+    if shell_event(events) is .Some(e) { return .Some(e) }
+    if wait_ms == 0 { return .None }
+    let _ = User.wait_messages(0, [], wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+    if dispatch_all() { return .Some(.Quit) }
+    shell_event(events)
+}
+
+/// Shows a dialog on the UI thread and waits for the answer. Queued events stay queued; only
+/// calls from other threads into this one's windows are served, so nobody hangs on us.
+pub fn ask(owner: u64, title: str, message: str, move initial: Option<str>) -> Option<str> needs { User, Kernel } {
+    ask_with(owner, title, message, move initial, false)
+}
+
+/// The same with a text box that shows dots.
+pub fn ask_hidden(owner: u64, title: str, message: str) -> Option<str> needs { User, Kernel } {
+    ask_with(owner, title, message, .Some(""), true)
+}
+
+priv fn ask_with(owner: u64, title: str, message: str, move initial: Option<str>, hidden: bool) -> Option<str> needs { User, Kernel } {
+    if owner == 0 { return .None }
+    let done = Kernel.create_event(0, 1, 0, .None)
+    let call = std.hot.box_new_shared<DialogCall>(DialogCall { title: title.clone(), message: message.clone(), initial, hidden, done })
+    if User.post(owner, UI_DIALOG, 0, call.to_i64()) != 0 {
+        let m = Msg.new()
+        while User.wait_messages(1, [done], INFINITE, QS_SENDMESSAGE, 0) == 1 {
+            let _ = User.peek(mut m, 0, 0, 0, PM_SENT_ONLY)
+        }
+    }
+    let _ = Kernel.close(done)
+    let .Some(c) = std.hot.try_box_into_inner<DialogCall>(call) else { return .None }
+    if c.accepted { .Some(c.text) } else { .None }
+}

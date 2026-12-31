@@ -1,0 +1,103 @@
+namespace tinydictate.flow
+
+priv fn heard(voice: tinydictate.core.Voice, at_ms: i64, text: str) -> tinydictate.core.HeardLine {
+    tinydictate.core.HeardLine { voice, at_ms, end_ms: at_ms + 2000, text: text.clone() }
+}
+
+test "a meeting keeps its lines through a crash, and is closed at the next start" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let id = begin_meeting("Plan", 1_000, MEETING_RECORDED)?
+        add_heard(id, heard(.Others, 5_000, "Shall we begin?"))?
+        add_heard(id, heard(.Me, 9_000, "Yes"))?
+        assert recover_meetings()? == 1
+        assert recover_meetings()? == 0
+        let .Some(m) = meeting_with(id)? else { assert false; return }
+        assert m.ended_ms == 10_000
+        let lines = load_lines(id)?
+        assert lines.len() == 2 && lines[0].speaker == SPEAKER_OTHERS && lines[1].speaker == SPEAKER_ME
+        assert transcript_text(lines) == "0:05  Others: Shall we begin?\n0:09  Me: Yes\n"
+    }
+}
+
+test "what the loudspeaker repeats into the microphone is not mine" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let id = begin_meeting("", 0, MEETING_RECORDED)?
+        add_heard(id, heard(.Me, 1_200, "we should send the drawings to morrow"))?
+        add_heard(id, heard(.Me, 2_000, "Yes, agreed."))?
+        add_heard(id, heard(.Others, 1_000, "I think we should send the drawings tomorrow."))?
+        add_heard(id, heard(.Me, 1_500, "should send the drawings tomorrow"))?
+        add_heard(id, heard(.Me, 90_000, "should send the drawings tomorrow"))?
+        let lines = load_lines(id)?
+        assert lines.len() == 3
+        assert lines[0].speaker == SPEAKER_OTHERS && lines[1].text == "Yes, agreed." && lines[2].at_ms == 90_000
+    }
+}
+
+test "meetings are found by title, notes and words said, in any script" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let a = begin_meeting("Budget", 10, MEETING_RECORDED)?
+        let b = begin_meeting("", 20, MEETING_RECORDED)?
+        add_line(b, 0, SPEAKER_ME, "Позвоним в Город завтра")?
+        save_meeting_notes(a, "Ask Ana")?
+        assert list_meetings("", 0)?.len() == 2
+        assert list_meetings("", 0)?[0].id == b
+        assert list_meetings("bUdG", 0)?[0].id == a
+        assert list_meetings("ana", 0)?[0].id == a
+        assert list_meetings("город", 0)?[0].id == b
+        assert list_meetings("nothing", 0)?.len() == 0
+        let f = add_folder("Work")?
+        move_meeting(a, f)?
+        assert list_meetings("", f)?.len() == 1
+        assert load_folders()? == [Folder { id: f, name: "Work", meetings: 1 }]
+        delete_folder(f)?
+        assert list_meetings("", 0)?.len() == 2 && list_meetings("", 0)?[1].folder == 0
+    }
+}
+
+test "a deleted meeting comes back whole" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let id = begin_meeting("Plan", 1_000, MEETING_RECORDED)?
+        add_line(id, 10, SPEAKER_ME, "One")?
+        end_meeting(id, 61_000)?
+        save_summary(id, "Short")?
+        let before = meeting_with(id)?
+        let gone = delete_meeting(id)?
+        assert meeting_with(id)? is .None && load_lines(id)?.len() == 0
+        if gone is .Some(d) { restore_meeting(d)? }
+        assert meeting_with(id)? == before
+        assert load_lines(id)?.len() == 1
+        if before is .Some(m) {
+            assert meeting_text(m, load_lines(id)?, Zone {}) == "Plan\n1970-01-01 00:00, 1 min\n\nSummary\n\nShort\n\nTranscript\n\n0:00  Me: One\n"
+        }
+    }
+}
+
+test "WebVTT with voices, tags and notes" {
+    let text = "\u{feff}WEBVTT\r\n\r\nNOTE made by hand\r\n\r\n1\r\n00:00:01.000 --> 00:00:03.500 align:start\r\n<v Ana Lee>Good <i>morning</i>\r\n\r\n00:03.600 --> 00:05.000\r\n<v Ana Lee>&amp; welcome.\r\n\r\n00:06.000 --> 00:07.000\r\n<v Ben>Hi"
+    assert parse_transcript(text) == [
+        Cue { at_ms: 1_000, end_ms: 5_000, speaker: "Ana Lee", text: "Good morning & welcome." },
+        Cue { at_ms: 6_000, end_ms: 7_000, speaker: "Ben", text: "Hi" },
+    ]
+}
+
+test "SubRip and plain text" {
+    let srt = "1\n00:00:01,000 --> 00:00:02,000\nOne\ntwo\n\n2\n01:00:00,250 --> 01:00:01,000\nLater\n"
+    assert parse_transcript(srt) == [
+        Cue { at_ms: 1_000, end_ms: 2_000, speaker: "", text: "One two" },
+        Cue { at_ms: 3_600_250, end_ms: 3_601_000, speaker: "", text: "Later" },
+    ]
+    assert parse_transcript("First.\n\n  Second. \n").len() == 2
+    assert parse_transcript(" \n").len() == 0
+    assert title_of_file("/home/me/Notes 3.5.vtt") == "Notes 3.5"
+    assert title_of_file("C:\\calls\\plan.txt") == "plan"
+}
+
+test "importing a transcript makes a meeting that does not count as recorded" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        assert import_transcript("a.txt", "  ", 5)? is .None
+        let .Some(id) = import_transcript("/x/Call.srt", "1\n00:00:01,000 --> 00:01:02,000\nHello", 1_000)? else { assert false; return }
+        let .Some(m) = meeting_with(id)? else { assert false; return }
+        assert m.title == "Call" && m.source == MEETING_IMPORTED && m.length_ms() == 62_000
+        assert Insights.load(5_000, Zone {})?.meetings == 0
+    }
+}

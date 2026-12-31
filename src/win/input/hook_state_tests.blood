@@ -1,0 +1,155 @@
+namespace tinydictate.win.input
+
+/// Runs `inputs` in order and returns the events they produce.
+priv fn events(key: tinydictate.platform.TalkKey, inputs: [HookInput]) -> Vec<tinydictate.platform.KeyEvent> {
+    let s = HookState { key }
+    let out: Vec<tinydictate.platform.KeyEvent> = []
+    for i in inputs {
+        // Every state must survive the trip through the C cell.
+        assert unpack(pack(s)) == s
+        let r = step(s, i)
+        s = r.next
+        if r.event is .Some(e) { out.push(e) }
+    }
+    out
+}
+
+priv fn after(key: tinydictate.platform.TalkKey, inputs: [HookInput]) -> HookState {
+    let s = HookState { key }
+    for i in inputs { s = step(s, i).next }
+    s
+}
+
+priv fn key(class: KeyClass, down: bool) -> HookInput { .Key { class, down, chorded: false, now: 1000 } }
+priv fn ticked(talk_down: bool, now: u32) -> HookInput { .Tick { talk_down, away: false, now } }
+
+test "hold and release" {
+    assert events(.RightCtrl, [key(.Talk, true), key(.Talk, false)]) == [.Pressed, .Released]
+}
+
+test "auto-repeat gives one press and stays hidden from apps" {
+    let held = after(.RightCtrl, [key(.Talk, true)])
+    let r = step(held, key(.Talk, true))
+    assert r.event is .None
+    assert r.swallow
+    assert events(.RightCtrl, [key(.Talk, true), key(.Talk, true), key(.Talk, true), key(.Talk, false)]) == [.Pressed, .Released]
+}
+
+test "the first press and the release reach other apps" {
+    for k in [tinydictate.platform.TalkKey.RightCtrl, .RightAlt, .LeftAlt, .F9] {
+        let s = HookState { key: k }
+        assert !step(s, key(.Talk, true)).swallow
+        assert !step(after(k, [key(.Talk, true)]), key(.Talk, false)).swallow
+    }
+}
+
+test "another key cancels once and still reaches the app" {
+    let held = after(.RightCtrl, [key(.Talk, true)])
+    assert !step(held, key(.Other, true)).swallow
+    let all = [key(.Talk, true), key(.Other, true), key(.Other, false), key(.Other, true), key(.Talk, false)]
+    assert events(.RightCtrl, all) == [.Pressed, .Interrupted]
+}
+
+test "a modifier or a click cancels while held" {
+    assert events(.RightCtrl, [key(.Talk, true), key(.Modifier, true), key(.Talk, false)]) == [.Pressed, .Interrupted]
+    assert events(.RightCtrl, [key(.Talk, true), .Click, key(.Talk, false)]) == [.Pressed, .Interrupted]
+}
+
+test "letting go of an earlier key does not cancel" {
+    assert events(.RightCtrl, [key(.Talk, true), key(.Other, false), key(.Talk, false)]) == [.Pressed, .Released]
+}
+
+test "typing and clicks are user input, modifiers alone are not" {
+    assert events(.RightCtrl, [key(.Other, true), key(.Other, false), .Click]) == [.UserInput, .UserInput]
+    assert events(.RightCtrl, [key(.Modifier, true), key(.Modifier, false)]) == []
+}
+
+test "a shortcut that ends in the talk key is not a dictation" {
+    let press: HookInput = .Key { class: .Talk, down: true, chorded: true, now: 0 }
+    assert events(.RightCtrl, [press, key(.Other, true), key(.Talk, false)]) == [.UserInput]
+    assert events(.RightCtrl, [press, key(.Talk, false), key(.Talk, true)]) == [.Pressed]
+}
+
+test "a new press works after a cancelled one" {
+    let all = [key(.Talk, true), key(.Other, true), key(.Talk, false), key(.Talk, true), key(.Talk, false)]
+    assert events(.RightCtrl, all) == [.Pressed, .Interrupted, .Pressed, .Released]
+}
+
+test "a lost key-up is noticed after two ticks" {
+    assert events(.RightCtrl, [key(.Talk, true), ticked(false, 1100)]) == [.Pressed]
+    assert events(.RightCtrl, [key(.Talk, true), ticked(false, 1100), ticked(true, 1200), ticked(false, 1300)]) == [.Pressed]
+    assert events(.RightCtrl, [key(.Talk, true), ticked(false, 1100), ticked(false, 1200)]) == [.Pressed, .Released]
+}
+
+test "a lost key-up after cancelling only resets" {
+    let all = [key(.Talk, true), key(.Other, true), ticked(false, 1100), ticked(false, 1200), key(.Talk, true)]
+    assert events(.RightCtrl, all) == [.Pressed, .Interrupted, .Pressed]
+}
+
+test "lock screen, UAC and sleep cancel" {
+    let locked: HookInput = .Tick { talk_down: true, away: true, now: 1100 }
+    assert events(.RightCtrl, [key(.Talk, true), locked]) == [.Pressed, .Interrupted]
+    assert events(.RightCtrl, [key(.Talk, true), ticked(true, 60_000)]) == [.Pressed, .Interrupted]
+    assert after(.RightCtrl, [key(.Talk, true), locked]).phase == .Idle
+}
+
+test "the sleep check survives the clock wrapping" {
+    let press: HookInput = .Key { class: .Talk, down: true, chorded: false, now: 0xFFFF_FFF0 }
+    assert events(.RightCtrl, [press, ticked(true, 80)]) == [.Pressed]
+}
+
+test "ticks do nothing while idle" {
+    assert events(.RightCtrl, [ticked(false, 5), .Tick { talk_down: false, away: true, now: 90_000 }]) == []
+}
+
+test "our own lift is not mistaken for the user letting go" {
+    let all = [key(.Talk, true), .TalkLifted, ticked(false, 1100), ticked(false, 1200), ticked(false, 1300), key(.Talk, false)]
+    assert events(.RightCtrl, all) == [.Pressed, .Released]
+    assert step(after(.RightCtrl, [key(.Talk, true), .TalkLifted]), key(.Talk, true)).swallow
+    assert !after(.RightCtrl, [.TalkLifted]).lifted
+}
+
+test "CapsLock is hidden from press to release, even when cancelled" {
+    let s = HookState { key: .CapsLock }
+    assert step(s, key(.Talk, true)).swallow
+    let cancelled = after(.CapsLock, [key(.Talk, true), key(.Other, true)])
+    assert step(cancelled, key(.Talk, true)).swallow
+    assert step(cancelled, key(.Talk, false)).swallow
+    assert events(.CapsLock, [key(.Talk, true), ticked(false, 1100), ticked(false, 1200), key(.Talk, false)]) == [.Pressed, .Released]
+}
+
+test "Shift+CapsLock still toggles caps" {
+    let press: HookInput = .Key { class: .Talk, down: true, chorded: true, now: 0 }
+    assert !step(HookState { key: .CapsLock }, press).swallow
+    assert !step(after(.CapsLock, [press]), key(.Talk, false)).swallow
+}
+
+test "AltGr as the talk key ignores its fake LeftCtrl" {
+    assert events(.RightAlt, [key(.FakeCtrl, true), key(.Talk, true), key(.FakeCtrl, false), key(.Talk, false)]) == [.Pressed, .Released]
+    let held = after(.RightAlt, [key(.FakeCtrl, true), key(.Talk, true)])
+    assert step(held, key(.FakeCtrl, true)).swallow
+    assert !step(held, key(.FakeCtrl, false)).swallow
+}
+
+test "AltGr cancels when the talk key is another one" {
+    assert events(.RightCtrl, [key(.Talk, true), key(.FakeCtrl, true), key(.Modifier, true)]) == [.Pressed, .Interrupted]
+}
+
+test "left and right keys are told apart" {
+    assert classify(.RightCtrl, VK_RCONTROL, 0x1D) == .Talk
+    assert classify(.RightCtrl, VK_LCONTROL, 0x1D) == .Modifier
+    assert classify(.LeftAlt, VK_RMENU, 0x38) == .Modifier
+    assert classify(.LeftAlt, VK_LMENU, 0x38) == .Talk
+    assert classify(.RightAlt, VK_LCONTROL, 0x21D) == .FakeCtrl
+    assert classify(.F9, VK_F9, 0x43) == .Talk
+    assert classify(.CapsLock, VK_CAPITAL, 0x3A) == .Talk
+    assert classify(.RightCtrl, 0x41, 0x1E) == .Other
+    assert classify(.RightCtrl, VK_LWIN, 0x5B) == .Modifier
+}
+
+test "event codes round trip" {
+    for e in [tinydictate.platform.KeyEvent.Pressed, .Released, .Interrupted, .UserInput] {
+        assert event_from_code(event_code(e)) == .Some(e)
+    }
+    assert event_from_code(PACKET_READY) is .None
+}

@@ -1,0 +1,161 @@
+/// The HUD's window: layered, never focused, and click-through except during a meeting. Its timer runs only while it shows.
+namespace tinydictate.win.shell
+
+priv const HUD_CLASS: str = "BloodFlowHud"
+/// TOPMOST, TRANSPARENT (clicks pass through), TOOLWINDOW (not in Alt+Tab), LAYERED, NOACTIVATE.
+priv const HUD_EX_STYLE: u32 = 0x0808_00A8
+priv const WS_EX_TRANSPARENT: i64 = 0x20
+priv const IDC_HAND: u64 = 32649
+priv const HWND_TOPMOST: i64 = -1
+priv const SWP_NOACTIVATE_SHOW: u32 = 0x50
+priv const SW_HIDE: i32 = 0
+priv const ULW_ALPHA: u32 = 2
+priv const MONITOR_PRIMARY: u32 = 1
+priv const FRAME_MS: u32 = 15
+/// Distance from the taskbar, in 1/96 inch.
+priv const HUD_MARGIN: f32 = 16.0
+priv const FADE_IN_SECONDS: f32 = 0.12
+priv const FADE_OUT_SECONDS: f32 = 0.16
+/// After a stall the wave goes on from where it was instead of jumping.
+priv const MAX_FRAME_SECONDS: f32 = 0.1
+
+/// The drawing surface `UpdateLayeredWindow` reads: a bitmap selected into a memory DC.
+@derive(Copy)
+pub struct Surface { pub dc: u64 = 0, pub bitmap: u64 = 0, pub old: u64 = 0, pub bits: u64 = 0, pub width: u64 = 0, pub height: u64 = 0 }
+
+pub struct Hud {
+    pub hwnd: u64 = 0
+    pub state: tinydictate.platform.HudState = .Hidden
+    pub showing: bool = false
+    pub level: f32 = 0.0
+    pub alpha: f32 = 0.0
+    pub wave: Option<Wave> = .None
+    pub reduce_motion: bool = false
+    pub last_ns: u64 = 0
+    pub at: Pos = Pos {}
+    pub dpi: u32 = 96
+    /// From `pack_label`.
+    pub label: u64 = 0
+    pub surface: Surface = Surface {}
+}
+
+pub fn Surface.create(width: u64, height: u64) -> Surface needs { Gdi } {
+    let dc = Gdi.compatible_dc(0)
+    let header = BitmapHeader { width: width.to_i32(), height: -height.to_i32() }
+    let bits: u64 = 0
+    let bitmap = Gdi.dib_section(dc, header, 0, mut bits, 0, 0)
+    let old = Gdi.select(dc, bitmap)
+    Surface { dc, bitmap, old, bits, width, height }
+}
+
+pub fn Surface.free(s: Surface) needs { Gdi } {
+    if s.dc == 0 { return }
+    let _ = Gdi.select(s.dc, s.old)
+    let _ = Gdi.delete_object(s.bitmap)
+    let _ = Gdi.delete_dc(s.dc)
+}
+
+pub fn create_hud_window(instance: u64) -> u64 needs { User, Kernel } {
+    // The class keeps its name for the life of the process, so this memory is never freed.
+    let _ = User.register_class(WndClass { proc: User.default_proc(), instance, cursor: User.load_cursor(0, IDC_HAND), class_name: wide_memory(wide(HUD_CLASS)) })
+    User.create_window(HUD_EX_STYLE, wide(HUD_CLASS), wide(HUD_CLASS), WS_POPUP, 0, 0, 0, 0, 0, 0, instance, 0)
+}
+
+/// Bottom centre of the work area.
+pub fn hud_position(work: Rect, width: i32, height: i32, margin: i32) -> Pos {
+    Pos { x: work.left + (work.width() - width) / 2, y: work.bottom - height - margin }
+}
+
+/// Sizes and places the HUD on the monitor that has the focused window.
+priv fn place(hud: Hud) -> Hud needs { Os } {
+    let monitor = User.monitor_of(User.foreground(), MONITOR_PRIMARY)
+    let info = MonitorInfo {}
+    let _ = User.monitor_info(monitor, mut info)
+    let dpi: u32 = 96
+    let same: u32 = 96
+    let _ = Sys.monitor_dpi(monitor, 0, mut dpi, mut same)
+    let grid = hud_grid(dpi)
+    let width = grid.width + label_width(grid, hud.label)
+    let at = hud_position(info.work, width.to_i32(), grid.height.to_i32(), hud_pixels(HUD_MARGIN, dpi).to_i32())
+    hud.surface.free()
+    Hud { at, dpi, surface: Surface.create(width, grid.height), reduce_motion: motion_is_reduced(), ..hud }
+}
+
+/// Whether the HUD gets the clicks on it or whatever lies below does.
+priv fn take_clicks(hwnd: u64, on: bool) needs { User } {
+    let style = User.get_long(hwnd, GWL_EXSTYLE)
+    let wanted = if on { style & ~WS_EX_TRANSPARENT } else { style | WS_EX_TRANSPARENT }
+    if wanted != style { let _ = User.set_long(hwnd, GWL_EXSTYLE, wanted) }
+}
+
+/// Applies `Shell.hud`. Repeating the current state only updates the level.
+pub fn hud_changed(owner: u64, state: tinydictate.platform.HudState, level: f32) needs { Os } {
+    let .Some(old) = with_ui(owner) { mut u => u.hud.clone() } else { return }
+    if state is .Hidden && !old.showing { return }
+    let restart = (state is .Recording || state is .Meeting) && state != old.state
+    if state != old.state { take_clicks(old.hwnd, state is .Meeting) }
+    let next = Hud { state, level, ..old }
+    if restart || old.wave.is_none() { next = Hud { wave: .Some(Wave.new()), ..next } }
+    if !old.showing { next = Hud { showing: true, alpha: 0.0, last_ns: std.perf.now_ns(), ..place(next) } }
+    let _ = with_ui(owner) { mut u => u.hud = next.clone() }
+    if !old.showing {
+        hud_frame(owner)
+        let _ = User.set_pos(next.hwnd, HWND_TOPMOST, next.at.x, next.at.y, next.surface.width.to_i32(), next.surface.height.to_i32(), SWP_NOACTIVATE_SHOW)
+        let _ = User.set_timer(owner, TIMER_HUD, FRAME_MS, 0)
+    }
+}
+
+/// Applies `Shell.hud_label`. The next frame moves the window to its new size.
+pub fn hud_label_changed(owner: u64, label: u64) needs { Os } {
+    let .Some(old) = with_ui(owner) { mut u => u.hud.clone() } else { return }
+    if old.label == label { return }
+    let next = Hud { label, ..old }
+    if next.showing { next = place(next) }
+    let _ = with_ui(owner) { mut u => u.hud = next.clone() }
+}
+
+priv fn faded(hud: Hud, dt: f32) -> f32 {
+    let hiding = hud.state is .Hidden
+    if hud.reduce_motion { return if hiding { 0.0 } else { 1.0 } }
+    if hiding { std.f32.max(hud.alpha - dt / FADE_OUT_SECONDS, 0.0) } else { std.f32.min(hud.alpha + dt / FADE_IN_SECONDS, 1.0) }
+}
+
+/// The HUD at time `now`.
+priv fn step(hud: Hud, now: u64) -> Hud {
+    let dt = std.f32.min((now - std.num.min(hud.last_ns, now)).to_f32() / 1.0e9, MAX_FRAME_SECONDS)
+    let wave = hud.wave ?? Wave.new()
+    let moved = if hud.state is .Hidden { wave } else { wave.advance(dt, hud.state is .Finalizing, hud.level) }
+    Hud { wave: .Some(moved), alpha: faded(hud, dt), last_ns: now, ..hud }
+}
+
+/// Timer tick: draws the next frame, or puts the HUD away once it has faded out.
+pub fn hud_frame(owner: u64) needs { User, Gdi } {
+    let .Some(old) = with_ui(owner) { mut u => u.hud.clone() } else { return }
+    if !old.showing { return }
+    let hud = step(old, std.perf.now_ns())
+    let _ = with_ui(owner) { mut u => u.hud = hud.clone() }
+    if hud.state is .Hidden && hud.alpha <= 0.0 {
+        put_away(owner, hud)
+    } else {
+        present(hud)
+    }
+}
+
+/// Stops the timer and frees the surface: a hidden HUD costs nothing.
+pub fn put_away(owner: u64, hud: Hud) needs { User, Gdi } {
+    let _ = User.kill_timer(owner, TIMER_HUD)
+    let _ = User.show_window(hud.hwnd, SW_HIDE)
+    hud.surface.free()
+    let _ = with_ui(owner) { mut u => u.hud = Hud { hwnd: hud.hwnd, label: hud.label } }
+}
+
+priv fn present(hud: Hud) needs { User, Gdi } {
+    let s = hud.surface
+    if s.bits == 0 { return }
+    let c = Canvas.new(s.width, s.height)
+    draw_hud(mut c, hud_grid(hud.dpi), hud.wave ?? Wave.new(), hud.reduce_motion, hud.label)
+    let _ = Gdi.copy_out(s.bits, c.px, s.width * s.height * 4)
+    let blend = BlendFunction { alpha: (hud.alpha * 255.0 + 0.5).to_u8() }
+    let size = Extent { cx: s.width.to_i32(), cy: s.height.to_i32() }
+    let _ = User.update_layered(hud.hwnd, 0, hud.at, size, s.dc, Pos {}, 0, blend, ULW_ALPHA)
+}

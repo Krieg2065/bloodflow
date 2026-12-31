@@ -1,0 +1,43 @@
+/// Lists as CSV files. Whoever shows the file dialog calls these with the chosen path and shows the answer.
+namespace tinydictate.flow
+
+const MAX_FILE: u64 = 5_000_000
+
+/// Reads the table at `path` into the dictionary or the snippets. Returns what happened, for the user.
+pub fn Flow.import_file(mut s: Flow, book: Book, path: str) -> str needs { sql.Db, std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "The file could not be read." }
+    if bytes.len() > MAX_FILE { return "The file is too large." }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return "The file is not UTF-8 text. Save it as “CSV UTF-8”." }
+    try {
+        let done = import_csv(book, text, s.now_ms)?
+        s.reload_rules()?
+        let page = s.page
+        s.open(page)?
+        done.message()
+    } catch { e => "The list could not be saved: $e" }
+}
+
+pub fn Flow.export_file(s: Flow, book: Book, path: str) -> str needs { sql.Db, std.sys.Fs } {
+    let _ = s
+    let text = export_csv(book) catch { e => return "The list could not be read: $e" }
+    // The mark at the start makes Excel read it as UTF-8.
+    std.sys.Fs.write(path, std.bytes.of_str("$BOM$text")) catch { std.sys.IoError { .. } => return "The file could not be written." }
+    "Saved."
+}
+
+test "a list goes to a file and comes back" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let dir = std.test.TempDir.with_prefix("flow-files")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "words.csv")
+        let s = Flow.load()?
+        assert s.import_file(.Dictionary, path) == "The file could not be read."
+        Entry { phrase: "Їжак", term: true, created_ms: 1 }.save(.Dictionary)?
+        assert s.export_file(.Dictionary, path) == "Saved."
+        remove_entry(.Dictionary, 1)?
+        assert s.import_file(.Dictionary, path) == "1 added, 0 changed"
+        assert s.rules.terms[0].text == "Їжак"
+        std.sys.Fs.write(path, [255u8, 254u8])?
+        assert s.import_file(.Dictionary, path).starts_with("The file is not UTF-8")
+    }
+}

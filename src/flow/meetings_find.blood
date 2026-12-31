@@ -1,0 +1,36 @@
+/// Reading meetings: what an assistant connected over MCP may see.
+namespace tinydictate.flow
+
+@derive(sql.Row)
+pub struct MeetingRow { id: i64, title: str, started_ms: i64, notes: str, summary: str, people: str }
+
+@derive(sql.Row)
+pub struct MeetingLine { at_ms: i64, speaker: str, text: str }
+
+/// Meetings with `query` in their title, notes, summary or transcript, the newest first. An empty query finds all.
+pub fn find_meetings(query: str, most: i64) -> Vec<MeetingRow> needs { sql.Db } fails { sql.Error } {
+    let all = sql"SELECT id, title, started_ms, notes, summary, people FROM meetings ORDER BY started_ms DESC, id DESC".query_as<MeetingRow>()?
+    let wanted = std.text.lower(query.trim())
+    let out: Vec<MeetingRow> = []
+    for m in all {
+        if out.len() >= most.to_u64() { break }
+        if wanted.is_empty() || m.holds(wanted)? { out.push(m.clone()) }
+    }
+    out
+}
+
+/// `wanted` in small letters.
+priv fn MeetingRow.holds(m: MeetingRow, wanted: str) -> bool needs { sql.Db } fails { sql.Error } {
+    for text in [m.title.clone(), m.notes.clone(), m.summary.clone()] { if std.text.lower(text).contains(wanted) { return true } }
+    for line in meeting_transcript(m.id, -1)? { if std.text.lower(line.text).contains(wanted) { return true } }
+    false
+}
+
+pub fn load_meeting(id: i64) -> Option<MeetingRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, title, started_ms, notes, summary, people FROM meetings WHERE id = $id".query_opt<MeetingRow>()?
+}
+
+/// `most` -1 is without a limit.
+pub fn meeting_transcript(id: i64, most: i64) -> Vec<MeetingLine> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT at_ms, speaker, text FROM meeting_lines WHERE meeting_id = $id ORDER BY at_ms, id LIMIT $most".query_as<MeetingLine>()?
+}

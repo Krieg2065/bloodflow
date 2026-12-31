@@ -1,0 +1,55 @@
+/// The Mac layer for `platform/updates.blood`, over native/update.m.
+namespace tinydictate.mac
+
+@target(os: "macos")
+pub extern service UpdateSys {
+    fn system(mut out: [u8]) -> u64 = "td_mac_update_system"
+    fn hindrance() -> u32 = "td_mac_update_hindrance"
+    fn signed(text: [u8], signature: [u8], key: [u8]) -> bool = "td_mac_update_signed"
+    fn prepare(file: [u8], bytes: u64, sha256: [u8], version: [u8], new_signer: bool) = "td_mac_update_prepare"
+    fn prepared(mut problem: u32) -> bool = "td_mac_update_prepared"
+    fn install(start: bool, window: bool) -> bool = "td_mac_update_install"
+    fn idle_ms() -> u64 = "td_mac_idle_ms"
+}
+
+/// As in native/td_mac.h.
+priv fn update_problem(code: u32) -> str {
+    match code {
+        0 => ""
+        1 => "The download is damaged."
+        2 => "The download could not be unpacked."
+        3 => "The download is not the promised version of BloodFlow."
+        4 => "Its signature is not BloodFlow's."
+        5 => "It does not start on this Mac."
+        _ => "There was no room to unpack it next to BloodFlow."
+    }
+}
+
+pub layer UpdaterLive: tinydictate.platform.Updater needs { UpdateSys } {
+    fn platform() -> str { "macos-arm64" }
+    fn system() -> str {
+        if !(std.os.target() is .MacOs) { return "" }
+        let text: Vec<u8> = Vec.filled(64, 0)
+        let len = UpdateSys.system(mut text)
+        text_of(text, len)
+    }
+    fn hindrance() -> str {
+        if !(std.os.target() is .MacOs) { return "" }
+        match UpdateSys.hindrance() {
+            0 => ""
+            1 => "Move BloodFlow to the Applications folder, then it can update itself."
+            _ => "This account may not change the BloodFlow app, so please install it by hand."
+        }
+    }
+    fn signed(text: str, signature: [u8], key: [u8]) -> bool { if std.os.target() is .MacOs { UpdateSys.signed(text, signature, key) } else { false } }
+    fn prepare(new: tinydictate.platform.NewProgram) {
+        if std.os.target() is .MacOs { UpdateSys.prepare(new.file, new.bytes, new.sha256, new.version, new.new_signer) }
+    }
+    fn prepared() -> Option<str> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let problem: u32 = 0
+        if UpdateSys.prepared(mut problem) { .Some(update_problem(problem)) } else { .None }
+    }
+    fn install(start: bool, window: bool) -> bool { if std.os.target() is .MacOs { UpdateSys.install(start, window) } else { false } }
+    fn idle_ms() -> u64 { if std.os.target() is .MacOs { UpdateSys.idle_ms() } else { 0 } }
+}

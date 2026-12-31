@@ -1,0 +1,36 @@
+/// The Windows layer for `platform/updates.blood`, over update.c. The download is the installer.
+namespace tinydictate.win.shell
+
+pub extern service UpdateSys {
+    fn system(mut major: u32, mut minor: u32, mut build: u32) = "td_win_update_system"
+    fn is_installed() -> bool = "td_win_update_is_installed"
+    fn signed(text: [u8], signature: [u8], key: [u8]) -> bool = "td_win_update_signed"
+    fn prepare(file: [u8], bytes: u64, sha256: [u8]) = "td_win_update_prepare"
+    fn prepared(mut problem: u32) -> bool = "td_win_update_prepared"
+    fn install(window: bool) -> bool = "td_win_update_install"
+    fn idle_ms() -> u64 = "td_win_idle_ms"
+}
+
+pub layer WinUpdater: tinydictate.platform.Updater needs { UpdateSys } {
+    fn platform() -> str { "windows-x64" }
+    fn system() -> str {
+        let major: u32 = 0
+        let minor: u32 = 0
+        let build: u32 = 0
+        UpdateSys.system(mut major, mut minor, mut build)
+        "$major.$minor.$build"
+    }
+    fn hindrance() -> str {
+        if UpdateSys.is_installed() { "" } else { "This copy was unpacked by hand. Install BloodFlow with its installer, then it can update itself." }
+    }
+    fn signed(text: str, signature: [u8], key: [u8]) -> bool { UpdateSys.signed(text, signature, key) }
+    fn prepare(new: tinydictate.platform.NewProgram) { UpdateSys.prepare(new.file, new.bytes, new.sha256) }
+    fn prepared() -> Option<str> {
+        let problem: u32 = 0
+        if !UpdateSys.prepared(mut problem) { return .None }
+        .Some(match problem { 0 => "", 1 => "The download is damaged.", _ => "The download could not be checked." })
+    }
+    /// The installer always starts the app again.
+    fn install(start: bool, window: bool) -> bool { start && UpdateSys.install(window) }
+    fn idle_ms() -> u64 { UpdateSys.idle_ms() }
+}

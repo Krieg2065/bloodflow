@@ -1,0 +1,33 @@
+/// Replacing the program with a newer one.
+namespace tinydictate.platform
+
+/// Which file is wanted.
+pub struct NewProgram {
+    /// Where the downloaded file is, and what it must be.
+    file: str
+    bytes: u64
+    sha256: str
+    version: str
+    /// It may be signed for macOS with another certificate than this one.
+    new_signer: bool = false
+}
+
+pub service Updater {
+    /// The name of this system in the release data: "macos-arm64".
+    fn platform() -> str
+    /// The system's version: "15.2.0".
+    fn system() -> str
+    /// Why this copy of the program cannot be replaced; "" when it can.
+    fn hindrance() -> str
+    /// Whether the holder of `key` (P-256, uncompressed) has signed `text`.
+    fn signed(text: str, signature: [u8], key: [u8]) -> bool
+    /// Checks the downloaded file in the background and makes everything ready to be put in place.
+    fn prepare(new: NewProgram)
+    /// How that ended: "" when it is ready, else why not. `.None` while it goes on. Reported once.
+    fn prepared() -> Option<str>
+    /// Puts the prepared program in place, or has that done as soon as this one has ended. With `start` the new one
+    /// starts then, with `window` it opens its window. False when nothing has changed; otherwise the caller must quit.
+    fn install(start: bool, window: bool) -> bool
+    /// How long nobody has touched the keyboard or the mouse.
+    fn idle_ms() -> u64
+}

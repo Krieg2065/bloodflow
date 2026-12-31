@@ -1,0 +1,12 @@
+namespace tinydictate.mac
+
+test "a known status explains itself and an unknown one names the action" {
+    assert status_error(MIC_DENIED, "open the microphone", 0).what.contains("Microphone")
+    assert status_error(MIC_DENIED, "", 0).needs_permission && !status_error(MIC_STALLED, "", 0).needs_permission
+    assert status_error(FAILED, "open the microphone", 0).what == "BloodFlow could not open the microphone."
+}
+
+test "the system's error number wins over the status" {
+    assert status_error(FAILED, "x", -66680).code == -66680
+    assert status_error(NEEDS_PERMISSION, "x", 0).code == -2
+}

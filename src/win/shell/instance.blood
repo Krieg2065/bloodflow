@@ -1,0 +1,24 @@
+/// Single instance: a named mutex says who is first, a named event lets later ones speak up.
+/// `Local\` keeps both to this Windows session, so two signed-in users do not collide.
+namespace tinydictate.win.shell
+
+priv const ALREADY_EXISTS: u32 = 183
+
+/// Set by a second launch, waited on by the UI thread of the first. Auto-reset.
+pub fn second_launch_event(app: str) -> u64 needs { Kernel } {
+    Kernel.create_event(0, 0, 0, .Some(wide("Local\\$app.SecondLaunch")))
+}
+
+/// The mutex handle when this is the first instance, to be closed at exit. Otherwise signals the
+/// first instance and gives `.None`.
+pub fn claim_instance(app: str) -> Option<u64> needs { Kernel } {
+    let mutex = Kernel.create_mutex(0, 0, wide("Local\\$app.Instance"))
+    // Read right away: any other call may reset it.
+    let taken = Kernel.last_error() == ALREADY_EXISTS
+    if mutex != 0 && !taken { return .Some(mutex) }
+    let event = second_launch_event(app)
+    let _ = Kernel.set_event(event)
+    let _ = Kernel.close(event)
+    if mutex != 0 { let _ = Kernel.close(mutex) }
+    .None
+}

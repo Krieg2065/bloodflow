@@ -1,0 +1,75 @@
+/// Draws one HUD frame: a dark capsule with seven columns of dots growing with the voice.
+namespace tinydictate.win.shell
+
+/// Size in units of 1/96 inch, as in the Mac app.
+priv const HUD_WIDTH: f32 = 52.0
+priv const HUD_HEIGHT: f32 = 28.0
+priv const PEAKS: [f32; 7] = [7.0, 12.0, 16.0, 20.0, 14.0, 17.0, 8.0]
+priv const COLUMN_STEP: f32 = 4.0
+priv const DOT: f32 = 2.5
+priv const ROW_STEP: f32 = 3.0
+priv const MAX_ROWS: u64 = 3
+
+pub fn hud_pixels(units: f32, dpi: u32) -> u64 { (units * dpi.to_f32() / 96.0 + 0.5).to_u64() }
+
+/// The HUD's geometry in whole pixels, so its dots are sharp at 100% and at odd scales alike.
+@derive(Copy)
+pub struct HudGrid {
+    pub width: u64
+    pub height: u64
+    pub scale: f32
+    pub dot: f32
+    pub column_step: f32
+    pub row_step: f32
+}
+
+/// `n`, or one more, to be even or odd like `like`: a dot then sits exactly in the middle.
+priv fn same_parity(n: u64, like: u64) -> u64 { n + (n + like) % 2 }
+
+pub fn hud_grid(dpi: u32) -> HudGrid {
+    // Rounded down when halfway, so that at 100% a gap is left between the rows.
+    let dot = hud_pixels(DOT - 0.01, dpi)
+    HudGrid {
+        width: same_parity(hud_pixels(HUD_WIDTH, dpi), dot)
+        height: same_parity(hud_pixels(HUD_HEIGHT, dpi), dot)
+        scale: dpi.to_f32() / 96.0
+        dot: dot.to_f32()
+        column_step: hud_pixels(COLUMN_STEP, dpi).to_f32()
+        row_step: std.num.max(hud_pixels(ROW_STEP, dpi), dot + 1).to_f32()
+    }
+}
+
+/// Draws `w` into `c`, which has the size `g` asks for and room for the label.
+pub fn draw_hud(mut c: Canvas, g: HudGrid, w: Wave, reduce_motion: bool, label: u64) {
+    c.clear()
+    draw_capsule(mut c, g.scale)
+    draw_label(mut c, g, label)
+    for column in 0..WAVE_COLUMNS {
+        let extent = w.amplitude(column, reduce_motion) * (PEAKS[column] - DOT) / 2.0
+        draw_column(mut c, g, column, extent)
+    }
+}
+
+/// Black with a hairline rim, so it stays visible on a dark window.
+priv fn draw_capsule(mut c: Canvas, scale: f32) {
+    let whole = Rect4 { left: 0.0, top: 0.0, right: c.width.to_f32(), bottom: c.height.to_f32() }
+    let rim = std.f32.max(std.f32.floor(scale), 1.0)
+    let inner = Rect4 { left: rim, top: rim, right: whole.right - rim, bottom: whole.bottom - rim }
+    c.round_rect(whole, whole.bottom / 2.0, Ink { r: 0.27, g: 0.27, b: 0.29 })
+    c.round_rect(inner, inner.bottom / 2.0 - rim / 2.0, Ink { r: 0.03, g: 0.03, b: 0.035 })
+}
+
+/// One steady dot, and pairs above and below that fade in as `extent` reaches their row.
+priv fn draw_column(mut c: Canvas, g: HudGrid, column: u64, extent: f32) {
+    let x = c.width.to_f32() - g.width.to_f32() / 2.0 + (column.to_f32() - 3.0) * g.column_step
+    let mid = c.height.to_f32() / 2.0
+    c.disc(Point { x, y: mid }, g.dot / 2.0, column_ink(column, 1.0))
+    for row in 1..MAX_ROWS + 1 {
+        let amount = std.f32.min(extent / ROW_STEP - (row.to_f32() - 1.0), 1.0)
+        if amount <= 0.0 { break }
+        let radius = (0.3 + 0.2 * amount) * g.dot
+        let offset = row.to_f32() * g.row_step
+        c.disc(Point { x, y: mid - offset }, radius, column_ink(column, amount))
+        c.disc(Point { x, y: mid + offset }, radius, column_ink(column, amount))
+    }
+}

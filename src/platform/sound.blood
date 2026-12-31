@@ -1,0 +1,15 @@
+/// The sound the computer plays, for recording a meeting.
+namespace tinydictate.platform
+
+/// What other programs play on the default output, delivered as 16 kHz mono f32 in [-1, 1]. It is only listened to:
+/// the user hears everything as before, and nothing is stored. A system may deliver nothing while nothing plays.
+pub service SystemAudio {
+    fn open() fails { PlatformError }
+    /// Appends samples captured since the last call; returns how many. 0 once closed.
+    fn read(mut into: Vec<f32>) -> u64 fails { PlatformError }
+    /// Other programs have been playing for a while and only silence came: most likely the permission is missing.
+    fn is_muted() -> bool
+    /// The system says that the user does not allow it. It is asked again and again, so this can end.
+    fn is_refused() -> bool
+    fn close()
+}

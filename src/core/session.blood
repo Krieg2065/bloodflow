@@ -1,0 +1,50 @@
+/// One session on a pack, live or as a recording, and the text it has given so far.
+namespace tinydictate.core
+
+linear enum Session { Live(tinydictate.asr.Live), File(tinydictate.asr.Recording) }
+
+struct Said {
+    lang: str
+    transcript: Transcript
+    pieces: Vec<str> = []
+}
+
+fn Said.new(lang: str) -> Said { Said { lang: lang.clone(), transcript: Transcript.new(lang) } }
+
+priv fn open_session(model: tinydictate.asr.Model, d: Dictation, lang: str, mut said: Said) -> Session
+    needs { tinydictate.asr.Engine } fails { tinydictate.asr.AsrError }
+{
+    if !d.live { return .File(model.start_recording(lang, d.hints)?) }
+    let live = model.start_live(lang, d.hints)?
+    said.transcript.apply(live.push(tinydictate.asr.silence(tinydictate.asr.LEAD_SILENCE)))
+    .Live(move live)
+}
+
+fn Session.push(s: Session, samples: [f32], mut said: Said) needs { tinydictate.asr.Engine } {
+    match s {
+        .Live(live) => { let _ = said.transcript.apply(live.push(samples)) }
+        .File(file) => { said.pieces.append_move(file.push(samples)) }
+    }
+}
+
+/// Ends the sound and returns the whole text.
+fn Session.finish(s: Session, mut said: Said) -> str needs { tinydictate.asr.Engine } {
+    match s {
+        .Live(live) => {
+            said.transcript.apply(live.push(tinydictate.asr.silence(tinydictate.asr.TAIL_SILENCE)))
+            said.transcript.apply(live.finish())
+            said.transcript.final_text()
+        }
+        .File(file) => {
+            said.pieces.append_move(file.finish())
+            recording_text(said.pieces, said.lang)
+        }
+    }
+}
+
+priv fn close_session(move s: Session, model: tinydictate.asr.Model) needs { tinydictate.asr.Engine } {
+    match move s {
+        .Live(live) => live.close(model)
+        .File(file) => file.close(model)
+    }
+}

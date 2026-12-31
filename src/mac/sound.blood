@@ -1,0 +1,50 @@
+namespace tinydictate.mac
+
+priv struct SoundState { rate: u32, resampler: tinydictate.core.Resampler }
+
+priv fn SoundState.at(rate: u32) -> SoundState { SoundState { rate, resampler: tinydictate.core.Resampler.new(rate) } }
+
+/// The computer's sound through a Core Audio process tap (native/sound.m), which needs macOS's own permission for
+/// recording system audio. When it is refused the tap still runs, but delivers silence.
+pub layer SoundLive: tinydictate.platform.SystemAudio needs { MacSys } {
+    let state: std.sync.Shared<std.sync.Mutex<SoundState>> = std.sync.Shared.new_mutex(SoundState.at(tinydictate.core.TARGET_RATE))
+
+    fn open() fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        let detail: i64 = 0
+        let status = MacSys.sound_open(mut detail)
+        if status != OK { fail status_error(status, SOUND_ACTION, detail) }
+        std.sync.Shared.with_mutex(state) { mut s => s = SoundState.at(tinydictate.core.TARGET_RATE) }
+    }
+
+    fn read(mut into: Vec<f32>) -> u64 fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        let count: u64 = 0
+        let rate: u32 = 0
+        let detail: i64 = 0
+        let status = MacSys.sound_available(mut count, mut rate, mut detail)
+        if status == NOT_OPEN { return 0 }
+        if status != OK { fail status_error(status, SOUND_ACTION, detail) }
+        if count == 0 { return 0 }
+        let samples: Vec<f32> = Vec.filled(count, 0.0)
+        samples.truncate(MacSys.sound_read(mut samples))
+        let before = into.len()
+        std.sync.Shared.with_mutex(state) { mut s =>
+            // Another loudspeaker may run at another rate.
+            if s.rate != rate { s = SoundState.at(rate) }
+            s.resampler.push(samples, mut into)
+        }
+        into.len() - before
+    }
+
+    fn is_muted() -> bool { std.os.target() is .MacOs && MacSys.sound_is_muted() }
+
+    fn is_refused() -> bool { std.os.target() is .MacOs && MacSys.sound_is_refused() }
+
+    fn close() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.sound_close()
+    }
+}
+
+const SOUND_ACTION: str = "record the computer's sound"

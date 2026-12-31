@@ -1,0 +1,59 @@
+/// Writes assets/BloodFlow.ico from the icon's geometry, plus PNG previews when asked.
+/// Run `blood run tinydictate.win.shell.icons.main -- assets\BloodFlow.ico [preview-folder]`.
+namespace tinydictate.win.shell.icons
+
+priv const SIZES: [u64; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256]
+priv const USAGE: str = "usage: icons OUT.ico [PREVIEW_DIR]"
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        write_icon(args[0])?
+        if args.len() > 1 { write_previews(args[1])? }
+        0
+    } catch { e => { std.sys.Stdio.eprintln("icons: $e"); 1 } }
+}
+
+priv fn write_icon(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let images: Vec<tinydictate.win.shell.Canvas> = []
+    for size in SIZES { images.push(tinydictate.win.shell.draw_app_icon(size)) }
+    std.sys.Fs.write(path, tinydictate.win.shell.ico_file(images).into_vec())?
+}
+
+priv fn save(folder: str, name: str, c: tinydictate.win.shell.Canvas) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(std.path.join(folder, "$name.png"), tinydictate.win.shell.png_file(c).into_vec())?
+}
+
+priv fn write_previews(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    for size in SIZES {
+        save(folder, "app-$size", tinydictate.win.shell.draw_app_icon(size))?
+        save(folder, "tray-dark-$size", tinydictate.win.shell.draw_tray_icon(size, false))?
+        save(folder, "tray-light-$size", tinydictate.win.shell.draw_tray_icon(size, true))?
+    }
+    for dpi in [96u32, 110u32, 120u32, 144u32, 192u32] { hud_previews(folder, dpi)? }
+}
+
+priv fn hud_previews(folder: str, dpi: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let grid = tinydictate.win.shell.hud_grid(dpi)
+    let quiet = tinydictate.win.shell.Wave.new()
+    let loud = quiet
+    for i in 0..40 { loud = loud.advance(0.016, false, if i % 9 < 5 { 0.95 } else { 0.35 }) }
+    let pulse = loud
+    for _ in 0..20 { pulse = pulse.advance(0.016, true, 0.0) }
+    for (name, wave) in [("silent", quiet), ("recording", loud), ("finalizing", pulse)] {
+        let c = tinydictate.win.shell.Canvas.new(grid.width, grid.height)
+        tinydictate.win.shell.draw_hud(mut c, grid, wave, false, 0)
+        save(folder, "hud-$name-$dpi", c)?
+    }
+    for text in ["EN", "YUE"] {
+        let label = tinydictate.win.shell.pack_label(text)
+        let c = tinydictate.win.shell.Canvas.new(grid.width + tinydictate.win.shell.label_width(grid, label), grid.height)
+        tinydictate.win.shell.draw_hud(mut c, grid, loud, false, label)
+        save(folder, "hud-$text-$dpi", c)?
+    }
+}

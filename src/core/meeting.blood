@@ -1,0 +1,189 @@
+/// Recognising a meeting: the microphone and the computer's sound side by side, for hours.
+///
+/// Each voice has its own `Recording`, which cuts at silences. A recording keeps memory for as long as it runs,
+/// so a voice moves on to a new one at the first pause after `ROLL_MS`.
+namespace tinydictate.core
+
+/// Whose sound it is. `File` is an imported recording, which holds everybody.
+@derive(Copy, Eq, Show)
+pub enum Voice { Me, Others, File }
+
+@derive(Eq, Show)
+pub struct HeardLine {
+    voice: Voice
+    /// From the start of the meeting.
+    at_ms: i64
+    end_ms: i64
+    text: str
+}
+
+const PER_MS: i64 = 16
+const ROLL_MS: i64 = 180_000
+/// Talk without a pause: cut anyway.
+const ROLL_LIMIT_MS: i64 = 240_000
+/// A pause: this much sound in a row below `QUIET`.
+const PAUSE_SAMPLES: u64 = 8_000
+const QUIET: f32 = 0.004
+
+@derive(Copy)
+priv struct Ear {
+    voice: Voice
+    /// Samples before the current recording, and in it.
+    before: i64 = 0
+    heard: i64 = 0
+    /// How long it has been quiet, in samples.
+    quiet: u64 = 0
+}
+
+priv enum MeetingStep {
+    Sound(Voice, Vec<f32>)
+    Finish
+    Stop(Option<Command>)
+}
+
+priv fn next_meeting_step(w: Worker, generation: u64) -> MeetingStep {
+    let .Some(command) = (try w.commands.recv()).ok() else { return .Stop(.None) }
+    if !is_wanted(w, generation) { return .Stop(.Some(move command)) }
+    match move command {
+        .Sound { voice, samples, .. } => .Sound(voice, move samples),
+        .Finish { .. } => .Finish,
+        _ => .Stop(.None),
+    }
+}
+
+/// Runs one meeting to its end. Returns a command that belongs to something later.
+priv fn attend(w: Worker, mut b: Bench, generation: u64, d: Dictation) -> Option<Command> needs { tinydictate.asr.Engine, std.sys.Fs } {
+    if d.among.len() > 1 { b.want_detector(w) }
+    if d.among.len() > 1 && b.detector is .Some(_) { return hear_turns(w, mut b, generation, d) }
+    if (try b.rack.fetch(w.config, d.pack)) is .Err(e) {
+        if d.pack != "" { report(w, 0, .Refused { pack: d.pack.clone(), why: e.what.clone() }) }
+        report(w, generation, .Failed(e.what.clone()))
+        return .None
+    }
+    match move (try hear(w, b.rack.in_use(), generation, d.lang, d.hints)) {
+        .Ok(next) => next,
+        .Err(e) => {
+            report(w, generation, .Failed(e.what.clone()))
+            .None
+        }
+    }
+}
+
+priv fn hear(w: Worker, model: tinydictate.asr.Model, generation: u64, lang: str, hints: tinydictate.asr.Hints) -> Option<Command>
+    needs { tinydictate.asr.Engine } fails { tinydictate.asr.AsrError }
+{
+    // The microphone, or an imported file.
+    let near = model.start_recording(lang, hints)?
+    let far = match move (try model.start_recording(lang, hints)) {
+        .Ok(r) => r,
+        .Err(e) => {
+            tinydictate.asr.Recording.close(move near, model)
+            fail e
+        }
+    }
+    let near_ear = Ear { voice: .Me }
+    let far_ear = Ear { voice: .Others }
+    let next: Option<Command> = .None
+    let trouble: Option<tinydictate.asr.AsrError> = .None
+    loop {
+        match move next_meeting_step(w, generation) {
+            .Stop(command) => {
+                next = move command
+                break
+            }
+            .Sound(voice, samples) => {
+                let done = if voice == .Others {
+                    try listen(w, model, generation, mut far_ear, mut far, samples, lang, hints)
+                } else {
+                    near_ear.voice = voice
+                    try listen(w, model, generation, mut near_ear, mut near, samples, lang, hints)
+                }
+                if move done is .Err(e) {
+                    trouble = .Some(e)
+                    break
+                }
+            }
+            .Finish => {
+                near_ear.tell(w, generation, near.finish(), lang)
+                far_ear.tell(w, generation, far.finish(), lang)
+                report(w, generation, .MeetingOver)
+                break
+            }
+        }
+    }
+    tinydictate.asr.Recording.close(move near, model)
+    tinydictate.asr.Recording.close(move far, model)
+    if move trouble is .Some(e) { fail e }
+    next
+}
+
+priv fn listen(w: Worker, model: tinydictate.asr.Model, generation: u64, mut ear: Ear, mut r: tinydictate.asr.Recording, samples: [f32], lang: str, hints: tinydictate.asr.Hints)
+    needs { tinydictate.asr.Engine } fails { tinydictate.asr.AsrError }
+{
+    ear.tell(w, generation, r.push(samples), lang)
+    ear.count(samples)
+    if ear.should_roll() {
+        ear.tell(w, generation, r.finish(), lang)
+        let fresh = model.start_recording(lang, hints)?
+        tinydictate.asr.Recording.close(std.mem.replace(mut r, move fresh), model)
+        ear.before += ear.heard
+        ear.heard = 0
+    }
+    report(w, generation, .Taken { voice: ear.voice, ms: (ear.before + ear.heard) / PER_MS })
+}
+
+priv fn Ear.count(mut e: Ear, samples: [f32]) {
+    e.heard += samples.len().to_i64()
+    for s in samples { if s > QUIET || s < -QUIET { e.quiet = 0 } else { e.quiet += 1 } }
+}
+
+priv fn Ear.should_roll(e: Ear) -> bool {
+    let ms = e.heard / PER_MS
+    ms >= ROLL_LIMIT_MS || (ms >= ROLL_MS && e.quiet >= PAUSE_SAMPLES)
+}
+
+priv fn Ear.tell(e: Ear, w: Worker, generation: u64, pieces: [str], lang: str) {
+    let lines = meeting_lines(pieces, e.voice, e.before / PER_MS, lang)
+    if lines.len() > 0 { report(w, generation, .Heard(move lines)) }
+}
+
+const LINE_GAP_MS: i64 = 1_500
+/// A line ends at the end of a sentence once it is this long, so that a long speech stays readable.
+const LINE_LETTERS: u64 = 240
+
+/// The words of `pieces` as lines, `before_ms` after the start of the meeting. A pause ends a line.
+pub fn meeting_lines(pieces: [str], voice: Voice, before_ms: i64, lang: str) -> Vec<HeardLine> {
+    let no_space = writes_no_spaces(lang)
+    let lead = tinydictate.asr.LEAD_SILENCE.to_i64() / PER_MS
+    let out: Vec<HeardLine> = []
+    for piece in pieces {
+        let .Ok(words) = (try std.json.Value.parse(piece)) else { continue }
+        let line = HeardLine { voice, at_ms: 0, end_ms: 0, text: "" }
+        for i in 0..words.len() {
+            let .Some(word) = words.at_view(i) else { continue }
+            let text = text_field(word, "text").trim()
+            if text.is_empty() { continue }
+            let from = std.num.max(before_ms + ms_field(word, "start") - lead, 0)
+            let to = std.num.max(before_ms + ms_field(word, "end") - lead, from)
+            let full = line.text.len() >= LINE_LETTERS && closes_sentence(line.text)
+            if !line.text.is_empty() && (full || from - line.end_ms > LINE_GAP_MS) {
+                out.push(std.mem.replace(mut line, HeardLine { voice, at_ms: 0, end_ms: 0, text: "" }))
+            }
+            if line.text.is_empty() { line.at_ms = from } else if !no_space && !joins(word) { line.text.push(" ") }
+            line.text.push(text)
+            line.end_ms = to
+        }
+        if !line.text.is_empty() { out.push(move line) }
+    }
+    out
+}
+
+priv fn closes_sentence(text: str) -> bool {
+    for mark in [".", "?", "!", "…", "。", "！", "？", "।", "؟", "۔", "።", "។", "။", "։"] { if text.ends_with(mark) { return true } }
+    false
+}
+
+/// Seconds in the engine's answer.
+priv fn ms_field(word: std.json.Value, key: str) -> i64 {
+    if word.get_view(key) is .Some(n) { ((n.as_f64() ?? 0.0) * 1000.0).to_i64() } else { 0 }
+}

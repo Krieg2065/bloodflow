@@ -1,0 +1,70 @@
+namespace tinydictate.mac
+
+priv fn drop_key(move state: Shared<Mutex<HoldKey>>) { Shared.release_mutex(move state) }
+
+/// What the keyboard itself says about the talk key, or about both halves of a pair.
+priv fn all_down(talk: tinydictate.platform.TalkKey) -> bool needs { MacSys } {
+    for group in key_groups(talk) {
+        let down = false
+        for code in group { if MacSys.key_is_down(code) { down = true } }
+        if !down { return false }
+    }
+    true
+}
+
+/// The talk key through a CGEventTap (native/hotkey.m) and the `HoldKey` state machine.
+///
+/// Without permission `start` fails and stays armed: keep calling `poll`, and events begin once access is
+/// granted, without another `start`. It never asks the user by itself; `ask_access` does.
+pub layer HotkeyLive: tinydictate.platform.Hotkey needs { MacSys } {
+    let state: Shared<Mutex<HoldKey>> = Shared.new_mutex(HoldKey { talk: .LeftAlt })
+    defer drop_key(move state)
+
+    fn start(key: tinydictate.platform.TalkKey) fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        if key is .CtrlWin { fail status_error(WRONG_SYSTEM, "", 0) }
+        state.with_mutex { mut s => s = HoldKey { talk: key } }
+        let status = MacSys.hotkey_start(key_code(key), key is .F9)
+        if status != OK { fail status_error(status, "listen for the talk key", 0) }
+    }
+
+    fn stop() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.hotkey_stop()
+        state.with_mutex { mut s => s = HoldKey { talk: s.talk } }
+    }
+
+    fn access() -> tinydictate.platform.Access {
+        if !(std.os.target() is .MacOs) { return .Fine }
+        match MacSys.hotkey_access() {
+            1 => .Missing
+            2 => .Restart
+            _ => .Fine
+        }
+    }
+
+    fn ask_access(system: bool) { if std.os.target() is .MacOs { MacSys.permission_ask(system) } }
+
+    fn reopen(window: bool) -> bool { std.os.target() is .MacOs && MacSys.reopen(window) }
+
+    fn poll() -> Option<tinydictate.platform.KeyEvent> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let kind: u32 = 0
+        let code: u32 = 0
+        let flags: u64 = 0
+        while MacSys.hotkey_next(mut kind, mut code, mut flags) {
+            let raw = RawKey { kind, code, flags }
+            let event = state.with_mutex { mut s =>
+                let step = s.step(raw)
+                s = step.next
+                step.event
+            }
+            if event is .Some(_) { return event }
+        }
+        let now = state.with_mutex { mut s => s }
+        if !now.held { return .None }
+        let step = now.check(all_down(now.talk))
+        state.with_mutex { mut s => s = step.next }
+        step.event
+    }
+}

@@ -1,0 +1,54 @@
+namespace tinydictate.mac
+
+priv fn joined(chunks: Vec<Vec<u16>>) -> str {
+    let all: Vec<u16> = []
+    for chunk in chunks {
+        for unit in chunk { all.push(unit) }
+    }
+    std.utf16.utf16_to_utf8_lossy(all)
+}
+
+priv fn sizes(chunks: Vec<Vec<u16>>) -> str {
+    let parts: Vec<str> = []
+    for chunk in chunks { parts.push("${chunk.len()}") }
+    std.text.join(parts, " ")
+}
+
+test "short and empty text" {
+    assert typing_chunks("").len() == 0
+    assert sizes(typing_chunks("hello")) == "5"
+    assert sizes(typing_chunks("0123456789abcdef")) == "16"
+    assert sizes(typing_chunks("0123456789abcdefg")) == "16 1"
+}
+
+test "Cyrillic counts units, not bytes" {
+    let text = "Привет, как твои дела?"
+    assert sizes(typing_chunks(text)) == "16 6"
+    assert joined(typing_chunks(text)) == text
+}
+
+test "a surrogate pair stays together" {
+    let text = "0123456789abcde\u{1F600}!"
+    assert sizes(typing_chunks(text)) == "15 3"
+    assert joined(typing_chunks(text)) == text
+}
+
+test "an accent stays with its letter" {
+    let text = "0123456789abcdee\u{301}x"
+    assert sizes(typing_chunks(text)) == "15 3"
+}
+
+test "a joined emoji moves as one" {
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+    assert sizes(typing_chunks("0123456789$family")) == "10 8"
+}
+
+test "an endless cluster is still cut, between scalars" {
+    let text = "e"
+    for _ in 0..40 { text.push("\u{301}") }
+    assert sizes(typing_chunks(text)) == "16 16 9"
+    let tones = "a"
+    for _ in 0..10 { tones.push("\u{1F3FB}") }
+    assert sizes(typing_chunks(tones)) == "15 6"
+    assert joined(typing_chunks(tones)) == tones
+}

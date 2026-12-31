@@ -1,0 +1,149 @@
+/// What the Dictionary and Snippets pages have in common: a list of entries to search, sort, add to and change.
+namespace tinydictate.flow
+
+@derive(Copy, Eq, Show)
+pub enum ShelfTab { All, Terms, Replacements }
+
+@derive(Copy, Eq, Show)
+pub enum ShelfSort { Newest, ByName }
+
+/// The add and edit dialog.
+pub struct Form {
+    /// 0 for a new entry.
+    id: i64 = 0
+    created_ms: i64 = 0
+    term: bool = false
+    phrase: str = ""
+    /// The replacement in the dictionary, one line.
+    body: str = ""
+    /// The text of a snippet.
+    lines: Lines = Lines { rows: [] }
+    /// Why it was not saved, "" at first.
+    problem: str = ""
+}
+
+pub struct Shelf {
+    book: Book = Book.Dictionary
+    entries: Vec<Entry> = []
+    /// The entries on show, as places in `entries`.
+    shown: Vec<u64> = []
+    tab: ShelfTab = ShelfTab.All
+    query: str = ""
+    sort: ShelfSort = ShelfSort.Newest
+    /// How many rows are drawn.
+    limit: u64 = SHELF_PAGE
+    /// The entry about to be deleted: its row asks first. 0 for none.
+    asking: i64 = 0
+    form: Option<Form> = .None
+}
+
+const SHELF_PAGE: u64 = 100
+
+pub enum ShelfMsg {
+    Tab(ShelfTab)
+    Search(str)
+    Sort
+    Refresh
+    More
+    New { term: bool }
+    Edit(i64)
+    Ask(i64)
+    Remove(i64)
+    Import
+    Export
+    FormTerm(bool)
+    FormPhrase(str)
+    FormBody(str)
+    FormLine(LineMsg)
+    Save
+    Close
+}
+
+pub fn Shelf.refresh(mut b: Shelf) needs { sql.Db } fails { sql.Error } {
+    b.entries = entries_of(b.book)?
+    b.asking = 0
+    b.arrange()
+}
+
+/// Works out `shown` from the tab, the search and the order.
+pub fn Shelf.arrange(mut b: Shelf) {
+    let wanted = std.text.lower(b.query.trim())
+    let out: Vec<u64> = []
+    for i in 0..b.entries.len() {
+        let e = b.entries[i]
+        let in_tab = match b.tab { .All => true, .Terms => e.term, .Replacements => !e.term }
+        if in_tab && (wanted.is_empty() || std.text.lower(e.phrase).contains(wanted) || std.text.lower(e.body).contains(wanted)) { out.push(i) }
+    }
+    if b.sort == .ByName {
+        let keyed: Vec<(str, u64)> = []
+        for i in out { keyed.push((std.text.lower(b.entries[i].phrase), i)) }
+        keyed.sort_by { x, y => x.0.cmp(y.0) }
+        out = []
+        for k in keyed { out.push(k.1) }
+    }
+    b.shown = out
+    b.limit = SHELF_PAGE
+}
+
+priv fn Shelf.entry(b: Shelf, id: i64) -> Option<Entry> {
+    for e in b.entries { if e.id == id { return .Some(e.clone()) } }
+    .None
+}
+
+/// What the page has to do after a message, beyond the shelf itself.
+pub enum ShelfNews { Nothing, Say(str), Focus(str), Changed(str), Ask(Request) }
+
+pub fn Shelf.on(mut b: Shelf, move msg: ShelfMsg, now_ms: i64) -> ShelfNews needs { sql.Db } fails { sql.Error } {
+    match move msg {
+        .Tab(tab) => { b.tab = tab; b.arrange() }
+        .Search(text) => { b.query = text; b.arrange() }
+        .Sort => { b.sort = if b.sort == .Newest { .ByName } else { .Newest }; b.arrange() }
+        .Refresh => b.refresh()?,
+        .More => { b.limit += SHELF_PAGE }
+        .New { term } => {
+            b.form = .Some(Form { term: term && b.book == .Dictionary, created_ms: now_ms, lines: Lines.of("") })
+            return .Focus("phrase")
+        }
+        .Edit(id) => {
+            let .Some(e) = b.entry(id) else { return .Nothing }
+            b.form = .Some(Form { id, created_ms: e.created_ms, term: e.term, phrase: e.phrase.clone(), body: e.body.clone(), lines: Lines.of(e.body) })
+            return .Focus("phrase")
+        }
+        .Ask(id) => { b.asking = id }
+        .Remove(id) => {
+            remove_entry(b.book, id)?
+            b.refresh()?
+            return .Changed("Deleted")
+        }
+        .Import => return .Ask(.ImportFile(b.book)),
+        .Export => return .Ask(.ExportFile(b.book)),
+        .Close => { b.form = .None }
+        .Save => return b.save_form()?,
+        .FormTerm(term) => { if b.form is .Some(f) { let g = f.clone(); g.term = term; g.problem = ""; b.form = .Some(g) } }
+        .FormPhrase(text) => { if b.form is .Some(f) { let g = f.clone(); g.phrase = text; g.problem = ""; b.form = .Some(g) } }
+        .FormBody(text) => { if b.form is .Some(f) { let g = f.clone(); g.body = text; g.problem = ""; b.form = .Some(g) } }
+        .FormLine(m) => {
+            let .Some(f) = std.mem.replace(mut b.form, .None) else { return .Nothing }
+            f.problem = ""
+            let go = f.lines.on(move m)
+            b.form = .Some(move f)
+            if go is .Some(row) { return .Focus("line-$row") }
+        }
+    }
+    .Nothing
+}
+
+priv fn Shelf.save_form(mut b: Shelf) -> ShelfNews needs { sql.Db } fails { sql.Error } {
+    let .Some(f) = b.form.clone() else { return .Nothing }
+    let body = if b.book == .Snippets { f.lines.text() } else { f.body.clone() }
+    let e = Entry { id: f.id, phrase: f.phrase.clone(), body, term: f.term, created_ms: f.created_ms }.tidied(b.book)
+    f.problem = e.problem(b.book, b.entries)
+    if f.problem != "" {
+        b.form = .Some(f)
+        return .Nothing
+    }
+    e.save(b.book)?
+    b.form = .None
+    b.refresh()?
+    .Changed(if e.id == 0 { "Added" } else { "Saved" })
+}

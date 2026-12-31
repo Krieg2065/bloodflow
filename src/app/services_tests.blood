@@ -1,0 +1,84 @@
+/// Files, addresses and web requests, asked for by a page and answered as messages.
+namespace tinydictate.app
+
+test "saving asks for a place, writes the text and says so; cancelling says nothing" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = App.load(dir.path())
+        let place = std.path.join(dir.path(), "words.csv")
+        let s = FakeSystem.look()
+        s.paths = [place.clone(), ""]
+        FakeSystem.set(s)
+        assert a.save_text("words.csv", "a,b\nЇжак,") == "Saved as words.csv"
+        assert std.sys.Fs.read_text(place)? == "a,b\nЇжак,"
+        assert a.save_text("words.csv", "other") == ""
+    }
+}
+
+test "a chosen file arrives with its text, or with a reason" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = App.load(dir.path())
+        let good = std.path.join(dir.path(), "good.json")
+        let bad = std.path.join(dir.path(), "bad.json")
+        std.sys.Fs.write(good, std.bytes.of_str("[]").clone())?
+        std.sys.Fs.write(bad, [0xFFu8, 0xFEu8, 0x00u8])?
+        let s = FakeSystem.look()
+        s.paths = [good.clone(), bad.clone(), std.path.join(dir.path(), "gone.json"), ""]
+        FakeSystem.set(s)
+        let .Some(first) = a.pick_text("Open", ["json"]) else { assert false; return }
+        assert first.name == "good.json" && first.text == "[]" && first.problem == ""
+        let .Some(second) = a.pick_text("Open", ["json"]) else { assert false; return }
+        assert second.text == "" && second.problem != ""
+        let .Some(third) = a.pick_text("Open", ["json"]) else { assert false; return }
+        assert third.problem != ""
+        assert a.pick_text("Open", ["json"]) is .None
+    }
+}
+
+test "requests are carried out, and a web answer reaches the window once" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = App.load(dir.path())
+        a.window = true
+        let flow = tinydictate.flow.Flow.load()?
+        flow.requests.push(.OpenUrl("https://example.com"))
+        flow.requests.push(.OpenLogs)
+        flow.requests.push(.Fetch { page: .Notetaker, tag: "calendar", request: tinydictate.platform.WebRequest { url: "https://example.com/a.ics", method: "GET" } })
+        a.trade(mut flow)
+        let s = FakeSystem.look()
+        assert s.opened.len() == 2 && s.opened[0] == "https://example.com" && s.opened[1] == a.dir
+        assert s.sent.len() == 1 && s.sent[0].method == "GET" && flow.inbox.len() == 0
+        s.answers = [tinydictate.platform.WebReply { status: 200, body: "BEGIN:VCALENDAR" }]
+        FakeSystem.set(s)
+        a.trade(mut flow)
+        a.trade(mut flow)
+        assert flow.inbox.len() == 1 && a.fetches.len() == 0
+        assert flow.inbox[0] is .Fetched(.Notetaker, "calendar", _)
+    }
+}
+
+test "after deleting everything the loop keeps no text, no old word list and no key" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = App.load(dir.path())
+        let words = tinydictate.core.vocabulary_path(a.dir)
+        std.sys.Fs.write(words, std.bytes.of_str("{}").clone())?
+        tinydictate.platform.Vault.write(tinydictate.ai.Provider.OpenRouter.key_name(), "made-up")?
+        a.last_transcript = "Hello"
+        a.forget(false)
+        assert a.last_transcript == "" && std.sys.Fs.exists(words)?
+        assert tinydictate.platform.Vault.read(tinydictate.ai.Provider.OpenRouter.key_name())? is .Some(_)
+        a.forget(true)
+        assert !std.sys.Fs.exists(words)?
+        assert tinydictate.platform.Vault.read(tinydictate.ai.Provider.OpenRouter.key_name())? is .None
+    }
+}
+
+test "a file's name is found on either system" {
+    assert leaf("/a/b/c.txt") == "c.txt" && leaf("C:\\x\\y.csv") == "y.csv" && leaf("z") == "z"
+}

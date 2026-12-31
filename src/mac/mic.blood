@@ -1,0 +1,54 @@
+namespace tinydictate.mac
+
+priv const NAME_BYTES: u64 = 1024
+
+priv fn text_of(bytes: Vec<u8>, len: u64) -> str {
+    std.text.from_utf8_lossy(bytes.view_of()[0..std.num.min(len, bytes.len())])
+}
+
+/// The microphone through an AudioQueue (native/mic.m). Device ids are CoreAudio UIDs, which survive
+/// a restart. `""` avoids a Bluetooth default when the Mac has a built-in microphone, as the original
+/// app does, and a chosen device that is gone falls back to `""`.
+pub layer MicLive: tinydictate.platform.Mic needs { MacSys } {
+    fn devices() -> Vec<tinydictate.platform.MicDevice> fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        let found: Vec<tinydictate.platform.MicDevice> = []
+        for i in 0..MacSys.mic_refresh() {
+            let uid: Vec<u8> = Vec.filled(NAME_BYTES, 0)
+            let name: Vec<u8> = Vec.filled(NAME_BYTES, 0)
+            let uid_len: u64 = 0
+            let name_len: u64 = 0
+            if MacSys.mic_device(i, mut uid, mut uid_len, mut name, mut name_len) {
+                found.push(tinydictate.platform.MicDevice { id: text_of(uid, uid_len), name: text_of(name, name_len) })
+            }
+        }
+        found
+    }
+
+    fn open(device_id: str) fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        let detail: i64 = 0
+        let status = MacSys.mic_open(device_id, mut detail)
+        if status != OK { fail status_error(status, "open the microphone", detail) }
+    }
+
+    fn read(mut into: Vec<f32>) -> u64 fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        let count: u64 = 0
+        let status = MacSys.mic_available(mut count)
+        // Closed: nothing is left, which is not an error.
+        if status == NOT_OPEN { return 0 }
+        if status != OK { fail status_error(status, "read the microphone", 0) }
+        if count == 0 { return 0 }
+        let samples: Vec<f32> = Vec.filled(count, 0.0)
+        let got = MacSys.mic_read(mut samples)
+        samples.truncate(got)
+        into.append_move(move samples)
+        got
+    }
+
+    fn close() {
+        if !(std.os.target() is .MacOs) { return }
+        MacSys.mic_close()
+    }
+}

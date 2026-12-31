@@ -1,0 +1,114 @@
+namespace tinydictate.mac
+
+/// Event kinds as in native/td_mac.h.
+priv const EVENT_MENU: u32 = 1
+priv const EVENT_OPENING: u32 = 2
+priv const EVENT_QUIT: u32 = 3
+priv const EVENT_REOPEN: u32 = 4
+priv const PROMPT_BYTES: u64 = 16_384
+
+/// Kinds and ids from the native queue, as events.
+pub fn shell_event(kind: u32, id: u32) -> Option<tinydictate.platform.ShellEvent> {
+    match kind {
+        EVENT_MENU => .Some(.Menu(id))
+        EVENT_OPENING => .Some(.MenuOpening)
+        EVENT_QUIT => .Some(.Quit)
+        EVENT_REOPEN => .Some(.Reopen)
+        _ => .None
+    }
+}
+
+priv fn hud_code(state: tinydictate.platform.HudState) -> u32 {
+    match state { .Hidden => 0, .Recording => 1, .Finalizing => 2, .Meeting => 3 }
+}
+
+priv fn cue_code(cue: tinydictate.platform.Cue) -> u32 {
+    match cue { .Start => 0, .Stop => 1, .Cancel => 2, .Error => 3 }
+}
+
+/// The menu-bar app (native/shell.m, hud.m, dialogs.m). Everything here needs the main thread.
+///
+/// After `MenuOpening`, call `set_menu`; the next `poll` shows that menu and returns when it closes.
+/// `hud` takes a level from 0 to 1 that already follows loudness, not raw sample size.
+pub layer ShellLive: tinydictate.platform.Shell needs { MacSys } {
+    fn start() fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        let status = MacSys.shell_start()
+        if status != OK { fail status_error(status, "add its menu-bar icon", 0) }
+    }
+
+    fn stop() {
+        if std.os.target() is .MacOs { MacSys.shell_stop() }
+    }
+
+    fn poll(wait_ms: u32) -> Option<tinydictate.platform.ShellEvent> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let kind: u32 = 0
+        let id: u32 = 0
+        if MacSys.shell_poll(wait_ms, mut kind, mut id) { shell_event(kind, id) } else { .None }
+    }
+
+    fn set_menu(items: [tinydictate.platform.MenuItem]) {
+        if !(std.os.target() is .MacOs) { return }
+        let rows = plan_menu(items)
+        MacSys.menu_begin()
+        for i in 0..items.len() {
+            MacSys.menu_add(items[i].id, items[i].label, rows[i].depth, items[i].checked, rows[i].enabled, items[i].separator)
+        }
+        MacSys.menu_commit()
+    }
+
+    fn raise_window() {
+        if std.os.target() is .MacOs { MacSys.shell_raise() }
+    }
+
+    fn window_buttons() -> Option<tinydictate.platform.WindowButtons> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let b = tinydictate.platform.WindowButtons {}
+        if MacSys.window_buttons(mut b.end, mut b.middle) { .Some(b) } else { .None }
+    }
+
+    fn title_bar_clicked() {
+        if std.os.target() is .MacOs { MacSys.title_bar_clicked() }
+    }
+
+    fn hud(state: tinydictate.platform.HudState, level: f32) {
+        if std.os.target() is .MacOs { MacSys.hud(hud_code(state), level) }
+    }
+
+    fn hud_label(text: str) {
+        if std.os.target() is .MacOs { MacSys.hud_label(text) }
+    }
+
+    fn cue(c: tinydictate.platform.Cue) {
+        if std.os.target() is .MacOs { MacSys.cue(cue_code(c)) }
+    }
+
+    fn notify(title: str, body: str) {
+        if std.os.target() is .MacOs { MacSys.notify(title, body) }
+    }
+
+    fn prompt(title: str, message: str, initial: str) -> Option<str> {
+        if !(std.os.target() is .MacOs) { return .None }
+        let answer: Vec<u8> = Vec.filled(PROMPT_BYTES, 0)
+        let len: u64 = 0
+        if MacSys.prompt(title, message, initial, mut answer, mut len) { .Some(text_of(answer, len)) } else { .None }
+    }
+
+    fn confirm(title: str, message: str) -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        MacSys.confirm(title, message)
+    }
+
+    fn set_launch_at_login(on: bool) fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        let detail: i64 = 0
+        let status = MacSys.launch_at_login(on, mut detail)
+        if status != OK { fail status_error(status, "change the login item", detail) }
+    }
+
+    fn claim_single_instance() -> bool {
+        if !(std.os.target() is .MacOs) { return true }
+        MacSys.claim_single_instance()
+    }
+}

@@ -1,0 +1,30 @@
+namespace tinydictate.mac
+
+/// Ids of downloads that never started carry their problem below this mark.
+priv const REFUSED: u64 = 0xFFFF_FFFF_FFFF_FF00
+
+pub layer DownloadsLive: tinydictate.platform.Downloads needs { DeskSys } {
+    fn start(url: str, path: str, max_bytes: u64) -> u64 { begin(url, path, max_bytes, false, false) }
+    fn resume(url: str, path: str, bytes: u64, spare: bool) -> u64 { begin(url, path, bytes, true, spare) }
+    fn poll(id: u64) -> Option<tinydictate.platform.Download> {
+        if id >= REFUSED { return .Some(tinydictate.platform.Download { done: true, problem: web_problem((id - REFUSED).to_u32()) }) }
+        if !(std.os.target() is .MacOs) { return .None }
+        let state = tinydictate.platform.Download {}
+        let problem: u32 = 0
+        if !DeskSys.download_poll(id, mut state.got, mut state.done, mut state.status, mut problem) { return .None }
+        state.problem = web_problem(problem)
+        .Some(state)
+    }
+    fn cancel(id: u64) {
+        if id < REFUSED && std.os.target() is .MacOs { DeskSys.download_cancel(id) }
+    }
+    fn free_space(dir: str) -> u64 { if std.os.target() is .MacOs { DeskSys.free_space(dir) } else { 0 } }
+}
+
+priv fn begin(url: str, path: str, bytes: u64, keep: bool, spare: bool) -> u64 needs { DeskSys } {
+    let problem: u32 = 0
+    let id = if std.os.target() is .MacOs {
+        DeskSys.download_start(url, path, bytes, tinydictate.platform.DOWNLOAD_IDLE_MS, keep, spare, mut problem)
+    } else { 0 }
+    if id == 0 { REFUSED + problem.to_u64() } else { id }
+}

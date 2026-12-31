@@ -1,0 +1,57 @@
+/// Text crossing the C boundary: error buffers, borrowed engine strings and context hints.
+namespace tinydictate.asr
+
+/// The engine refused something. `what` is its own explanation, or ours when it gave none.
+pub struct AsrError { what: str }
+
+/// What biases recognition toward the right spellings. Everything is optional.
+pub struct Hints {
+    /// Highest priority, e.g. the focused window's title.
+    title: str = ""
+    /// Text around the caret.
+    text: str = ""
+    vocabulary: Vec<str> = []
+    /// Bias strength; 0 is the engine's default.
+    score: f32 = 0.0
+}
+
+const ERROR_BYTES: u64 = 512
+
+priv fn error_buffer() -> Vec<u8> { Vec.filled(ERROR_BYTES, 0) }
+
+/// The message in a NUL-terminated `err` buffer the engine filled.
+priv fn error_text(buffer: [u8], fallback: str) -> str {
+    let end = std.bytes.find_byte(buffer, 0, buffer.len(), 0)
+    if end == 0 { return fallback.clone() }
+    std.text.from_utf8_lossy(buffer[..end])
+}
+
+/// Owned copy of an engine string; `""` for NULL or text that isn't UTF-8.
+priv fn copy_text(s: Option<std.ffi.CStr>) -> str {
+    match s {
+        .Some(c) => c.to_str() ?? "",
+        .None => "",
+    }
+}
+
+/// `s` as a C string in the current arena, or NULL when empty. C text can't hold a NUL, so drop them.
+priv fn optional_c(s: str) -> Option<std.ffi.CStr> needs { std.mem.Arena } {
+    if s.is_empty() { return .None }
+    (try std.ffi.CStr.from_str(s.replace("\0", ""))).ok()
+}
+
+priv fn path_c(path: str) -> std.ffi.CStr needs { std.mem.Arena } fails { AsrError } {
+    std.ffi.CStr.from_str(path) catch {
+        std.Malformed { .. } => fail AsrError { what: "path contains a NUL byte" }
+    }
+}
+
+priv fn lang_c(lang: str) -> std.ffi.CStr needs { std.mem.Arena } fails { AsrError } {
+    std.ffi.CStr.from_str(lang) catch {
+        std.Malformed { .. } => fail AsrError { what: "language code contains a NUL byte" }
+    }
+}
+
+priv fn has_hints(h: Hints) -> bool {
+    !h.title.is_empty() || !h.text.is_empty() || !h.vocabulary.is_empty()
+}

@@ -1,0 +1,147 @@
+/// Bindings to the system libraries other than user32.
+namespace tinydictate.win.shell
+
+/// BITMAPINFOHEADER for a top-down 32-bit image.
+@derive(Copy)
+@repr(C)
+pub struct BitmapHeader {
+    pub size: u32 = 40
+    pub width: i32
+    /// Negative: the first row is the top one.
+    pub height: i32
+    pub planes: u16 = 1
+    pub bits: u16 = 32
+    pub compression: u32 = 0
+    pub image_size: u32 = 0
+    pub x_per_meter: i32 = 0
+    pub y_per_meter: i32 = 0
+    pub colors_used: u32 = 0
+    pub colors_important: u32 = 0
+}
+
+/// NOTIFYICONDATAW.
+@repr(C)
+pub struct NotifyIcon {
+    pub size: u32 = 976
+    pub hwnd: u64
+    pub id: u32
+    pub flags: u32
+    pub callback: u32 = 0
+    pub icon: u64 = 0
+    pub tip: [u16; 128] = [0; 128]
+    pub state: u32 = 0
+    pub state_mask: u32 = 0
+    pub info: [u16; 256] = [0; 256]
+    pub version: u32 = 0
+    pub info_title: [u16; 64] = [0; 64]
+    pub info_flags: u32 = 0
+    pub guid: [u32; 4] = [0; 4]
+    pub balloon_icon: u64 = 0
+}
+
+/// ACTCTXW.
+@derive(Copy)
+@repr(C)
+pub struct ActivationContext {
+    pub size: u32 = 56
+    pub flags: u32
+    pub source: u64
+    pub processor: u16 = 0
+    pub language: u16 = 0
+    pub directory: u64
+    pub resource: u64
+    pub application: u64 = 0
+    pub module: u64 = 0
+}
+
+pub shareable extern service Gdi {
+    fn compatible_dc(dc: u64) -> u64 = "CreateCompatibleDC"
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC"
+    fn dib_section(dc: u64, header: BitmapHeader, usage: u32, mut bits: u64, section: u64, offset: u32) -> u64 = "CreateDIBSection"
+    fn select(dc: u64, object: u64) -> u64 = "SelectObject"
+    fn delete_object(object: u64) -> i32 = "DeleteObject"
+    fn solid_brush(color: u32) -> u64 = "CreateSolidBrush"
+    fn text_color(dc: u64, color: u32) -> u32 = "SetTextColor"
+    fn back_color(dc: u64, color: u32) -> u32 = "SetBkColor"
+    fn copy_out(bits: u64, @ptr pixels: [u32], bytes: u64) -> u64 = "memcpy"
+    fn copy_in(@ptr mut pixels: [u32], bits: u64, bytes: u64) -> u64 = "memcpy"
+}
+
+pub shareable extern service Kernel {
+    fn last_error() -> u32 = "GetLastError"
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn create_port(file: u64, existing: u64, key: u64, threads: u32) -> u64 = "CreateIoCompletionPort"
+    fn port_post(port: u64, bytes: u32, key: u64, ov: u64) -> i32 = "PostQueuedCompletionStatus"
+    fn port_take(port: u64, mut bytes: u32, mut key: u64, mut ov: u64, ms: u32) -> i32 = "GetQueuedCompletionStatus"
+    fn module_path(module: u64, @ptr mut out: [u16], cap: u32) -> u32 = "GetModuleFileNameW"
+    fn load_library(@ptr name: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    /// By ordinal: the undocumented dark menu entry points have no name.
+    fn proc_by_ordinal(module: u64, ordinal: u64) -> u64 = "GetProcAddress"
+    fn system_folder(@ptr mut out: [u16], cap: u32) -> u32 = "GetSystemDirectoryW"
+    fn thread_id() -> u32 = "GetCurrentThreadId"
+    fn process_id() -> u32 = "GetCurrentProcessId"
+    fn create_mutex(security: u64, owned: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
+    fn create_event(security: u64, manual: i32, initial: i32, @ptr name: Option<[u16]>) -> u64 = "CreateEventW"
+    fn set_event(event: u64) -> i32 = "SetEvent"
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn alloc(flags: u32, bytes: u64) -> u64 = "LocalAlloc"
+    fn free(memory: u64) -> u64 = "LocalFree"
+    fn fill(memory: u64, @ptr data: [u8], bytes: u64) -> u64 = "memcpy"
+    fn create_context(c: ActivationContext) -> u64 = "CreateActCtxW"
+    fn activate_context(c: u64, mut cookie: u64) -> i32 = "ActivateActCtx"
+    fn version(mut major: u32, mut minor: u32, mut build: u32) = "RtlGetNtVersionNumbers"
+}
+
+pub shareable extern service Sys {
+    fn notify_icon(how: u32, icon: NotifyIcon) -> i32 = "Shell_NotifyIconW"
+    fn window_attribute(hwnd: u64, attribute: u32, @ptr value: [u32], size: u32) -> i32 = "DwmSetWindowAttribute"
+    fn read_attribute(hwnd: u64, attribute: u32, mut value: u32, size: u32) -> i32 = "DwmGetWindowAttribute"
+    fn set_theme(hwnd: u64, @ptr name: [u16], ids: u64) -> i32 = "SetWindowTheme"
+    fn monitor_dpi(monitor: u64, kind: u32, mut x: u32, mut y: u32) -> i32 = "GetDpiForMonitor"
+    fn play_sound(sound: u64, module: u64, flags: u32) -> i32 = "PlaySoundW"
+    fn reg_get(key: u64, @ptr path: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut data: [u32], mut bytes: u32) -> i32 = "RegGetValueW"
+    fn reg_get_text(key: u64, @ptr path: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut data: [u16], mut bytes: u32) -> i32 = "RegGetValueW"
+    fn reg_set_text(key: u64, @ptr path: [u16], @ptr name: [u16], kind: u32, @ptr data: [u16], bytes: u32) -> i32 = "RegSetKeyValueW"
+    fn reg_delete_value(key: u64, @ptr path: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW"
+    fn reg_delete_key(key: u64, @ptr path: [u16]) -> i32 = "RegDeleteKeyW"
+    /// The WAV files, embedded by sounds.c.
+    fn sound_data(cue: u32, mut bytes: u64) -> u64 = "td_shell_sound"
+    fn sound_copy(@ptr mut out: [u8], data: u64, bytes: u64) -> u64 = "memcpy"
+}
+
+/// Entry points of uxtheme.dll that exist only as ordinals, called through their address.
+pub shareable extern service DarkMenus {
+    @indirect fn set_app_mode(fp: u64, mode: i32) -> i32
+    @indirect fn flush_menus(fp: u64)
+    @indirect fn allow_window(fp: u64, hwnd: u64, allow: i32) -> i32
+}
+
+/// Every Windows library the shell calls.
+pub layer Os = { User, Gdi, Kernel, Sys }
+
+/// `s` as a NUL-terminated UTF-16 string.
+pub fn wide(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
+
+/// `s` cut to fit a fixed UTF-16 field of `cap` units including the NUL, never inside a pair.
+pub fn wide_field(s: str, cap: u64) -> Vec<u16> {
+    let units = wide(s)
+    if units.len() <= cap { return units }
+    let keep = cap - 1
+    if std.utf16.is_low_surrogate(units[keep]) { keep -= 1 }
+    units.truncate(keep)
+    units.push(0)
+    units
+}
+
+/// A copy of `units` in memory Windows can hold on to. The caller frees it, or keeps it for good.
+pub fn wide_memory(units: [u16]) -> u64 needs { Kernel } {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(units.len() * 2)
+    for u in units {
+        bytes.push((u & 255).to_u8())
+        bytes.push((u >> 8).to_u8())
+    }
+    let memory = Kernel.alloc(0, bytes.len())
+    if memory != 0 { let _ = Kernel.fill(memory, bytes, bytes.len()) }
+    memory
+}

@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.wav binary
+*.lib binary
+*.tzf binary
+*.onnx binary
+*.tpar binary
+*.ico binary
+*.bin binary

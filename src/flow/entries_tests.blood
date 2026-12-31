@@ -1,0 +1,62 @@
+namespace tinydictate.flow
+
+priv fn term(text: str) -> Entry { Entry { phrase: text.clone(), term: true, created_ms: 7 } }
+
+priv fn swap(from: str, to: str) -> Entry { Entry { phrase: from.clone(), body: to.clone(), created_ms: 7 } }
+
+test "an entry is checked before it is saved" {
+    let there = [Entry { id: 1, phrase: "Caliper", term: true }]
+    assert term("").problem(.Dictionary, []) != "" && term("?!").problem(.Dictionary, []) != ""
+    assert term("Їжак 2").problem(.Dictionary, there) == ""
+    assert term("CALIPER").problem(.Dictionary, there) == "“Caliper” is already there."
+    assert Entry { id: 1, phrase: "caliper", term: true }.problem(.Dictionary, there) == ""
+    assert term("12345678901234567890123456789012345678901").problem(.Dictionary, []) == "Too long: up to 40 characters."
+    assert swap("btw", " ").problem(.Dictionary, []) != "" && swap("btw", "btw").problem(.Dictionary, []) != ""
+    assert swap("btw", "by the way").problem(.Snippets, []) == ""
+    let e = Entry { phrase: "  my \n address ", body: " a\n" }
+    assert e.tidied(.Snippets).phrase == "my address" && e.tidied(.Snippets).body == " a\n" && e.tidied(.Dictionary).body == "a"
+}
+
+test "entries are added, changed and removed" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        term("Caliper").save(.Dictionary)?
+        swap("it's", "'; DROP TABLE dictionary; --").save(.Dictionary)?
+        swap("sig", "Best\nA").save(.Snippets)?
+        let all = entries_of(.Dictionary)?
+        assert all.len() == 2 && all[1].term && !all[0].term && all[0].body == "'; DROP TABLE dictionary; --"
+        let e = all[1].clone()
+        e.phrase = "Calliper"
+        e.save(.Dictionary)?
+        remove_entry(.Dictionary, all[0].id)?
+        let left = entries_of(.Dictionary)?
+        assert left.len() == 1 && left[0].phrase == "Calliper" && left[0].created_ms == 7
+        assert entries_of(.Snippets)?[0].body == "Best\nA"
+    }
+}
+
+test "a table goes out and comes back, and only news count" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        term("Caliper").save(.Dictionary)?
+        swap("btw", "by the way").save(.Dictionary)?
+        let text = export_csv(.Dictionary)?
+        assert import_csv(.Dictionary, text, 9)? == Imported {}
+        let done = import_csv(.Dictionary, "phrase,replacement\nBTW,by the by\nomw,on my way\nOMW,on my way!\nNova\n???,x\n", 9)?
+        assert done == Imported { added: 2, changed: 1, skipped: 1 }
+        let r = Rules.load()?
+        assert r.apply("btw omw", .Other) == "By the by on my way!" && r.terms.len() == 2
+        assert import_csv(.Snippets, "sig,\"Best,\nA\"\nempty,\n", 9)? == Imported { added: 1, skipped: 1 }
+    }
+}
+
+test "the old vocabulary moves in once and loses nothing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        swap("nova", "Nova").save(.Dictionary)?
+        let old = [Term { text: "Nova", added_s: 1 }, Term { text: "Caliper", added_s: 2 }]
+        adopt_terms(old)?
+        let all = entries_of(.Dictionary)?
+        assert all.len() == 2 && all[0].phrase == "Caliper" && all[0].created_ms == 2000
+        remove_entry(.Dictionary, all[0].id)?
+        adopt_terms(old)?
+        assert entries_of(.Dictionary)?.len() == 1
+    }
+}

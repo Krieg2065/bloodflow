@@ -1,0 +1,97 @@
+/// Manual checks for the Windows input layers. Every typing check uses a window it makes itself.
+namespace tinydictate.win.input.probe
+
+const USAGE: str = """
+    probe mics                     list microphones
+    probe record SECONDS FILE.wav [NAME]  record the default or named microphone
+    probe sound SECONDS FILE.wav   record what the computer plays
+    probe hotkeys SECONDS [KEY]    print events; KEY is ctrlwin, rctrl, ralt, lalt, f9 or caps
+    probe type TEXT                type TEXT into a new window and read it back
+    probe held                     type while Right Ctrl is held down
+    probe combo                    Ctrl + Win with real key events; types nothing
+    probe lone                     lone Alt opens no menu, lone CapsLock toggles nothing
+    probe secure                   password-field detection in a window of its own
+    probe host KIND                show a plain, password or hung window for "ask"
+    probe ask                      is_secure for the focused field of another process
+    probe clipboard                copy inside a private window station
+    """
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    let command = args.get(0) ?? ""
+    provide { std.sys.Threads.Live, tinydictate.win.input.WinInput, WindowSys } {
+        try { run(command, args)? } catch {
+            tinydictate.platform.PlatformError { what, code } => { say("FAILED: could not $what (code $code)"); 1 }
+            Wrong { why } => { say("FAILED: $why"); 1 }
+            std.sys.IoError { path, .. } => { say("FAILED: file error on $path"); 1 }
+        }
+    }
+}
+
+pub struct Wrong { why: str }
+
+priv fn run(command: str, args: Vec<str>) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Fs, WindowSys, tinydictate.win.input.Kernel, tinydictate.win.input.HookSys,
+        tinydictate.win.input.FocusSys, tinydictate.win.input.SecureSys, tinydictate.win.input.ClipSys,
+        tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Typer,
+    }
+    fails { tinydictate.platform.PlatformError, Wrong, std.sys.IoError } {
+    match command {
+        "mics" => mics()?,
+        "record" => record(seconds(args), args.get(2) ?? "probe.wav", args.get(3) ?? "")?,
+        "sound" => record_sound(seconds(args), args.get(2) ?? "sound.wav")?,
+        "hotkeys" => hotkeys(seconds(args), talk_key(args.get(2) ?? "rctrl")?)?,
+        "type" => type_check(args.get(1) ?? "Hello from BloodFlow")?,
+        "held" => held_check()?,
+        "combo" => combo_check()?,
+        "lone" => lone_check()?,
+        "secure" => secure_check()?,
+        "ask" => ask(),
+        "host" => host_window(args.get(1) ?? "plain")?,
+        "clipboard" => clipboard_check()?,
+        _ => say(USAGE),
+    }
+    0
+}
+
+pub fn say(line: str) needs { std.sys.Stdio } {
+    // Nowhere is left to report that standard output is gone.
+    std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(line) }
+}
+
+priv fn seconds(args: Vec<str>) -> u64 { std.num.parse_u64(args.get(1) ?? "5") ?? 5 }
+
+priv fn talk_key(name: str) -> tinydictate.platform.TalkKey fails { Wrong } {
+    match name {
+        "rctrl" => .RightCtrl,
+        "ralt" => .RightAlt,
+        "lalt" => .LeftAlt,
+        "f9" => .F9,
+        "caps" => .CapsLock,
+        "ctrlwin" => .CtrlWin,
+        _ => fail Wrong { why: "unknown key $name" },
+    }
+}
+
+pub fn event_name(e: tinydictate.platform.KeyEvent) -> str {
+    match e { .Pressed => "Pressed", .Released => "Released", .Interrupted => "Interrupted", .UserInput => "UserInput" }
+}
+
+priv fn hotkeys(secs: u64, key: tinydictate.platform.TalkKey)
+    needs { std.sys.Stdio, tinydictate.win.input.Kernel, tinydictate.platform.Hotkey }
+    fails { tinydictate.platform.PlatformError } {
+    let start = tinydictate.win.input.Kernel.tick_ms()
+    tinydictate.platform.Hotkey.start(key)?
+    say("hooks installed in ${tinydictate.win.input.Kernel.tick_ms() - start} ms")
+    let begin = tinydictate.win.input.Kernel.tick_ms()
+    while tinydictate.win.input.Kernel.tick_ms() - begin < secs * 1000 {
+        while tinydictate.platform.Hotkey.poll() is .Some(e) {
+            say("${tinydictate.win.input.Kernel.tick_ms() - begin} ms ${event_name(e)}")
+        }
+        tinydictate.win.input.Kernel.sleep(10)
+    }
+    let stopping = tinydictate.win.input.Kernel.tick_ms()
+    tinydictate.platform.Hotkey.stop()
+    say("stopped and joined in ${tinydictate.win.input.Kernel.tick_ms() - stopping} ms")
+}

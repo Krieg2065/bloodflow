@@ -1,0 +1,120 @@
+/// The providers' request and answer formats.
+namespace tinydictate.ai
+
+const ANTHROPIC_VERSION: str = "2026-10-21"
+/// Anthropic asks for a limit. An answer cut off by it is refused, not used.
+const ANSWER_TOKENS: u64 = 16_000
+const ANSWER_BYTES: u64 = 2_097_152
+/// A model on this computer may first have to be loaded.
+const LOCAL_TIMEOUT_MS: u32 = 180_000
+const TIMEOUT_MS: u32 = 90_000
+
+@derive(std.Json)
+struct ChatMessage { role: str, content: str }
+
+@derive(std.Json)
+struct ChatBody { model: str, messages: Vec<ChatMessage>, stream: bool }
+
+@derive(std.Json)
+struct AnthropicBody { model: str, max_tokens: u64, system: str, messages: Vec<ChatMessage> }
+
+pub fn request(c: Config, key: str, system: str, text: str) -> tinydictate.platform.WebRequest {
+    let headers: Vec<tinydictate.platform.WebHeader> = [tinydictate.platform.WebHeader { name: "Content-Type", value: "application/json" }]
+    if !key.is_empty() { headers.push(tinydictate.platform.WebHeader { name: "Authorization", value: "Bearer $key" }) }
+    let path = match c.provider {
+        .Anthropic => "/v1/messages"
+        .Ollama => "/api/chat"
+        _ => "/chat/completions"
+    }
+    let user = ChatMessage { role: "user", content: text.clone() }
+    let body = if c.provider == .Anthropic {
+        headers.push(tinydictate.platform.WebHeader { name: "anthropic-version", value: ANTHROPIC_VERSION })
+        std.json.encode(AnthropicBody { model: c.model_name(), max_tokens: ANSWER_TOKENS, system: system.clone(), messages: [user] })
+    } else {
+        std.json.encode(ChatBody { model: c.model_name(), messages: [ChatMessage { role: "system", content: system.clone() }, user], stream: false })
+    }
+    tinydictate.platform.WebRequest {
+        url: "${c.base_url()}$path", headers, body,
+        timeout_ms: if c.stays_here() { LOCAL_TIMEOUT_MS } else { TIMEOUT_MS }, max_bytes: ANSWER_BYTES,
+    }
+}
+
+pub fn read_answer(c: Config, reply: tinydictate.platform.WebReply) -> str fails { AiError } {
+    if reply.problem != .None { fail AiError { why: no_answer(c, reply.problem) } }
+    let body = (try std.json.decode<std.json.Value>(reply.body)).ok() ?? std.json.Value.Null
+    if reply.status < 200 || reply.status > 299 { fail AiError { why: refused(c, reply.status, body) } }
+    let (text, ending) = match c.provider {
+        .Anthropic => (anthropic_text(body), text_at(body, "stop_reason"))
+        .Ollama => (text_at(child(body, "message"), "content"), text_at(body, "done_reason"))
+        _ => {
+            let choice = first(child(body, "choices"))
+            (text_at(child(choice, "message"), "content"), text_at(choice, "finish_reason"))
+        }
+    }
+    match ending {
+        "max_tokens" | "length" | "model_context_window_exceeded" => fail AiError { why: "The answer was too long and was cut off. Try a shorter text." }
+        "refusal" | "content_filter" => fail AiError { why: "${c.provider.title()} declined to work on this text." }
+        _ => {}
+    }
+    if std.text.trim(text).is_empty() { fail AiError { why: "${c.provider.title()} sent an empty or unknown answer." } }
+    text
+}
+
+priv fn no_answer(c: Config, problem: tinydictate.platform.WebProblem) -> str {
+    if c.provider == .Ollama && problem == .NoAnswer { return "Ollama is not running at ${c.host()}." }
+    "${c.provider.title()}: ${tinydictate.platform.web_problem_text(problem)}"
+}
+
+/// What an error status means. The provider's own words are used only where they say what to change.
+priv fn refused(c: Config, status: u32, body: std.json.Value) -> str {
+    let who = c.provider.title()
+    match status {
+        400 | 422 => {
+            let said = safe_words(text_at(child(body, "error"), "message"))
+            if said.is_empty() { "$who refused the request." } else { "$who refused the request: $said" }
+        }
+        401 => "$who does not accept the key. Check it in Settings."
+        402 => "$who asks you to check your billing or credit."
+        403 => "This key may not use this model."
+        404 => if c.provider == .Ollama { "Ollama does not have the model “${c.model_name()}”. Run: ollama pull ${c.model_name()}" } else { "$who does not know the model “${c.model_name()}”, or the address is wrong." }
+        413 => "The text is too long for $who."
+        429 => "$who is receiving too many requests, or your limit is used up. Try again later."
+        _ => if status >= 500 { "$who has a problem right now. Try again later." } else { "$who answered with error $status." }
+    }
+}
+
+/// At most 200 characters, without anything that could be a key.
+pub fn safe_words(message: str) -> str {
+    let kept: Vec<str> = []
+    let total: u64 = 0
+    for word in std.text.split_whitespace(message) {
+        total += word.len() + 1
+        if total > 200 { break }
+        if word.contains("sk-") || word.len() > 40 { kept.push("…") } else { kept.push(word.clone()) }
+    }
+    std.text.join(kept, " ")
+}
+
+/// An answer is a list of blocks; only the text ones count, not the model's thinking.
+priv fn anthropic_text(body: std.json.Value) -> str {
+    let out = ""
+    if child(body, "content") is .List { items } {
+        for i in 0..items.len() { if text_at(items[i], "type") == "text" { out.push(text_at(items[i], "text")) } }
+    }
+    out
+}
+
+priv fn child(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(found) { return found.to_owned() }
+    .Null
+}
+
+priv fn first(v: std.json.Value) -> std.json.Value {
+    if v is .List { items } { if items.len() > 0 { return items[0].clone() } }
+    .Null
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(found) { if found is .Str { value } { return value.clone() } }
+    ""
+}

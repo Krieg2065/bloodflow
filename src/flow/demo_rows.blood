@@ -1,0 +1,224 @@
+/// Made-up rows for the demo window, `--sample`, and states to open a page in, `--state NAME`.
+namespace tinydictate.flow.demo
+
+pub fn fill(now: i64) needs { sql.Db } fails { sql.Error } {
+    notes(now)?
+    dictations(now)?
+    meetings(now)?
+}
+
+priv fn notes(now: i64) needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<(str, str, i64)> = [
+        ("Ideas for the garden", "Raised beds along the south wall, and herbs near the kitchen door so that nobody has to walk far for them.\n\n- thyme, sage, rosemary\n- mint only in a pot, it takes over everything\n- two tomato plants, not eight like last year\n\nAsk Ana whether the old rain barrel is still free. If it is, it can stand under the gutter behind the shed.", 12),
+        ("", "Call the workshop about the bike before noon", 190),
+        ("Talk outline", "Start with the question, not with the answer.\nThree examples, one minute each.", 1500),
+        ("Книги", "Прочитать до конца месяца и вернуть в библиотеку", 4400),
+        ("Reading list", "", 30000),
+    ]
+    for (title, body, minutes) in rows {
+        let _ = tinydictate.flow.save_note(0, title, body, now - minutes * tinydictate.flow.MINUTE_MS)?
+    }
+}
+
+priv const SENTENCES: [(str, str); 7] = [
+    ("work", "Could you look at the release notes before the meeting? The garden project needs a short review as well."),
+    ("prompt", "Write a test for the parser, then explain why the parser fails on an empty line."),
+    ("email", "Thank you for the quick reply. Tuesday afternoon works for the review, I will bring the drawings."),
+    ("personal", "On my way, the train is late again."),
+    ("document", "The second chapter describes the garden in spring, and the review of the old drawings."),
+    ("work", "The release is ready. Please check the drawings once more."),
+    ("other", "Milk, bread, tomatoes and thyme for the garden."),
+]
+
+/// Three months with a holiday in the middle.
+priv fn dictations(now: i64) needs { sql.Db } fails { sql.Error } {
+    for day in 0i64..88 {
+        if day % 7 == 5 || (day > 30 && day < 39) || (day * 7) % 11 == 3 { continue }
+        for n in 0..1 + (day * 5) % 9 {
+            let (kind, text) = SENTENCES[((day + n) % 7).to_u64()]
+            let words = tinydictate.flow.word_count(text)
+            let at = now - day * tinydictate.flow.DAY_MS - n * 11 * tinydictate.flow.MINUTE_MS
+            let ms = words * (380 + (day * 13 + n * 29) % 90)
+            let _ = sql"INSERT INTO dictations(at_ms, text, heard, lang, audio_ms, words, app, app_kind) VALUES($at, $text, $text, 'en', $ms, $words, '', $kind)".exec()?
+        }
+    }
+}
+
+priv fn meetings(now: i64) needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<(str, i64, i64)> = [
+        ("Weekly planning", 1, 32), ("Garden project", 3, 55), ("Interview", 8, 41), ("Weekly planning", 15, 28), ("Design review", 16, 62),
+        ("Weekly planning", 22, 35), ("Budget", 23, 50), ("Workshop", 24, 95), ("Weekly planning", 44, 30), ("Weekly planning", 51, 33), ("Kick-off", 60, 47),
+    ]
+    let team = tinydictate.flow.add_folder("Garden team")?
+    let _ = tinydictate.flow.add_folder("Interviews")?
+    for (title, days, minutes) in rows {
+        let from = now - days * tinydictate.flow.DAY_MS
+        let to = from + minutes * tinydictate.flow.MINUTE_MS
+        let _ = sql"INSERT INTO meetings(title, started_ms, ended_ms, source) VALUES($title, $from, $to, ${tinydictate.flow.MEETING_RECORDED})".exec()?
+    }
+    tinydictate.flow.move_meeting(2, team)?
+    tinydictate.flow.save_meeting_notes(1, "Ask about the second water tank.\n\n- Plan on paper by Thursday")?
+    tinydictate.flow.save_summary(1, "The group agreed on where the raised beds go and what is still missing.\n\nDecisions\n- The beds go along the south wall.\n\nOpen tasks\n- Ana: ask for the price of the wood.")?
+    for i in 0i64..150 {
+        let (speaker, text) = TALK[(i % 6).to_u64()]
+        tinydictate.flow.add_line(1, 4_000 + i * 12_500, speaker, text)?
+    }
+}
+
+priv const TALK: [(str, str); 6] = [
+    ("me", "Good morning everybody. Shall we start with the plan for the south wall?"),
+    ("others", "Yes. I have the drawings here. The beds are eighty centimetres deep, and there is enough room to walk between them, even with a wheelbarrow."),
+    ("others", "What is missing is the price of the wood."),
+    ("me", "Who can ask about that?"),
+    ("others", "I can do it on Tuesday."),
+    ("me", "Good. Then we decide about the water next week."),
+]
+
+/// A calendar with two meetings today and more later.
+priv fn plans(s: tinydictate.flow.Flow) needs { sql.Db } fails { sql.Error } {
+    let now = s.now_ms
+    let hour = tinydictate.flow.HOUR_MS
+    let day = tinydictate.flow.DAY_MS
+    let late = s.zone.moment(s.zone.day(now), 82_800)
+    let rows: Vec<(str, i64, str)> = [
+        ("Weekly planning", late, "Video call"), ("Design review", late + 30 * tinydictate.flow.MINUTE_MS, ""),
+        ("Garden project", late + 11 * hour, "Shed behind the school"), ("Interview", late + day + 15 * hour, ""), ("Weekly planning", late + 7 * day, "Video call"),
+    ]
+    let a = tinydictate.flow.Agenda { partly: 1 }
+    for (title, start_ms, place) in rows {
+        a.events.push(tinydictate.flow.Event { uid: "", title: title.clone(), start_ms, end_ms: start_ms + hour / 2, place: place.clone(), link: "" })
+    }
+    tinydictate.flow.save_agenda(a, now - 9 * tinydictate.flow.MINUTE_MS)?
+}
+
+/// As if a recording had been running for a while.
+priv fn recording(mut s: tinydictate.flow.Flow, sound_problem: str) needs { sql.Db } fails { sql.Error } {
+    let from = s.now_ms - 754_000
+    let id = tinydictate.flow.begin_meeting("Garden project", from, tinydictate.flow.MEETING_RECORDED)?
+    for i in 0i64..5 {
+        let (speaker, text) = TALK[i.to_u64()]
+        tinydictate.flow.add_line(id, 700_000 + i * 9_000, speaker, text)?
+    }
+    s.status.meeting = .Some(tinydictate.flow.MeetingStatus {
+        id, started_ms: from, stopping: false, near_level: 0.7, far_level: 0.3, mic_problem: "", sound_problem: sound_problem.clone(), sound_doubt: "", percent: .None,
+    })
+}
+
+
+/// Brings the window into a state worth a picture.
+pub fn enter(mut s: tinydictate.flow.Flow, state: str) needs { sql.Db } {
+    let cmds = ui.Cmds.new<tinydictate.flow.Msg>()
+    match state {
+        "note" => {
+            s.on(.Scratchpad(.Open(1)), mut cmds)
+            s.on(.Scratchpad(.Body(tinydictate.flow.AreaInput { event: .Focus(true), scroll: 0.0 })), mut cmds)
+            s.on(.Scratchpad(.Body(tinydictate.flow.AreaInput { event: .Select { from: 16, to: 130 }, scroll: 0.0 })), mut cmds)
+        }
+        "deleted" => s.on(.Scratchpad(.Delete(2)), mut cmds),
+        "search" => {
+            s.on(.Scratchpad(.Search), mut cmds)
+            s.on(.Scratchpad(.Query("книг")), mut cmds)
+        }
+        "picked" => s.on(.Insights(.Choose(tinydictate.flow.Pick { chart: .Weeks, at: 8 })), mut cmds),
+        "plans" => {
+            let _ = try plans(s)
+            s.on(.Open(.Notetaker), mut cmds)
+        }
+        "folders" => {
+            s.on(.Notetaker(.Tab(.Folders)), mut cmds)
+            s.on(.Notetaker(.NameFolder("Neighbours")), mut cmds)
+        }
+        "folder" => {
+            s.on(.Notetaker(.Tab(.Folders)), mut cmds)
+            s.on(.Notetaker(.OpenFolder(1)), mut cmds)
+        }
+        "languages" => s.on(.Settings(.Languages(.ShowAll(true))), mut cmds),
+        "found" => {
+            s.on(.Settings(.Languages(.ShowAll(true))), mut cmds)
+            s.on(.Settings(.Languages(.Search("an"))), mut cmds)
+            s.on(.Settings(.Languages(.AskRemove("fr-de"))), mut cmds)
+        }
+        "doubt" => {
+            s.status.talk_key = "Right Ctrl"
+            s.status.talk_key_doubt = "MacBooks and small Apple keyboards have no right Ctrl key. If yours has none, choose another, such as Ctrl + Option."
+        }
+        "access" => { s.status.access = .Missing }
+        "allowed" => { s.status.access = .Given }
+        "spoken" => s.on(.Settings(.Pick(.Language)), mut cmds),
+        "meeting" => s.on(.Notetaker(.Open(1)), mut cmds),
+        "own" => {
+            s.on(.Notetaker(.Open(1)), mut cmds)
+            s.on(.Notetaker(.Moving), mut cmds)
+            s.on(.Notetaker(.Part(.Notes)), mut cmds)
+        }
+        "summary" => {
+            s.tools.ai = tinydictate.ai.Config { provider: .OpenRouter }
+            s.status.has_key = true
+            s.on(.Notetaker(.Open(1)), mut cmds)
+            s.on(.Notetaker(.Part(.Summary)), mut cmds)
+        }
+        "words" => s.on(.Notetaker(.Query("water next")), mut cmds),
+        "gone" => s.on(.Notetaker(.Delete(1)), mut cmds),
+        "live" => {
+            let _ = try recording(mut s, "")
+            if s.status.meeting is .Some(m) { s.on(.Notetaker(.Open(m.id)), mut cmds) }
+        }
+        "alone" => {
+            let _ = try recording(mut s, "BloodFlow needs permission to record the computer's sound.")
+            s.on(.Open(.Notetaker), mut cmds)
+        }
+        "styled" => s.on(.Style(.Choose(.Casual)), mut cmds),
+        "cleanup" => {
+            s.on(.Style(.Tab(.Cleanup)), mut cmds)
+            let _ = try tinydictate.flow.CleanModel { name: "Spokenly Cleanup 1", speech: "cleanup1", file: "a.gguf", own: 1, bytes: 396_706_368, license: "apache-2.0", fitness: "well", pace: 80 }.add(1)
+            let _ = try tinydictate.flow.CleanModel { name: "Qwen2.5-0.5B-Instruct-Q4_K_M", file: "b.gguf", own: 1, bytes: 491_400_032, license: "apache-2.0", fitness: "seldom", pace: 95 }.add(2)
+            s.on(.Clean(.Mode(.Local)), mut cmds)
+        }
+        "loading" => {
+            s.on(.Style(.Tab(.Cleanup)), mut cmds)
+            s.status.clean.busy = .Some(tinydictate.flow.CleanBusy { name: "Spokenly Cleanup 1", step: .Loading, bytes: 214_000_000, total: 639_442_784 })
+        }
+        "adding" => {
+            s.on(.Style(.Tab(.Cleanup)), mut cmds)
+            s.status.clean.memory = 17_179_869_184
+            s.on(.Clean(.Adding(true)), mut cmds)
+            s.on(.Clean(.Link("https://huggingface.co/acme/small-instruct-GGUF")), mut cmds)
+            s.clean.repo = .Some(tinydictate.clean.Repo { name: "acme/small-instruct-GGUF", revision: "", license: "apache-2.0", files: [
+                tinydictate.clean.HubFile { name: "small-instruct-Q4_K_M.gguf", bytes: 491_400_032, sha256: "" },
+                tinydictate.clean.HubFile { name: "small-instruct-Q8_0.gguf", bytes: 4_970_000_000, sha256: "" },
+                tinydictate.clean.HubFile { name: "small-instruct-F32.gguf", bytes: 16_700_000_000, sha256: "" },
+            ] })
+        }
+        "router" => {
+            s.on(.Style(.Tab(.Cleanup)), mut cmds)
+            s.on(.Clean(.Mode(.OpenRouter)), mut cmds)
+            s.status.clean.router_key = true
+            for (id, price) in [("acme/small-2", "$$0.10"), ("acme/small-2-fast", "$$0.25"), ("other/tiny-instruct", "free")] {
+                s.clean.router_models.push(tinydictate.clean.RouterModel { id: id.clone(), name: id.clone(), price: price.clone() })
+            }
+            s.clean.router_open = true
+        }
+        "tools" => {
+            s.on(.Transforms(.On(true)), mut cmds)
+            s.on(.Transforms(.AutoOn(true)), mut cmds)
+            s.change = .Some(tinydictate.flow.Change {
+                name: "Polish", before: "so um the the plan is ready and we could of send it on monday i think",
+                after: "The plan is ready, and I think we could have sent it on Monday.",
+            })
+        }
+        "provider" => {
+            s.on(.Settings(.Provider(.OpenAi)), mut cmds)
+            s.on(.Settings(.Base("http://far.example/v1")), mut cmds)
+            s.on(.Settings(.SaveAi), mut cmds)
+            s.on(.Settings(.Pick(.Provider)), mut cmds)
+        }
+        "mcp" => {
+            s.on(.Settings(.Mcp(true)), mut cmds)
+            s.on(.Settings(.Pick(.Mic)), mut cmds)
+            s.on(.Settings(.Ask(.DeleteAll)), mut cmds)
+        }
+        "licences" => s.on(.Help(.Licences), mut cmds),
+        "tool" => s.on(.Transforms(.Edit(1)), mut cmds),
+        _ => {}
+    }
+}

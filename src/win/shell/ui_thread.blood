@@ -1,0 +1,197 @@
+/// The UI thread. It owns every window of the shell, so a menu or dialog, which blocks the thread
+/// that shows it, never stops the main loop: hotkeys, audio and recognition carry on meanwhile.
+namespace tinydictate.win.shell
+
+priv const OWNER_CLASS: str = "BloodFlowShell"
+priv const PER_MONITOR_V2: i64 = -4
+
+priv const WM_QUERYENDSESSION: u32 = 0x11
+priv const WM_ENDSESSION: u32 = 0x16
+priv const WM_SETTINGCHANGE: u32 = 0x1A
+priv const WM_THEMECHANGED: u32 = 0x31A
+priv const WM_DISPLAYCHANGE: u32 = 0x7E
+priv const WM_DPICHANGED: u32 = 0x2E0
+priv const WM_CONTEXTMENU: u32 = 0x7B
+priv const WM_TIMER: u32 = 0x113
+pub const WM_LBUTTONUP: u32 = 0x202
+priv const NIN_SELECT: u32 = 0x400
+priv const NIN_KEYSELECT: u32 = 0x401
+
+/// Handed to the new thread; `owner` comes back in it before `ready` is signalled.
+pub struct Boot {
+    pub app: str
+    pub main_thread: u32
+    pub events: u64
+    pub ready: u64
+    /// Signalled by a second launch of the app.
+    pub second_launch: u64
+    pub owner: u64 = 0
+    pub error: u32 = 0
+}
+
+@c_fn("td_shell_owner_proc")
+pub fn owner_proc(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 {
+    provide { Os, std.Unsafe, DarkMenus } { owner_message(hwnd, msg, w, l) }
+}
+
+priv fn owner_message(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 needs { Os, DarkMenus } {
+    match msg {
+        UI_TRAY => tray_message(hwnd, w, l)
+        UI_SET_MENU => {
+            if std.hot.try_box_into_inner<Vec<tinydictate.platform.MenuItem>>(l.to_u64()) is .Some(items) { menu_items_changed(hwnd, items.clone()) }
+        }
+        UI_HUD => hud_changed(hwnd, hud_state_of(w), std.f32.from_bits(l.to_u32()))
+        UI_HUD_LABEL => hud_label_changed(hwnd, w)
+        UI_NOTIFY => {
+            if std.hot.try_box_into_inner<(str, str)>(l.to_u64()) is .Some((title, body)) { show_notification(hwnd, title, body) }
+        }
+        UI_DIALOG => dialog_wanted(hwnd, l)
+        UI_OPEN_MENU => open_menu(hwnd)
+        UI_CLOSE_MENU => { let _ = User.end_menu() }
+        UI_QUIET => { let _ = with_ui(hwnd) { mut u => u.quiet = true } }
+        UI_SETUP => {
+            follow_dark_menus()
+            show_tray(hwnd)
+        }
+        UI_STOP => stop_ui(hwnd)
+        WM_TIMER => timer(hwnd, w)
+        _ => return system_message(hwnd, msg, w, l)
+    }
+    0
+}
+
+/// What Windows itself tells the hidden owner window.
+priv fn system_message(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 needs { Os, DarkMenus } {
+    match msg {
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            follow_dark_menus()
+            show_tray(hwnd)
+        }
+        // Task Manager and the uninstaller ask politely first.
+        WM_CLOSE => tell_main(hwnd, EVENT_QUIT, 0)
+        WM_QUERYENDSESSION => return 1
+        WM_ENDSESSION => { if w != 0 { tell_main(hwnd, EVENT_QUIT, 0) } }
+        _ => {
+            let created = with_ui(hwnd) { mut u => u.taskbar_created } ?? 0
+            if created == 0 || msg != created { return User.default_window_proc(hwnd, msg, w, l) }
+            // Explorer restarted and lost every icon.
+            show_tray(hwnd)
+        }
+    }
+    0
+}
+
+priv fn hud_state_of(w: u64) -> tinydictate.platform.HudState {
+    if w == 1 { .Recording } else if w == 2 { .Finalizing } else if w == 3 { .Meeting } else { .Hidden }
+}
+
+/// A signed 16-bit coordinate from the low half of `v`.
+pub fn coordinate(v: u64) -> i32 { v.to_i16().to_i32() }
+
+/// Notification version 4: the event is in `l`, the position in `w`.
+priv fn tray_message(hwnd: u64, w: u64, l: i64) needs { User, Kernel } {
+    let event = (l & 0xFFFF).to_u32()
+    if event == WM_CONTEXTMENU || event == NIN_SELECT || event == NIN_KEYSELECT {
+        tray_clicked(hwnd, Pos { x: coordinate(w), y: coordinate(w >> 16) }, event == NIN_KEYSELECT)
+    }
+}
+
+priv fn timer(hwnd: u64, id: u64) needs { Os } {
+    match id {
+        TIMER_HUD => hud_frame(hwnd)
+        TIMER_MENU => open_menu(hwnd)
+        TIMER_TRAY => show_tray(hwnd)
+        _ => {}
+    }
+}
+
+/// A dialog cannot run inside the menu's own loop: closes the menu and tries again after it.
+priv fn dialog_wanted(hwnd: u64, call: i64) needs { Os, DarkMenus } {
+    let menu_open = with_ui(hwnd) { mut u => u.menu_open } ?? false
+    if menu_open {
+        let _ = User.end_menu()
+        let _ = User.post(hwnd, UI_DIALOG, 0, call)
+    } else {
+        run_dialog(hwnd, call.to_u64())
+    }
+}
+
+priv fn stop_ui(hwnd: u64) needs { Os } {
+    let _ = with_ui(hwnd) { mut u => u.stopping = true }
+    let _ = User.end_menu()
+    remove_tray(hwnd)
+    let hud = with_ui(hwnd) { mut u => u.hud.clone() }
+    if hud is .Some(hud) {
+        put_away(hwnd, hud)
+        let _ = User.destroy_window(hud.hwnd)
+    }
+    User.post_quit(0)
+}
+
+/// Creates the hidden owner window: top level, because message-only windows miss the broadcasts
+/// about Explorer, themes and sign-out.
+priv fn create_owner(app: str) -> u64 needs { User, Kernel } {
+    let instance = Kernel.module(0)
+    // The class keeps its name for the life of the process, so this memory is never freed.
+    let _ = User.register_class(WndClass { proc: User.owner_proc(), instance, class_name: wide_memory(wide(OWNER_CLASS)) })
+    User.create_window(0, wide(OWNER_CLASS), wide(app), WS_POPUP, 0, 0, 0, 0, 0, 0, instance, 0)
+}
+
+/// Turns on visual styles for this thread's windows. The manifest Blood writes does not ask for
+/// them, so this borrows the one inside shell32.dll that does.
+priv fn use_visual_styles() needs { Kernel } {
+    let folder: Vec<u16> = Vec.filled<u16>(260, 0)
+    let _ = Kernel.system_folder(mut folder, 260)
+    let source = wide_memory(wide("shell32.dll"))
+    let directory = wide_memory(folder)
+    // ASSEMBLY_DIRECTORY_VALID and RESOURCE_NAME_VALID; 124 is shell32's manifest.
+    let context = Kernel.create_context(ActivationContext { flags: 0xC, source, directory, resource: 124 })
+    let cookie: u64 = 0
+    if context != std.u64.MAX { let _ = Kernel.activate_context(context, mut cookie) }
+    let _ = Kernel.free(source)
+    let _ = Kernel.free(directory)
+}
+
+/// The thread's body: `boot` is a shared box holding a `Boot`.
+pub fn ui_thread(boot: u64) needs { Os } {
+    let start = std.hot.try_with_box<Boot, (str, u32, u64, u64, u64)>(boot) { b => (b.app.clone(), b.main_thread, b.events, b.ready, b.second_launch) }
+    let .Some((app, main_thread, events, ready, second_launch)) = start else { return }
+    let _ = User.thread_dpi_context(PER_MONITOR_V2)
+    use_visual_styles()
+    let owner = create_owner(app)
+    let error = if owner == 0 { Kernel.last_error() } else { 0 }
+    if owner != 0 {
+        let taskbar_created = User.register_message(wide("TaskbarCreated"))
+        let hud = Hud { hwnd: create_hud_window(Kernel.module(0)) }
+        attach_ui(owner, Ui { app: app.clone(), main_thread, events, taskbar_created, hud })
+        let _ = User.send(owner, UI_SETUP, 0, 0)
+    }
+    let _ = std.hot.try_with_box_mut<Boot, ()>(boot) { mut b =>
+        b.owner = owner
+        b.error = error
+    }
+    let _ = Kernel.set_event(ready)
+    if owner == 0 { return }
+    pump(owner, app, second_launch)
+    detach_ui(owner)
+    let _ = User.destroy_window(owner)
+}
+
+priv fn is_hud(owner: u64, hwnd: u64) -> bool needs { User } { with_ui(owner) { mut u => u.hud.hwnd == hwnd } ?? false }
+
+/// Sleeps until a message or a second launch comes; ends on WM_QUIT.
+priv fn pump(owner: u64, app: str, second_launch: u64) needs { Os } {
+    let m = Msg.new()
+    loop {
+        while User.peek(mut m, 0, 0, 0, PM_REMOVE) != 0 {
+            if m.message == WM_QUIT { return }
+            // Only a meeting's indicator gets clicks, see `take_clicks`.
+            if m.message == WM_LBUTTONUP && is_hud(owner, m.hwnd) { tell_main(owner, EVENT_REOPEN, 0) }
+            let _ = User.translate(m)
+            let _ = User.dispatch(m)
+        }
+        if User.wait_messages(1, [second_launch], INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == 0 {
+            tell_main(owner, EVENT_REOPEN, 0)
+        }
+    }
+}

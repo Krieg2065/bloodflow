@@ -1,0 +1,94 @@
+namespace tinydictate.win.input.probe
+
+const RATE: u64 = 16000
+
+fn mics() needs { std.sys.Stdio, tinydictate.platform.Mic } fails { tinydictate.platform.PlatformError } {
+    let found = tinydictate.platform.Mic.devices()?
+    say("${found.len()} microphone(s)")
+    for d in found { say("- ${d.name}\n  ${d.id}") }
+}
+
+/// `device` is part of a microphone's name; "" records the default one.
+fn record(secs: u64, path: str, device: str)
+    needs { std.sys.Stdio, std.sys.Fs, tinydictate.win.input.Kernel, tinydictate.platform.Mic }
+    fails { tinydictate.platform.PlatformError, std.sys.IoError, Wrong } {
+    let id = find_mic(device)?
+    let opening = tinydictate.win.input.Kernel.tick_ms()
+    tinydictate.platform.Mic.open(id)?
+    let begin = tinydictate.win.input.Kernel.tick_ms()
+    say("opened in ${begin - opening} ms")
+    let samples: Vec<f32> = []
+    let first_ms: u64 = 0
+    while tinydictate.win.input.Kernel.tick_ms() - begin < secs * 1000 {
+        let _ = tinydictate.platform.Mic.read(mut samples)?
+        if first_ms == 0 && samples.len() > 0 { first_ms = tinydictate.win.input.Kernel.tick_ms() - begin }
+        tinydictate.win.input.Kernel.sleep(30)
+    }
+    let open_ms = tinydictate.win.input.Kernel.tick_ms() - begin
+    let before = samples.len()
+    tinydictate.platform.Mic.close()
+    let closed_ms = tinydictate.win.input.Kernel.tick_ms() - begin - open_ms
+    let tail = tinydictate.platform.Mic.read(mut samples)?
+    say("open for $open_ms ms, first audio after $first_ms ms, closed in $closed_ms ms")
+    say("${samples.len()} samples = ${samples.len() * 1000 / RATE} ms ($before while open, $tail after close)")
+    say("peak ${peak(samples)}, RMS ${rms(samples)}")
+    std.sys.Fs.write(path, wav(samples))?
+    say("wrote $path")
+}
+
+/// What the computer plays, collected as the app does it.
+fn record_sound(secs: u64, path: str)
+    needs { std.sys.Stdio, std.sys.Fs, tinydictate.win.input.Kernel, tinydictate.platform.SystemAudio }
+    fails { tinydictate.platform.PlatformError, std.sys.IoError } {
+    tinydictate.platform.SystemAudio.open()?
+    let begin = tinydictate.win.input.Kernel.tick_ms()
+    let samples: Vec<f32> = []
+    while tinydictate.win.input.Kernel.tick_ms() - begin < secs * 1000 {
+        let _ = tinydictate.platform.SystemAudio.read(mut samples)?
+        tinydictate.win.input.Kernel.sleep(30)
+    }
+    tinydictate.platform.SystemAudio.close()
+    say("${samples.len() * 1000 / RATE} ms of sound, peak ${peak(samples)}, RMS ${rms(samples)}")
+    std.sys.Fs.write(path, wav(samples))?
+}
+
+priv fn find_mic(part: str) -> str needs { tinydictate.platform.Mic } fails { tinydictate.platform.PlatformError, Wrong } {
+    if part == "" { return "" }
+    for d in tinydictate.platform.Mic.devices()? {
+        if d.name.contains(part) { return d.id.clone() }
+    }
+    fail Wrong { why: "no microphone is called $part" }
+}
+
+pub fn peak(xs: [f32]) -> f32 {
+    let top: f32 = 0.0
+    for x in xs { top = std.f32.max(top, std.f32.abs(x)) }
+    top
+}
+
+pub fn rms(xs: [f32]) -> f32 {
+    if xs.len() == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for x in xs { sum += x.to_f64() * x.to_f64() }
+    std.f64.sqrt(sum / xs.len().to_f64()).to_f32()
+}
+
+/// 16-bit mono WAV at 16 kHz.
+pub fn wav(xs: [f32]) -> Vec<u8> {
+    let bytes = (xs.len() * 2).to_u32()
+    let out = std.bytes.Bytes.with_capacity(44 + xs.len() * 2)
+    out.push_str("RIFF")
+    out.push_u32_le(36 + bytes)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(RATE.to_u32())
+    out.push_u32_le(RATE.to_u32() * 2)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(bytes)
+    for x in xs { out.push_u16_le((std.f32.clamp(x, -1.0, 1.0) * 32767.0).to_i16().to_u16()) }
+    std.bytes.Bytes.into_vec(move out)
+}

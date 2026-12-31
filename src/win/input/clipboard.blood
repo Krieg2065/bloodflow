@@ -1,0 +1,69 @@
+/// Puts text on the clipboard.
+namespace tinydictate.win.input
+
+pub shareable extern service ClipSys {
+    fn open(owner: u64) -> i32 = "OpenClipboard"
+    fn empty() -> i32 = "EmptyClipboard"
+    fn set(format: u32, mem: u64) -> u64 = "SetClipboardData"
+    fn close() -> i32 = "CloseClipboard"
+    fn alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
+    fn lock(mem: u64) -> u64 = "GlobalLock"
+    fn unlock(mem: u64) -> i32 = "GlobalUnlock"
+    fn free(mem: u64) -> u64 = "GlobalFree"
+    fn put_text(to: Option<Addr>, @ptr from: [u16], bytes: u64) = "RtlMoveMemory"
+    fn create_window(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, module: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
+}
+
+const CF_UNICODETEXT: u32 = 13
+const GMEM_MOVEABLE: u32 = 2
+/// Parent of windows that never show and receive no broadcasts (`HWND_MESSAGE`).
+const HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFD
+/// Clipboard managers hold the clipboard for a few milliseconds after each change.
+const OPEN_TRIES: u32 = 10
+const OPEN_RETRY_MS: u32 = 10
+
+pub fn copy_text(s: str) needs { ClipSys, Kernel } fails { tinydictate.platform.PlatformError } {
+    // An owner window, because a clipboard emptied without one may refuse new data.
+    let owner = ClipSys.create_window(0, wide("STATIC"), wide(""), 0, 0, 0, 0, 0, HWND_MESSAGE, 0, 0, 0)
+    if owner == 0 { fail win_error("prepare the clipboard") }
+    defer { let _ = ClipSys.destroy_window(owner) }
+    let mem = text_memory(s)?
+    if !open_clipboard(owner) {
+        let e = win_error("open the clipboard; another app is using it")
+        let _ = ClipSys.free(mem)
+        fail e
+    }
+    defer { let _ = ClipSys.close() }
+    if ClipSys.empty() == 0 || ClipSys.set(CF_UNICODETEXT, mem) == 0 {
+        let e = win_error("copy to the clipboard")
+        // Still ours, since Windows did not take it.
+        let _ = ClipSys.free(mem)
+        fail e
+    }
+}
+
+priv fn open_clipboard(owner: u64) -> bool needs { ClipSys, Kernel } {
+    for i in 0..OPEN_TRIES {
+        if ClipSys.open(owner) != 0 { return true }
+        if i + 1 < OPEN_TRIES { Kernel.sleep(OPEN_RETRY_MS) }
+    }
+    false
+}
+
+/// The text as NUL-terminated UTF-16 in the kind of memory the clipboard takes over.
+priv fn text_memory(s: str) -> u64 needs { ClipSys, Kernel } fails { tinydictate.platform.PlatformError } {
+    let units = wide(s)
+    let bytes = units.len() * 2
+    let mem = ClipSys.alloc(GMEM_MOVEABLE, bytes)
+    if mem == 0 { fail win_error("reserve clipboard memory") }
+    let at = ClipSys.lock(mem)
+    if at == 0 {
+        let e = win_error("reserve clipboard memory")
+        let _ = ClipSys.free(mem)
+        fail e
+    }
+    ClipSys.put_text(addr(at), units, bytes)
+    let _ = ClipSys.unlock(mem)
+    mem
+}

@@ -1,0 +1,45 @@
+namespace tinydictate.core
+
+test "log lines hold counts and codes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        assert write_log("logs", .Started)
+        assert write_log("logs", .DictationFinished { generation: 2, audio_ms: 900, characters: 12, decode_ms: 80 })
+        assert write_log("logs", .EngineError { reason: "bad\nfile" })
+        assert write_log("logs", .SystemError { area: .Microphone, code: -5 })
+        assert write_log("logs", .VocabularyLoaded { status: .Missing, terms: 0 })
+        assert write_log("logs", .DictationStopped { generation: 3, reason: .FocusChanged })
+        let lines = std.sys.Fs.read_text("logs/BloodFlow.log")?.trim().lines()
+        assert lines.len() == 6
+        assert lines[0].starts_with("1970-01-01T00:00:00") && lines[0].ends_with(" started")
+        assert lines[1].ends_with("dictation 2 finished audioMs=900 characters=12 decodeMs=80")
+        assert lines[2].ends_with("engine error: bad file")
+        assert lines[3] == "1970-01-01T00:00:00Z system error area=Microphone code=-5"
+        assert lines[4].ends_with("vocabulary Missing terms=0") && lines[5].ends_with("dictation 3 stopped FocusChanged")
+    }
+}
+
+test "the log stays under its cap on the real disk" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("td")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let full = std.path.join(tmp.path(), "BloodFlow.log")
+        let filler: Vec<u8> = Vec.filled(MAX_LOG_BYTES - 5, 'x')
+        for _ in 0..2 {
+            std.sys.Fs.write(full, filler)?
+            assert write_log(tmp.path(), .Started) && write_log(tmp.path(), .Started)
+            assert std.sys.Fs.stat(full)?.len < 200
+            assert std.sys.Fs.stat(std.path.join(tmp.path(), "BloodFlow.old.log"))?.len == MAX_LOG_BYTES - 5
+        }
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
+    }
+}
+
+test "a meeting is logged by how loud it was and how many lines it has" {
+    assert log_line(.MeetingRecorded { audio_ms: 104_000, mic_peak: 3, sound_peak: 0, lines: 0 }) == "meeting recorded audioMs=104000 micPeak=3 soundPeak=0 lines=0"
+}
+
+test "engine messages are cut on a character boundary" {
+    let long = "a"
+    for _ in 0..200 { long.push("é") }
+    assert one_line(long).len() == 299
+}

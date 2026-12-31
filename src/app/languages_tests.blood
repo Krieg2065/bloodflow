@@ -1,0 +1,69 @@
+/// Languages through the app: asked for, fetched, ticked, used and removed. The packs are small stand-ins.
+namespace tinydictate.app
+
+priv fn stand_in(packed: [u8], raw: u64) -> Vec<tinydictate.lang.Pack> {
+    [tinydictate.lang.Pack { name: "fr-de", gz_bytes: packed.len(), raw_bytes: raw, sha256: tinydictate.lang.sum_text(packed) }]
+}
+
+test "a language is fetched, ticked and used; one the engine cannot open goes again" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let u = tinydictate.lang.Unpacker.open()
+        defer tinydictate.lang.Unpacker.close(move u)
+        let a = App.load(dir.path())
+        assert reach(mut a, mut r, Phase.Idle)
+        let (raw, packed) = tinydictate.lang.sample()
+        a.library = tinydictate.lang.Library.open(std.path.join(dir.path(), "languages"), stand_in(packed, raw.len()))
+        a.fetch_language("de")
+        a.tend_languages(r, u)
+        std.sys.Fs.write(tinydictate.lang.FakeNet.look().path, packed.clone())?
+        tinydictate.lang.net_ends(.None)
+        for _ in 0..TURNS {
+            a.tend_languages(r, u)
+            if a.library.stock.has("fr-de") { break }
+            let until = std.perf.now_ns() + 1_000_000
+            while std.perf.now_ns() < until {}
+        }
+        // Only what was asked for is ticked, not its companion; the second language starts the listening.
+        assert a.settings.languages == ["en", "de"] && a.settings.detect && a.settings.language == "en"
+        assert Fake.peek().notes[0] == "Language installed"
+        assert App.load(dir.path()).settings.languages == ["en", "de"]
+        let d = a.speech(true, tinydictate.asr.Hints {})
+        assert d.among.len() == 2 && d.lang == "en" && d.pack == ""
+        a.settings.speak("de")
+        assert a.speech(true, tinydictate.asr.Hints {}).pack.ends_with("fr-de.tzf") && a.speech(true, tinydictate.asr.Hints {}).among.len() == 0
+        // While dictating nothing is taken away.
+        a.current.generation = 1
+        assert a.remove_pack("fr-de") != "" && a.library.stock.has("fr-de")
+        a.current.generation = 0
+        // The stand-in is no speech model: the engine says so when it is made ready.
+        for _ in 0..TURNS {
+            a.tend_languages(r, u)
+            turn(mut a, mut r)
+            if !a.library.stock.has("fr-de") { break }
+        }
+        assert !a.library.stock.has("fr-de") && a.settings.language == "en" && a.settings.languages == ["en"]
+        assert Fake.peek().notes[1] == "A language could not be opened" && a.phase == Phase.Idle
+    }
+}
+
+test "the language heard replaces what was typed, shows on the indicator and is remembered" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = App.load(dir.path())
+        a.phase = Phase.Recording
+        a.current.target = .Some(tinydictate.platform.Typer.focus())
+        a.current.revision = a.revision
+        a.current.generation = 1
+        a.on_update(tinydictate.core.Event { generation: 1, update: .Text("So what") })
+        assert Fake.peek().document == "So what"
+        a.on_update(tinydictate.core.Event { generation: 1, update: .Speaks("uk") })
+        a.on_update(tinydictate.core.Event { generation: 1, update: .Text("Ось так") })
+        assert Fake.peek().document == "Ось так" && Fake.peek().label == "UK"
+        assert App.load(dir.path()).settings.language == "uk"
+    }
+}

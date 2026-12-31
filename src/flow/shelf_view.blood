@@ -1,0 +1,173 @@
+/// Drawing a shelf: tabs, search, rows, and the add and edit dialog.
+namespace tinydictate.flow
+
+pub fn shelf_actions(mut v: ui.View<Msg>, p: Palette, b: Shelf, wrap: fn(move ShelfMsg) -> Msg) {
+    if b.entries.len() > 0 { button(mut v, p, "export", "Export", .Outline, wrap(.Export)) }
+    button(mut v, p, "import", "Import", .Outline, wrap(.Import))
+    button(mut v, p, "new", "Add new", .Filled, wrap(.New { term: b.tab != .Replacements }))
+}
+
+/// An example under the banner's text.
+pub fn example(mut v: ui.View<Msg>, key: str, text: str) {
+    let white = ui.Color.from_rgb(0xFFF8F2, 1.0)
+    let st = v.style(ui.Style { bg: .Some(white.with_alpha(0.14)), radius: 8.0, pad: ui.Insets.xy(10.0, 6.0) })
+    v.row(key, ui.Box { w: .Hug, style: st }) { mut v => say(mut v, "text", text, 13.0, FACE_MEDIUM, white) }
+}
+
+pub fn draw_shelf(b: Shelf, mut v: ui.View<Msg>, p: Palette, wrap: fn(move ShelfMsg) -> Msg) {
+    v.row("tools", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        if b.book == .Dictionary {
+            tab(mut v, p, "all", "All", b.tab == .All, wrap(.Tab(.All)))
+            tab(mut v, p, "terms", "Terms", b.tab == .Terms, wrap(.Tab(.Terms)))
+            tab(mut v, p, "replacements", "Replacements", b.tab == .Replacements, wrap(.Tab(.Replacements)))
+        }
+        v.space()
+        v.row("search", ui.Box { w: .Fixed(210.0), align: .Center, gap: 6.0, style: input_box(mut v, p) }) { mut v =>
+            icon(mut v, "icon", ICON_SEARCH, 15.0, p.faint)
+            bare_input(mut v, p, "Search", b.query) { move text => wrap(.Search(move text)) }
+        }
+        let order = v.style(ui.Style { radius: 8.0, hover_bg: .Some(p.quiet), pad: ui.Insets.xy(8.0, 0.0) })
+        v.row("sort", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, gap: 5.0, style: order }) { mut v =>
+            v.on_click(wrap(.Sort))
+            icon(mut v, "icon", ICON_SORT, 15.0, p.soft)
+            say(mut v, "label", if b.sort == .Newest { "Newest" } else { "A to Z" }, 13.0, FACE_MEDIUM, p.soft)
+        }
+        icon_button(mut v, p, "refresh", ICON_REFRESH, "Read the list again", wrap(.Refresh))
+    }
+    if b.shown.len() == 0 { nothing_here(b, mut v, p); return }
+    card(mut v, p, "rows", 0.0, 0.0) { mut v =>
+        let n = std.num.min(b.shown.len(), b.limit)
+        for i in 0..n {
+            if i > 0 { rule(mut v, p, "rule-$i") }
+            entry_row(b, b.entries[b.shown[i]], mut v, p, wrap)
+        }
+    }
+    if b.shown.len() > b.limit {
+        v.row("more", ui.Box { justify: .Center }) { mut v =>
+            button(mut v, p, "more", "Show more (${b.shown.len() - b.limit} left)", .Quiet, wrap(.More))
+        }
+    }
+}
+
+priv fn nothing_here(b: Shelf, mut v: ui.View<Msg>, p: Palette) {
+    let glyph = if b.book == .Dictionary { ICON_DICTIONARY } else { ICON_SNIPPETS }
+    if b.query.trim() != "" { empty(mut v, p, ICON_SEARCH, "Nothing found", "No entry contains “${b.query.trim()}”."); return }
+    match (b.book, b.tab) {
+        (.Snippets, _) => empty(mut v, p, glyph, "No snippets yet", "Add a phrase and the text it should become."),
+        (_, .Terms) => empty(mut v, p, glyph, "No terms yet", "Add names and words that are often heard wrong."),
+        (_, .Replacements) => empty(mut v, p, glyph, "No replacements yet", "Add what you say and what should be typed instead."),
+        _ => empty(mut v, p, glyph, "Your dictionary is empty", "Add names, words and replacements, or import a CSV file."),
+    }
+}
+
+priv fn tab(mut v: ui.View<Msg>, p: Palette, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 8.0, bg: if on { .Some(p.quiet) } else { .None }, hover_bg: .Some(p.quiet), pad: ui.Insets.xy(12.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        say(mut v, "label", label, 13.0, FACE_MEDIUM, if on { p.text } else { p.soft })
+    }
+}
+
+/// The first lines of a long text.
+priv fn beginning(text: str) -> str {
+    let end: u64 = 0
+    let lines: u64 = 0
+    let count: u64 = 0
+    while end < text.len() && count < 240 {
+        let c = std.text.scalar_at(text, end)
+        if c == '\n' { lines += 1; if lines == 3 { break } }
+        count += 1
+        end = std.text.next_grapheme(text, end)
+    }
+    if end < text.len() { "${text[..end].trim()} …" } else { text.clone() }
+}
+
+priv fn entry_row(b: Shelf, e: Entry, mut v: ui.View<Msg>, p: Palette, wrap: fn(move ShelfMsg) -> Msg) {
+    v.row("entry-${e.id}", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(18.0, 9.0), min_h: 50.0 }) { mut v =>
+        let strong = v.style(ui.Style { font: font(14.0, FACE_MEDIUM), color: .Some(p.text) })
+        if e.term { v.text_box("phrase", e.phrase, .Fill, .Hug, strong) } else {
+            v.text_box("phrase", e.phrase, .Fixed(190.0), .Hug, strong)
+            icon(mut v, "arrow", ICON_RIGHT, 14.0, p.faint)
+            let soft = v.style(ui.Style { font: font(14.0, FACE_TEXT), color: .Some(p.soft) })
+            v.text_box("body", beginning(e.body), .Fill, .Hug, soft)
+        }
+        if b.asking == e.id {
+            confirm_delete(mut v, p, wrap(.Remove(e.id)), wrap(.Ask(0)))
+        } else {
+            icon_button(mut v, p, "edit", ICON_EDIT, "Edit", wrap(.Edit(e.id)))
+            icon_button(mut v, p, "delete", ICON_DELETE, "Delete", wrap(.Ask(e.id)))
+        }
+    }
+}
+
+/// Takes the place of a row's buttons once Delete was pressed.
+pub fn confirm_delete(mut v: ui.View<Msg>, p: Palette, move yes: Msg, move no: Msg) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 6.0), radius: 8.0, bg: .Some(p.danger), color: .Some(p.on_accent), font: ui.Font.aligned(13.0, FACE_MEDIUM, .Center),
+    })
+    v.button_styled("yes", "Delete", st, move yes)
+    let keep = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 6.0), radius: 8.0, bg: .Some(p.quiet), color: .Some(p.text), font: ui.Font.aligned(13.0, FACE_MEDIUM, .Center),
+    })
+    v.button_styled("no", "Keep", keep, move no)
+}
+
+priv fn label(mut v: ui.View<Msg>, p: Palette, key: str, text: str) { say(mut v, key, text, 13.0, FACE_MEDIUM, p.soft) }
+
+pub fn draw_shelf_dialog(b: Shelf, mut v: ui.View<Msg>, p: Palette, wrap: fn(move ShelfMsg) -> Msg, close: fn() -> Msg) {
+    let .Some(f) = b.form else { return }
+    let title = match (b.book, f.id == 0) {
+        (.Dictionary, true) => "Add to dictionary",
+        (.Dictionary, false) => "Edit entry",
+        (.Snippets, true) => "New snippet",
+        (.Snippets, false) => "Edit snippet",
+    }
+    dialog(mut v, p, title, close) { mut v =>
+        if b.book == .Dictionary {
+            v.row("kind", ui.Box { gap: 6.0 }) { mut v =>
+                tab(mut v, p, "term", "Term", f.term, wrap(.FormTerm(true)))
+                tab(mut v, p, "replacement", "Replacement", !f.term, wrap(.FormTerm(false)))
+            }
+        }
+        label(mut v, p, "phrase-label", if f.term { "Word or name, spelled as you want it" } else { "When you say" })
+        input(mut v, p, "phrase", if b.book == .Snippets { "my address" } else if f.term { "Caliper" } else { "btw" }, f.phrase, wrap(.Save)) { move t => wrap(.FormPhrase(move t)) }
+        if !f.term {
+            label(mut v, p, "body-label", if b.book == .Snippets { "Type this text" } else { "Type this instead" })
+            if b.book == .Snippets {
+                let st = v.style(ui.Style { bg: .Some(p.sheet), radius: 9.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(12.0, 8.0) })
+                v.scroll("lines", ui.Box { h: .Fixed(196.0), style: st }) { mut v => draw_lines(f.lines, mut v, p, snippet_line) }
+            } else {
+                input(mut v, p, "body", "by the way", f.body, wrap(.Save)) { move t => wrap(.FormBody(move t)) }
+            }
+        }
+        if f.problem != "" { say(mut v, "problem", f.problem, 13.0, FACE_MEDIUM, p.danger) }
+        v.row("actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            button(mut v, p, "cancel", "Cancel", .Quiet, wrap(.Close))
+            button(mut v, p, "save", if f.id == 0 { "Add" } else { "Save" }, .Filled, wrap(.Save))
+        }
+        v.key(.Enter, ui.Mods { cmd: true }, wrap(.Save))
+    }
+}
+
+/// Call after every turn of the window. Returns whether to draw again.
+pub fn Flow.follow_caret(mut s: Flow, scene: ui.Scene<Msg>) -> bool {
+    if s.snippets.shelf.form is .None { return false }
+    let .Some(f) = std.mem.replace(mut s.snippets.shelf.form, .None) else { return false }
+    let moved = f.lines.follow(scene, dialog_id(["lines"]))
+    s.snippets.shelf.form = .Some(move f)
+    moved
+}
+
+/// Does for the window what the shelf asked for.
+pub fn Flow.shelf_news(mut s: Flow, move news: ShelfNews, mut cmds: ui.Cmds<Msg>) needs { sql.Db } fails { sql.Error } {
+    match move news {
+        .Nothing => {}
+        .Say(text) => s.say(text, mut cmds)
+        .Focus(key) => cmds.focus(if key == "phrase" { dialog_id(["phrase", "field"]) } else { dialog_id(["lines", key]) })
+        .Changed(text) => {
+            s.reload_rules()?
+            s.say(text, mut cmds)
+        }
+        .Ask(request) => s.requests.push(move request)
+    }
+}

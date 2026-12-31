@@ -1,0 +1,100 @@
+/// The Insights numbers, from made-up rows.
+namespace tinydictate.flow
+
+/// Wednesday 7 January 2026, noon in UTC.
+const NOON: i64 = 1_767_787_200_000
+
+priv fn spoke(days_ago: i64, text: str, ms: u64, kind: AppKind) needs { sql.Db } fails { sql.Error } {
+    save_dictation(Finished { at_ms: NOON - days_ago * DAY_MS, text: text.clone(), heard: text.clone(), lang: "en", audio_ms: ms, kind })?
+}
+
+priv fn met(days_ago: i64, minutes: i64, source: str) needs { sql.Db } fails { sql.Error } {
+    let from = NOON - days_ago * DAY_MS
+    let to = from + minutes * MINUTE_MS
+    let _ = sql"INSERT INTO meetings(title, started_ms, ended_ms, source) VALUES('', $from, $to, $source)".exec()?
+}
+
+test "an empty database gives an empty page, not zeros dressed up as results" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Insights.load(NOON, Zone {})?
+        assert s.is_empty()
+        assert s.speed() is .None
+        assert s.streak == 0 && s.longest == 0
+        assert s.days.len() == 13 * 7 + 3
+        assert weekday_of(s.days[0].day) == 0
+        assert s.weeks.len() == 12
+    }
+}
+
+test "streaks, words and speed come from the rows" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        for d in [1i64, 2, 10, 11, 12, 13] { spoke(d, "one two three four", 1500, .Work)? }
+        spoke(200, "one two", 100, .Email)?
+        let s = Insights.load(NOON, Zone {})?
+        assert s.streak == 2
+        assert s.longest == 4
+        assert s.words == 26
+        assert s.words_week == 8
+        assert s.speed() is .None
+        assert s.kinds == [KindCount { kind: "work", words: 24 }, KindCount { kind: "email", words: 2 }]
+        spoke(0, "now", 60_000, .Work)?
+        let t = Insights.load(NOON, Zone {})?
+        assert t.streak == 3
+        // 25 words in 69 seconds
+        assert t.speed() == .Some(22)
+        assert t.days[t.days.len() - 1] == DayCount { day: t.days[t.days.len() - 1].day, words: 1, dictations: 1 }
+    }
+}
+
+test "a streak is over after a whole silent day, and days follow the local clock" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        spoke(2, "one two", 500, .Other)?
+        assert Insights.load(NOON, Zone {})?.streak == 0
+        // Thirteen hours east it is already the next day.
+        let east = Zone { shifts: [Shift { from_ms: 0, offset_s: 13 * 3600 }] }
+        assert Insights.load(NOON - 13 * HOUR_MS, east)?.streak == 1
+    }
+}
+
+test "only recorded meetings count, by the week they began in" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        met(0, 30, MEETING_RECORDED)?
+        met(2, 45, MEETING_RECORDED)?
+        met(3, 60, MEETING_RECORDED)?
+        met(300, 10, MEETING_RECORDED)?
+        met(1, 90, MEETING_IMPORTED)?
+        let s = Insights.load(NOON, Zone {})?
+        assert s.meetings == 4
+        assert s.meeting_ms == 145 * MINUTE_MS
+        assert s.weeks[11].meetings == 2 && s.weeks[11].ms == 75 * MINUTE_MS
+        assert s.weeks[10].meetings == 1
+    }
+}
+
+test "the most used words leave out little words, numbers and words said once" {
+    let top = top_words(["The garden, the garden and the GARDEN's shed", "Don't forget: garden shed 100 100", "Сад и сад, это сад", "Once"])
+    assert top == [WordUse { word: "garden", uses: 3 }, WordUse { word: "сад", uses: 3 }, WordUse { word: "shed", uses: 2 }]
+}
+
+test "the pointer on a day shows that day's words" {
+    let s = Flow { page: .Insights }
+    s.insights.numbers.days = [DayCount { day: 20_454 }, DayCount { day: 20_455, words: 321, dictations: 4 }]
+    let w = ui.Scene.open<Msg>(256, 420.0, 400.0)
+    let shell = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, show_streak)
+    assert !drawn(w, "321 words in 4 dictations")
+    let cell = ui.Id.root().child("streak").child("calendar").child("row").index(1).child("day").index(1)
+    let .Some(r) = w.rect_of(cell) else { assert false; return }
+    w.input_with(mut s, ui.Input.Move { x: r.x + 4.0, y: r.y + 4.0 }, show_streak, { mut _s, move _m, move cmds => cmds })
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, show_streak)
+    assert w.hovered() == cell
+    assert drawn(w, "321 words in 4 dictations")
+}
+
+priv fn show_streak(s: Flow, mut v: ui.View<Msg>) { streak_card(s, mut v, Palette.of(false), 420.0) }
+
+priv fn drawn(w: ui.Scene<Msg>, text: str) -> bool {
+    let wanted = std.bytes.of_str(text)
+    std.bytes.rfind(w.slab.v.decl.bytes.view_of(), wanted.view_of()) is .Some(_)
+}

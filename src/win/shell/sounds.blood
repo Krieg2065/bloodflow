@@ -1,0 +1,68 @@
+/// The dictation cues. `PlaySound` plays them from memory on a thread of its own.
+namespace tinydictate.win.shell
+
+/// ASYNC, NODEFAULT, MEMORY.
+priv const SND_FLAGS: u32 = 0x7
+/// Where 16-bit samples start in the four files: a plain 44-byte header.
+priv const WAV_HEADER: u64 = 44
+/// The Mac app's cue volume, 70%.
+priv const VOLUME_NUM: i32 = 7
+priv const VOLUME_DEN: i32 = 10
+
+/// Addresses of the four cues in memory that outlives playback, in the order of `Cue`.
+@derive(Copy)
+pub struct Cues { pub at: [u64; 4] }
+
+priv fn cue_index(c: tinydictate.platform.Cue) -> u64 {
+    match c {
+        .Start => 0
+        .Stop => 1
+        .Cancel => 2
+        .Error => 3
+    }
+}
+
+/// The same WAV file, quieter.
+pub fn at_cue_volume(wav: [u8]) -> Vec<u8> {
+    let out = wav.to_vec()
+    let i = WAV_HEADER
+    while i + 1 < out.len() {
+        let sample = (out[i].to_u16() | (out[i + 1].to_u16() << 8)).to_i16().to_i32()
+        let quiet = sample * VOLUME_NUM / VOLUME_DEN
+        out[i] = quiet.to_u8()
+        out[i + 1] = (quiet >> 8).to_u8()
+        i += 2
+    }
+    out
+}
+
+/// One embedded WAV file.
+pub fn embedded_cue(index: u32) -> Vec<u8> needs { Sys } {
+    let bytes: u64 = 0
+    let data = Sys.sound_data(index, mut bytes)
+    let wav: Vec<u8> = Vec.filled<u8>(bytes, 0)
+    let _ = Sys.sound_copy(mut wav, data, bytes)
+    wav
+}
+
+pub fn load_cues() -> Cues needs { Sys, Kernel } {
+    let at: [u64; 4] = [0; 4]
+    for i in 0..at.len() {
+        let wav = at_cue_volume(embedded_cue(i.to_u32()))
+        at[i] = Kernel.alloc(0, wav.len())
+        if at[i] != 0 { let _ = Kernel.fill(at[i], wav, wav.len()) }
+    }
+    Cues { at }
+}
+
+/// Starts a cue and returns at once; it replaces the one still playing.
+pub fn play_cue(cues: Cues, c: tinydictate.platform.Cue) -> bool needs { Sys } {
+    let data = cues.at[cue_index(c)]
+    data != 0 && Sys.play_sound(data, 0, SND_FLAGS) != 0
+}
+
+pub fn free_cues(cues: Cues) needs { Sys, Kernel } {
+    // Stops playback, which must not outlive the memory it reads.
+    let _ = Sys.play_sound(0, 0, 0)
+    for data in cues.at { if data != 0 { let _ = Kernel.free(data) } }
+}

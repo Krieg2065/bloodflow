@@ -1,0 +1,146 @@
+/// Words, sentence starts and capitals, for the cleanup and style rules.
+namespace tinydictate.flow
+
+/// One run of text without spaces: `lead` and `tail` are the punctuation around `core`.
+priv struct Word { lead: str, core: str, tail: str }
+
+priv fn word_of(run: str) -> Word {
+    let from = run.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    while at < run.len() {
+        let c = std.text.scalar_at(run, at)
+        let next = at + width_of(c)
+        if is_wordy(c) {
+            if from == run.len() { from = at }
+            to = next
+        }
+        at = next
+    }
+    if to == 0 { return Word { lead: run.clone(), core: "", tail: "" } }
+    Word { lead: run[..from].clone(), core: run[from..to].clone(), tail: run[to..].clone() }
+}
+
+priv fn word_text(w: Word) -> str { "${w.lead}${w.core}${w.tail}" }
+
+/// Text as runs of blanks and of everything else, in turn; joined they are the text again.
+priv fn runs_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    let blank = false
+    while at < text.len() {
+        let c = std.text.scalar_at(text, at)
+        if is_blank(c) != blank {
+            if at > from { out.push(text[from..at].clone()) }
+            from = at
+            blank = !blank
+        }
+        at += width_of(c)
+    }
+    if at > from { out.push(text[from..at].clone()) }
+    out
+}
+
+priv fn is_blank_run(run: str) -> bool { is_blank(std.text.scalar_at(run, 0)) }
+
+/// English, Russian and Ukrainian: the languages the word lists here were made for.
+priv fn is_at_home(lang: str) -> bool {
+    match tinydictate.lang.base(lang) { "" | "en" | "ru" | "uk" => true, _ => false }
+}
+
+/// Written with a full stop that ends no sentence.
+priv fn is_shortened(core: str) -> bool {
+    if core.contains(".") { return true }
+    let c = std.text.scalar_at(core, 0)
+    // An initial, as in "J. Smith".
+    if core.len() == width_of(c) && lower_of(c) != c && c != 'I' && c != 0x42F { return true }
+    match std.text.lower(core) {
+        "mr" | "mrs" | "ms" | "dr" | "prof" | "vs" | "etc" | "approx" | "г" | "ул" | "стр" | "рис" | "др" | "пр" | "вул" => true,
+        _ => false,
+    }
+}
+
+/// Elsewhere a short word or a number before a full stop may be an abbreviation or a date, like "bzw." and
+/// "16. Januar"; the recogniser writes its own capitals, so doubt changes nothing.
+priv fn is_long_word(core: str) -> bool {
+    let n: u64 = 0
+    for c in core.chars() {
+        if !std.text.is_alphabetic(c) { return false }
+        n += 1
+    }
+    n >= 5
+}
+
+/// Whether the next word starts a sentence after `run`.
+priv fn closes_sentence(run: str, slots: [Slot], lang: str) -> bool {
+    let w = word_of(run)
+    if w.core.is_empty() { return false }
+    let tail = w.tail.clone()
+    let last = std.text.scalar_at(w.core, std.text.char_start_before(w.core, w.core.len()))
+    if tail.is_empty() && is_slot(last) {
+        let s = slots[(last - SLOT).to_u64()].text.clone()
+        return s.ends_with(".") || s.ends_with("!") || s.ends_with("?")
+    }
+    if tail.contains("!") || tail.contains("?") { return true }
+    tail.contains(".") && !tail.contains("..") && !is_shortened(w.core) && (is_at_home(lang) || is_long_word(w.core))
+}
+
+/// Whether something written after `before` starts a sentence.
+priv fn starts_sentence(before: str, slots: [Slot], lang: str) -> bool {
+    let start = true
+    for run in runs_of(before) {
+        if is_blank_run(run) {
+            if run.contains("\n") { start = true }
+        } else if !word_of(run).core.is_empty() { start = closes_sentence(run, slots, lang) }
+    }
+    start
+}
+
+/// A capital first letter, unless the first word has a spelling of its own, like iPhone or a.com.
+priv fn capitalised(text: str, lang: str) -> str {
+    let end = text.len()
+    for run in runs_of(text) {
+        if !is_blank_run(run) { end = run.len() }
+        break
+    }
+    let w = word_of(text[..end].clone())
+    if w.core.is_empty() || !w.lead.is_empty() && is_joiner(std.text.scalar_at(w.lead, 0)) { return text.clone() }
+    for c in w.core.chars() {
+        let plain = std.text.is_alphabetic(c) && lower_of(c) == c || is_mark(c) || is_apostrophe(c) || c == '-'
+        if !plain { return text.clone() }
+    }
+    with_first_letter(text, w.lead.len(), true, lang)
+}
+
+priv fn with_first_letter(text: str, at: u64, capital: bool, lang: str) -> str {
+    let c = std.text.scalar_at(text, at)
+    let out = text[..at].clone()
+    std.text.push_scalar(mut out, if capital { tinydictate.core.capital_of(c, lang) } else { tinydictate.core.small_of(c, lang) })
+    out.push(text[(at + width_of(c))..])
+    out
+}
+
+/// Capital letters at the start of every sentence.
+priv fn capitalise_sentences(mut d: Draft) {
+    let out = ""
+    let start = true
+    for run in runs_of(d.text) {
+        if is_blank_run(run) {
+            if run.contains("\n") { start = true }
+            out.push(run)
+            continue
+        }
+        let w = word_of(run)
+        if start && !w.core.is_empty() {
+            let c = std.text.scalar_at(w.core, 0)
+            if is_slot(c) {
+                let ix = (c - SLOT).to_u64()
+                if !d.slots[ix].verbatim { d.slots[ix].text = capitalised(d.slots[ix].text, d.lang) }
+                out.push(run)
+            } else { out.push(capitalised(run, d.lang)) }
+        } else { out.push(run) }
+        if !w.core.is_empty() { start = closes_sentence(run, d.slots, d.lang) }
+    }
+    d.text = out
+}

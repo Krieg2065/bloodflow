@@ -1,0 +1,309 @@
+/// The last step of a dictation when a model cleans it up: the text waits a moment for the answer, then goes in with it
+/// or without it. A model that is late, wrong, or crashes costs the user nothing but its help.
+namespace tinydictate.app
+
+/// How long a text waits for the model.
+const CLEAN_WAIT_NS: u64 = 2_500_000_000
+/// For each word more than this it may take a little longer.
+const CLEAN_WORDS: u64 = 60
+const CLEAN_WORD_NS: u64 = 15_000_000
+const CLEAN_MOST_NS: u64 = 8_000_000_000
+/// After so many failures in a row the model rests until the user changes something or BloodFlow starts again.
+const CLEAN_TROUBLES: u64 = 3
+
+/// A finished dictation that is waiting for a model.
+pub struct Held {
+    generation: u64
+    heard: str
+    decode_ms: u64
+    round: tinydictate.clean.Round
+    since_ns: u64
+    until_ns: u64
+    asked: bool = false
+    /// The job's or web request's number, and the piece of the text it is for.
+    jobs: Vec<(u64, u64)> = []
+    /// Where it was sent, unless it stays with the helper.
+    ai: Option<tinydictate.ai.Config> = .None
+}
+
+pub struct Cleaner {
+    /// The settings and models as of `rev`.
+    now: tinydictate.flow.Cleaning = tinydictate.flow.Cleaning {}
+    held: Option<Held> = .None
+    /// The helper that has the model in memory; 0 for none.
+    helper: u64 = 0
+    ready: bool = false
+    /// The last job's number. They only grow, also from one helper to the next.
+    job: u64 = 0
+    troubles: u64 = 0
+    /// Texts in a row that went in without the model's answer.
+    late: u64 = 0
+    /// Web requests nobody waits for any more.
+    unwanted: Vec<u64> = []
+    /// Jobs up to this one are unwanted too.
+    cancel: u64 = 0
+    router_key: bool = false
+    problem: str = ""
+    /// A test of OpenRouter under way, and when it began.
+    probe: u64 = 0
+    probe_ns: u64 = 0
+    memory: u64 = 0
+    fetch: Option<ModelJob> = .None
+    /// The usual model is not tried again before this time.
+    again_ns: u64 = 0
+    tidied: bool = false
+}
+
+/// The helper program lies next to BloodFlow itself.
+pub fn App.helper_path(a: App) -> str {
+    std.path.join(std.path.parent(a.program) ?? ".", if std.os.target() is .Windows { "bloodflow-clean.exe" } else { "bloodflow-clean" })
+}
+
+pub fn App.models_dir(a: App) -> str { std.path.join(a.dir, "clean-models") }
+
+pub fn App.model_path(a: App, m: tinydictate.flow.CleanModel) -> str { if m.own == 1 { std.path.join(a.models_dir(), m.file) } else { m.file.clone() } }
+
+priv fn speech_named(name: str) -> tinydictate.clean.Speech { if name == "cleanup1" { .Cleanup1 } else { .Chat } }
+
+/// The model on this computer that is to be used for what is spoken now.
+priv fn App.local_model(a: App) -> Option<tinydictate.flow.CleanModel> {
+    if a.clean.now.mode != .Local || a.clean.troubles >= CLEAN_TROUBLES { return .None }
+    let .Some(m) = a.clean.now.in_use() else { return .None }
+    if m.is_cleanup1() && !tinydictate.clean.is_known_language(a.settings.language) { return .None }
+    .Some(m)
+}
+
+/// The service the text may be sent to.
+priv fn App.clean_service(a: App) -> Option<tinydictate.ai.Config> {
+    match a.clean.now.mode {
+        .OpenRouter => if a.clean.router_key { .Some(a.clean.now.router()) } else { .None }
+        .Provider => if a.tools.ai.problem() == "" && (a.has_key || !a.tools.ai.needs_key()) { .Some(a.tools.ai.clone()) } else { .None }
+        _ => .None
+    }
+}
+
+/// Keeps the text back when a model should look at it. False: it can go in at once.
+pub fn App.hold(mut a: App, generation: u64, heard: str, decode_ms: u64) -> bool {
+    let ai = a.clean_service()
+    if ai is .None && a.local_model() is .None { return false }
+    let terms: Vec<str> = []
+    for t in a.rules.terms { terms.push(t.text.clone()) }
+    let round = tinydictate.clean.Round.keeping(a.rules.tidied(heard, a.settings.language), tinydictate.lang.base(a.settings.language), terms, a.rules.phrases())
+    if round.is_done() { return false }
+    let words = round.open_words()
+    let more = if words > CLEAN_WORDS { (words - CLEAN_WORDS) * CLEAN_WORD_NS } else { 0 }
+    let now = std.perf.now_ns()
+    a.clean.held = .Some(Held { generation, heard: heard.clone(), decode_ms, round, since_ns: now, until_ns: now + std.num.min(CLEAN_WAIT_NS + more, CLEAN_MOST_NS), ai })
+    true
+}
+
+/// Types the waiting text as it is now.
+pub fn App.deliver(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer } {
+    let .Some(h) = std.mem.replace(mut a.clean.held, .None) else { return }
+    let late = !h.round.is_done()
+    if late && h.ai is .None { a.clean.cancel = a.clean.job }
+    if late && h.ai is .Some(_) { for (id, _) in h.jobs { a.clean.unwanted.push(id) } }
+    a.log(.Cleaned { generation: h.generation, pieces: h.round.pieces.len(), refused: h.round.refused, late, ms: (std.perf.now_ns() - h.since_ns) / 1_000_000 })
+    a.complete(h.generation, h.heard, h.round.text(), h.decode_ms)
+}
+
+/// Once a turn, after the window's news.
+pub fn App.clean_turn(mut a: App, mut flow: tinydictate.flow.Flow)
+    needs {
+        sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Hotkey, tinydictate.platform.Dialogs,
+        tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Helper, tinydictate.platform.Downloads,
+    }
+{
+    for wish in std.mem.replace(mut a.clean_wishes, []) { a.clean_request(wish, mut flow) }
+    a.follow_cleaning(flow)
+    a.drop_unwanted()
+    a.mind_helper()
+    if a.clean.held is .Some(_) { a.mind_held() }
+    else if a.phase == Phase.Recording && a.clean.helper == 0 && a.local_model() is .Some(m) { a.wake_helper(m) }
+    a.models_turn(mut flow)
+    a.poll_router_test(mut flow)
+    flow.status.clean = tinydictate.flow.CleanStatus { busy: a.model_progress(), problem: a.clean.problem.clone(), router_key: a.clean.router_key, memory: a.clean.memory }
+}
+
+/// Takes over changed settings. The model in memory may be another one now.
+priv fn App.follow_cleaning(mut a: App, flow: tinydictate.flow.Flow)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Vault, tinydictate.platform.Helper, tinydictate.platform.Downloads }
+{
+    if a.clean.now.rev == flow.cleaning.rev { return }
+    let old = a.model_in_memory()
+    let before = a.clean.now.mode
+    a.clean.now = flow.cleaning.clone()
+    if a.clean.memory == 0 { a.clean.memory = tinydictate.platform.Helper.memory() }
+    if a.model_in_memory() != old { a.sleep_helper() }
+    if before != a.clean.now.mode { a.clean.problem = "" }
+    a.clean.troubles = 0
+    a.clean.late = 0
+    a.clean.router_key = false
+    if a.clean.now.mode == .OpenRouter { a.look_for_router_key() }
+}
+
+pub fn App.look_for_router_key(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Vault } {
+    match (try tinydictate.platform.Vault.read(tinydictate.ai.Provider.OpenRouter.key_name())) {
+        .Ok(key) => { a.clean.router_key = key is .Some(_) }
+        .Err(e) => a.trouble(.Shell, "Key store not available", e)
+    }
+}
+
+/// What the helper was or would be started with.
+priv fn App.model_in_memory(a: App) -> str {
+    let .Some(m) = a.clean.now.in_use() else { return "" }
+    if a.clean.now.mode == .Local { "${m.file} ${a.clean.now.idle_min}" } else { "" }
+}
+
+priv fn App.drop_unwanted(mut a: App) needs { tinydictate.platform.Web, tinydictate.platform.Helper } {
+    for id in std.mem.replace(mut a.clean.unwanted, []) { tinydictate.platform.Web.cancel(id) }
+    if a.clean.cancel == 0 { return }
+    if a.clean.helper != 0 { let _ = tinydictate.platform.Helper.send(a.clean.helper, tinydictate.clean.cancel_order(a.clean.cancel)) }
+    a.clean.cancel = 0
+}
+
+/// Loads the model, so that it is ready when the user stops speaking.
+priv fn App.wake_helper(mut a: App, m: tinydictate.flow.CleanModel) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper } {
+    let id = tinydictate.platform.Helper.start(a.helper_path()) catch { e => {
+        a.log(.SystemError { area: .Cleanup, code: e.code })
+        a.clean.troubles = CLEAN_TROUBLES
+        a.clean.problem = "The clean-up program could not be started."
+        return
+    } }
+    a.clean.helper = id
+    a.clean.ready = false
+    let order = tinydictate.clean.serve_order(a.model_path(m), speech_named(m.speech), a.clean.now.idle_min.to_u64() * 60)
+    let _ = tinydictate.platform.Helper.send(id, order)
+}
+
+pub fn App.sleep_helper(mut a: App) needs { tinydictate.platform.Helper } {
+    if a.clean.helper != 0 { tinydictate.platform.Helper.stop(a.clean.helper) }
+    a.clean.helper = 0
+    a.clean.ready = false
+}
+
+/// Reads what the helper says, and notices when it is gone.
+priv fn App.mind_helper(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper } {
+    if a.clean.helper == 0 { return }
+    while tinydictate.platform.Helper.read(a.clean.helper) is .Some(line) {
+        match tinydictate.clean.read_news(line) {
+            .Ready { ms } => {
+                a.clean.ready = true
+                a.log(.CleanerReady { load_ms: ms })
+            }
+            .Failed(why) => {
+                a.clean.troubles = CLEAN_TROUBLES
+                a.clean.problem = tinydictate.clean.trouble_text(why)
+                a.log(.SystemError { area: .Cleanup, code: 0 })
+            }
+            .Answer { id, text, ended } => {
+                a.clean.troubles = 0
+                a.clean.late = 0
+                a.take_answer(id, if ended { text } else { "" })
+            }
+            .NoAnswer { id } => a.take_answer(id, "")
+            _ => {}
+        }
+    }
+    if tinydictate.platform.Helper.is_running(a.clean.helper) { return }
+    let idle = a.clean.ready && a.clean.held is .None
+    a.clean.helper = 0
+    a.clean.ready = false
+    if idle { return }
+    a.clean.troubles += 1
+    a.log(.SystemError { area: .Cleanup, code: a.clean.troubles.to_i64() })
+    if a.clean.troubles >= CLEAN_TROUBLES && a.clean.problem == "" { a.clean.problem = "The model keeps stopping, so the simple rules are used." }
+    // It may just have gone to sleep; there may be time for another try.
+    if a.clean.held is .Some(h) {
+        let again = h.clone()
+        again.asked = h.ai is .Some(_)
+        if h.ai is .None { again.jobs = [] }
+        a.clean.held = .Some(again)
+    }
+}
+
+priv fn App.take_answer(mut a: App, id: u64, text: str) {
+    let .Some(old) = a.clean.held.clone() else { return }
+    let h = old
+    for (job, piece) in h.jobs.clone() { if job == id { h.round.take(piece, text) } }
+    a.clean.held = .Some(h)
+}
+
+priv fn App.mind_held(mut a: App)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Helper }
+{
+    let .Some(h) = a.clean.held.clone() else { return }
+    if std.perf.now_ns() >= h.until_ns {
+        a.clean.late += 1
+        // Whatever it is doing, it does not end by itself.
+        if a.clean.late >= CLEAN_TROUBLES && h.ai is .None {
+            a.sleep_helper()
+            a.clean.late = 0
+            a.clean.troubles += 1
+        }
+        a.deliver()
+        return
+    }
+    if !h.asked && !a.ask_model(h) { a.deliver(); return }
+    if h.ai is .Some(ai) {
+        for (job, _) in h.jobs { if tinydictate.ai.poll(ai, job) is .Some(answer) { a.take_answer(job, answer.text) } }
+    }
+    if a.clean.held is .Some(after) && after.round.is_done() { a.deliver() }
+}
+
+/// False when there is nobody to ask.
+priv fn App.ask_model(mut a: App, old: Held) -> bool
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Typer, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Helper }
+{
+    let h = old.clone()
+    h.asked = true
+    let speech: tinydictate.clean.Speech = .Chat
+    if h.ai is .None {
+        let .Some(m) = a.local_model() else { return false }
+        if a.clean.helper == 0 { a.wake_helper(m) }
+        if a.clean.helper == 0 { return false }
+        speech = speech_named(m.speech)
+    } else if tinydictate.platform.Typer.is_secure() { return false }
+    for i in 0..h.round.pieces.len() {
+        if !h.round.pieces[i].waiting { continue }
+        let said = h.round.pieces[i].said.clone()
+        if h.ai is .Some(ai) {
+            match (try tinydictate.ai.start(ai, tinydictate.clean.SYSTEM, tinydictate.clean.message(said))) {
+                .Ok(id) => h.jobs.push((id, i))
+                .Err(_) => h.round.take(i, "")
+            }
+        } else {
+            a.clean.job += 1
+            h.jobs.push((a.clean.job, i))
+            if !tinydictate.platform.Helper.send(a.clean.helper, tinydictate.clean.job_order(a.clean.job, speech, said)) { return false }
+        }
+    }
+    a.clean.held = .Some(move h)
+    true
+}
+
+const TEST_DICTATION: str = "Oh, I need to bring my dog. No, I mean my cat."
+
+pub fn App.test_router(mut a: App, mut flow: tinydictate.flow.Flow) needs { tinydictate.platform.Web, tinydictate.platform.Vault } {
+    if a.clean.probe != 0 { tinydictate.platform.Web.cancel(a.clean.probe) }
+    a.clean.probe = 0
+    a.clean.probe_ns = std.perf.now_ns()
+    match (try tinydictate.ai.start(a.clean.now.router(), tinydictate.clean.SYSTEM, tinydictate.clean.message(TEST_DICTATION))) {
+        .Ok(id) => { a.clean.probe = id }
+        .Err(e) => flow.inbox.push(.CleanTested(e.why.clone(), false))
+    }
+}
+
+priv fn App.poll_router_test(mut a: App, mut flow: tinydictate.flow.Flow) needs { tinydictate.platform.Web } {
+    if a.clean.probe == 0 { return }
+    let .Some(answer) = tinydictate.ai.poll(a.clean.now.router(), a.clean.probe) else { return }
+    a.clean.probe = 0
+    if answer.problem != "" { flow.inbox.push(.CleanTested(answer.problem, false)); return }
+    let ms = (std.perf.now_ns() - a.clean.probe_ns) / 1_000_000
+    let text = tinydictate.clean.bare_answer(answer.text)
+    if tinydictate.clean.judge(TEST_DICTATION, text, "en", []) == .Refused {
+        flow.inbox.push(.CleanTested("It answered, but did not keep to the text. Try another model.", false))
+    } else if ms * 1_000_000 > CLEAN_WAIT_NS {
+        flow.inbox.push(.CleanTested("It works, but took $ms ms. That is too slow for dictation.", false))
+    } else { flow.inbox.push(.CleanTested("It works: “$text”, in $ms ms.", true)) }
+}

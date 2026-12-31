@@ -1,0 +1,158 @@
+/// Decides whether a model's version of a dictation may be used. The model may only leave words out, and only for a
+/// reason that is visible in the text: a filler, something said twice, or something the speaker took back. Capitals,
+/// punctuation and the way numbers are written are free. Everything else is refused, whatever the model.
+namespace tinydictate.clean
+
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    /// The same words; at most capitals and punctuation differ.
+    Same
+    /// Something was left out, for good reasons.
+    Shorter
+    Refused
+}
+
+/// Longest stretch that may go at once.
+const MAX_GONE: u64 = 40
+/// Longer texts are cut before they come here; this only bounds the work.
+const MAX_WORDS: u64 = 600
+
+pub fn judge(said: str, answer: str, lang: str, terms: [str]) -> Verdict {
+    if std.text.trim(answer).is_empty() || answer.len() > said.len() * 2 + 40 { return .Refused }
+    // One line stays one: a line break could send a message.
+    if answer.contains("\n") && !said.contains("\n") { return .Refused }
+    let s = words(said, lang)
+    let a = words(answer, lang)
+    if a.len() == 0 || a.len() > s.len() || s.len() > MAX_WORDS { return .Refused }
+    if same_words(s, a) { return .Same }
+    if explains(s, a, lang, terms) { .Shorter } else { .Refused }
+}
+
+/// Whether `a` is `s` without stretches that may go. Looks at every way to line the two up.
+priv fn explains(s: [Tok], a: [Tok], lang: str, terms: [str]) -> bool {
+    let cues = Cues.of(lang)
+    let width = a.len() + 1
+    let reach: Vec<bool> = Vec.filled((s.len() + 1) * width, false)
+    reach[0] = true
+    for i in 0..s.len() {
+        let row = i * width
+        let any = false
+        for j in 0..width { if reach[row + j] { any = true } }
+        if !any { continue }
+        let ends = may_go(s, i, cues)
+        for j in 0..width {
+            if !reach[row + j] { continue }
+            if j < a.len() && alike(s[i].w, a[j].w, terms) { reach[row + width + j + 1] = true }
+            for k in ends { reach[k * width + j] = true }
+        }
+    }
+    reach[s.len() * width + a.len()]
+}
+
+/// The same word, or the user's own spelling of what was heard.
+priv fn alike(said: str, typed: str, terms: [str]) -> bool {
+    if said == typed { return true }
+    if is_number(said) || is_number(typed) || typed.len() < 4 { return false }
+    for t in terms {
+        if std.text.lower(t) == typed { return distance(said, typed) <= (if typed.len() >= 7 { 2 } else { 1 }) }
+    }
+    false
+}
+
+priv fn distance(a: str, b: str) -> u64 {
+    let (x, y) = (letters(a), letters(b))
+    let row: Vec<u64> = []
+    for j in 0..(y.len() + 1) { row.push(j) }
+    for i in 0..x.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..y.len() {
+            let up = row[j + 1]
+            row[j + 1] = std.num.min(std.num.min(up, row[j]) + 1, if x[i] == y[j] { corner } else { corner + 1 })
+            corner = up
+        }
+    }
+    row[y.len()]
+}
+
+priv fn letters(w: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in w.chars() { out.push(code(c)) }
+    out
+}
+
+/// Every end of a stretch from `i` that may be left out.
+priv fn may_go(s: [Tok], i: u64, cues: Cues) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if is_idle(s, i, cues.lang) { out.push(i + 1) }
+    if cues.lang == "en" && i + 1 < s.len() && s[i].w == "you" && s[i + 1].w == "know" && s[i].gap != NO_PAUSE && gap_at(s, i + 2) != NO_PAUSE { out.push(i + 2) }
+    let most = std.num.min(MAX_GONE, s.len() - i)
+    for n in 1..(most + 1) { if is_said_twice(s, i, n) { out.push(i + n) } }
+    // Something, then a cue that takes it back, then perhaps the way back to it: "dog. No, I mean my".
+    for c in (i + 1)..(i + most) {
+        let .Some(cue) = cues.at(s, c) else { continue }
+        let end = c + cue.len
+        while end < s.len() && is_filler(s[end].w, cues.lang) { end += 1 }
+        for back in 0..7 {
+            let k = end + back
+            if k >= s.len() { break }
+            if back > 0 && !leads_back(s, i, end, k) { break }
+            if replaces(s, (i, c), k, cue.force) { out.push(k) }
+        }
+    }
+    out
+}
+
+/// A filler, or a word that only opens a sentence.
+priv fn is_idle(s: [Tok], i: u64, lang: str) -> bool {
+    if is_filler(s[i].w, lang) { return true }
+    let after_filler = i > 0 && (is_filler(s[i - 1].w, lang) || is_opener(s[i - 1].w, lang))
+    if s[i].w == "yeah" { return after_filler }
+    is_opener(s[i].w, lang) && i + 1 < s.len() && (i == 0 || s[i].gap == STOP || after_filler)
+}
+
+/// The next `n` words are said again right after, or were said right before.
+priv fn is_said_twice(s: [Tok], i: u64, n: u64) -> bool {
+    let wanted = n > 1
+    for k in 0..n { if !may_repeat(s[i + k].w) { wanted = true } }
+    if n == 1 && may_repeat(s[i].w) || !wanted { return false }
+    i + 2 * n <= s.len() && same_words(s[i..(i + n)], s[(i + n)..(i + 2 * n)]) || i >= n && same_words(s[(i - n)..i], s[i..(i + n)])
+}
+
+/// The words from `end` to `k` were said before the part that goes, or are small ones.
+priv fn leads_back(s: [Tok], start: u64, end: u64, k: u64) -> bool {
+    let from = if start > 10 { start - 10 } else { 0 }
+    for x in end..k {
+        let known = is_small_word(s[x].w)
+        for y in from..start { if s[y].w == s[x].w { known = true } }
+        if !known { return false }
+    }
+    true
+}
+
+priv fn has_no(s: [Tok]) -> bool {
+    for t in s { match t.w { "not" | "never" | "nicht" | "kein" | "keine" | "nie" | "ne" | "pas" | "nunca" | "не" => return true, _ => {} } }
+    false
+}
+
+/// Whether what follows from `k` can stand for the words of `gone`, given how plainly they were taken back.
+priv fn replaces(s: [Tok], gone: (u64, u64), k: u64, force: Force) -> bool {
+    let (from, to) = gone
+    let n = to - from
+    // At most one sentence goes, and nothing across the end of another.
+    for x in (from + 1)..to { if s[x].gap == STOP { return false } }
+    if force == .Whole && (from == 0 || s[from].gap == STOP) { return true }
+    let clause = k + 1
+    while clause < s.len() && s[clause].gap == NO_PAUSE { clause += 1 }
+    let sentence = k + 1
+    while sentence < s.len() && s[sentence].gap != STOP { sentence += 1 }
+    let next = clause - k
+    if force != .Weak { return n <= std.num.min(sentence - k + 1, 12) }
+    // A mere "no" may also be an answer or part of the story.
+    if n > 4 || has_no(s[from..to]) != has_no(s[k..clause]) || s[to].gap == STOP { return false }
+    let same_kind = false
+    for x in from..to {
+        for y in k..std.num.min(k + 3, clause) { if kind_of_word(s[x].w) != 0 && kind_of_word(s[x].w) == kind_of_word(s[y].w) { same_kind = true } }
+    }
+    same_kind || s[from].w == s[k].w || n == 1 && !is_small_word(s[from].w) && next <= 4
+}

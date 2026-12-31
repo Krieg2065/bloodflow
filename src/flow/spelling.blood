@@ -1,0 +1,139 @@
+/// The user's own spelling of a dictionary word, wherever it was heard: "blood flow" and "Bloodflow" become
+/// "BloodFlow". The recogniser only prefers such words; this makes sure.
+namespace tinydictate.flow
+
+/// Fewer sounds than this are too few to know a name by.
+const LEAST_SOUNDS: u64 = 4
+/// A name is heard as this many words at most: "El Kermone", "Cube Other Nets".
+const MOST_HEARD: u64 = 3
+
+priv struct Spelling {
+    text: str
+    /// Its letters and digits alone, lowercase.
+    letters: Vec<u32>
+    /// "" where names are not told by their sound, or it is too short for that.
+    sounds: str
+    /// An ordinary-looking name such as Mark: "mark" alone may be the ordinary word.
+    plain: bool
+}
+
+priv fn spellings(terms: [Term]) -> Vec<Spelling> {
+    let out: Vec<Spelling> = []
+    for t in terms {
+        let letters = letters_of(fold(t.text.trim()).chars)
+        if letters.len() == 0 { continue }
+        out.push(Spelling { text: t.text.trim().clone(), sounds: if all_sounds_of(letters, true).len() < LEAST_SOUNDS { "" } else { sounds_of(letters) }, letters, plain: is_only_capitalised(t.text.trim()) })
+    }
+    out
+}
+
+priv fn letters_of(chars: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in chars { if is_wordy(c) { out.push(c) } }
+    out
+}
+
+/// Between two parts of one name: "blood flow", "blood-flow", "Node.js".
+priv fn is_gap(c: u32) -> bool { c == ' ' || (is_joiner(c) && !is_apostrophe(c)) }
+
+/// Where the word at `at` ends, before a possessive 's.
+priv fn end_of_name(t: [u32], at: u64) -> bool {
+    if is_edge_of_word(t, at) { return true }
+    is_apostrophe(t[at]) && at + 1 < t.len() && t[at + 1] == 's' && is_edge_of_word(t, at + 2)
+}
+
+/// How much of `t` from `at` on is written with the letters of `s`, whatever the gaps; 0 for no match.
+priv fn spelled_at(t: [u32], at: u64, s: Spelling) -> u64 {
+    if !is_edge_of_word(t, at) { return 0 }
+    let i = at
+    let joined = false
+    for n in 0..s.letters.len() {
+        if n > 0 && i + 1 < t.len() && is_gap(t[i]) && t[i + 1] == s.letters[n] { i += 1; joined = true }
+        if i >= t.len() || t[i] != s.letters[n] { return 0 }
+        i += 1
+    }
+    if !end_of_name(t, i) || (s.plain && !joined) { 0 } else { i - at }
+}
+
+/// Consonants as they sound, and a vowel at the front: "mustiz" and "mustyes" are the same. Latin letters only.
+/// Many people don't speak an r before a consonant or at the end: "superbase" and "supabase" are the same too.
+priv fn sounds_of(letters: [u32]) -> str { all_sounds_of(letters, false) }
+
+priv fn is_vowel(c: u32) -> bool { match c { 'a' | 'e' | 'i' | 'o' | 'u' | 'y' => true, _ => false } }
+
+priv fn all_sounds_of(letters: [u32], every_r: bool) -> str {
+    let out = ""
+    let last: u32 = 0
+    for i in 0..letters.len() {
+        let c = letters[i]
+        if c < 'a' || c > 'z' { return "" }
+        let next: u32 = if i + 1 < letters.len() { letters[i + 1] } else { 0 }
+        let sound: u32 = match c {
+            'a' | 'e' | 'i' | 'o' | 'u' | 'y' => if i == 0 { 'a' } else { 0 },
+            'h' | 'w' => if i == 0 { c } else { 0 },
+            'r' => if every_r || i == 0 || is_vowel(next) { 'r' } else { 0 },
+            'c' => if next == 'e' || next == 'i' || next == 'y' { 's' } else { 'k' },
+            'q' => 'k',
+            'z' => 's',
+            'p' => if next == 'h' { 'f' } else { 'p' },
+            _ => c,
+        }
+        if sound != 0 && sound != last { std.text.push_scalar(mut out, sound) }
+        if sound != 0 { last = sound }
+    }
+    out
+}
+
+/// One letter for those that are easily heard for each other.
+priv fn alike_letter(c: u32) -> u32 { match c { 'y' => 'i', 'z' => 's', 'c' | 'q' => 'k', _ => c } }
+
+/// Without double letters, which are not heard.
+priv fn single(letters: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..letters.len() { if i == 0 || letters[i] != letters[i - 1] { out.push(letters[i]) } }
+    out
+}
+
+/// Letters to change, add or drop to get from one to the other.
+priv fn distance(a: [u32], b: [u32]) -> u64 {
+    let row: Vec<u64> = []
+    for j in 0..=b.len() { row.push(j) }
+    for i in 0..a.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let above = row[j + 1]
+            let swap = corner + (if alike_letter(a[i]) == alike_letter(b[j]) { 0 } else { 1 })
+            row[j + 1] = std.num.min(swap, std.num.min(above, row[j]) + 1)
+            corner = above
+        }
+    }
+    row[b.len()]
+}
+
+/// How much of `t` from `at` on sounds like `s`; 0 for no match. Only for what the recogniser itself took for a
+/// name, with a capital on every word: "clipper" stays when Caliper is in the dictionary.
+priv fn sounds_at(text: str, t: Folded, at: u64, s: Spelling) -> u64 {
+    if s.sounds == "" || !is_edge_of_word(t.chars, at) { return 0 }
+    let i = at
+    let best: u64 = 0
+    for _ in 0..MOST_HEARD {
+        if i >= t.chars.len() || !is_wordy(t.chars[i]) || is_slot(t.chars[i]) { break }
+        if lower_of(std.text.scalar_at(text, t.at[i])) == std.text.scalar_at(text, t.at[i]) { break }
+        while i < t.chars.len() && is_wordy(t.chars[i]) { i += 1 }
+        if end_of_name(t.chars, i) && is_alike(t.chars[at..i], s) { best = i - at }
+        // "Musty's" for "Mustiz".
+        if i + 1 < t.chars.len() && is_apostrophe(t.chars[i]) && t.chars[i + 1] == 's' && is_edge_of_word(t.chars, i + 2) && is_alike(t.chars[at..(i + 2)], s) {
+            best = i + 2 - at
+        }
+        if i >= t.chars.len() || t.chars[i] != ' ' { break }
+        i += 1
+    }
+    best
+}
+
+priv fn is_alike(heard: [u32], s: Spelling) -> bool {
+    let h = single(letters_of(heard))
+    let own = single(s.letters)
+    sounds_of(h) == s.sounds && distance(h, own) * 3 <= std.num.max(h.len(), own.len())
+}

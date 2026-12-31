@@ -1,0 +1,223 @@
+/// Text as a row of words that can be compared: small letters, digits for number words, "do not" for "don't".
+/// The guard and the search for spoken corrections both work on it.
+namespace tinydictate.clean
+
+pub const NO_PAUSE: u8 = 0
+pub const PAUSE: u8 = 1
+pub const STOP: u8 = 2
+
+pub struct Tok {
+    w: str
+    /// The punctuation before it: none, a comma or dash, or the end of a sentence.
+    gap: u8 = NO_PAUSE
+}
+
+/// Languages the built-in model has learned.
+pub fn is_known_language(lang: str) -> bool {
+    match tinydictate.lang.base(lang) { "en" | "de" | "es" | "fr" | "zh" | "ru" | "ja" => true, _ => false }
+}
+
+priv fn code(c: std.text.Char) -> u32 { c }
+
+/// Scripts without spaces: every character counts as a word.
+priv fn is_ideograph(u: u32) -> bool { u >= 0x3040 && u <= 0x30FF || u >= 0x3400 && u <= 0x9FFF || u >= 0xF900 && u <= 0xFAFF || u >= 0x20000 && u <= 0x3FFFF }
+
+priv fn is_digit(u: u32) -> bool { u >= '0' && u <= '9' }
+
+priv fn is_inner(u: u32) -> bool { u == '.' || u == '@' || u == '/' || u == ':' || u == '_' || u == '\'' || u == 0x2019 || u == 0x2BC }
+
+priv fn pause_of(u: u32) -> Option<u8> {
+    match u {
+        '.' | '!' | '?' | 0x2026 | 0x3002 | 0xFF01 | 0xFF1F | '\n' => .Some(STOP)
+        ',' | ';' | ':' | 0x2013 | 0x2014 | 0xFF0C | 0x3001 | 0xFF1B | 0xFF1A => .Some(PAUSE)
+        '-' | 0x2010 | 0x2011 | '"' | '\'' | '(' | ')' | '[' | ']' | '/' | 0x2018 | 0x2019 | 0x201C | 0x201D | 0x201E | 0xAB | 0xBB | 0xBF | 0xA1 | 0x300C | 0x300D => .Some(NO_PAUSE)
+        _ => .None
+    }
+}
+
+/// A word character: letters, digits and the accents on them.
+priv fn is_letter(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) || code(c) >= 0x300 && std.text.combining_class(c) != 0 }
+
+priv fn small(c: std.text.Char) -> u32 {
+    let u = code(std.text.lower_char(c))
+    // Written with or without its dots.
+    if u == 0x451 { 0x435 } else if u == 0x2019 || u == 0x2BC { '\'' } else { u }
+}
+
+/// The words as written, without changing numbers or short forms.
+pub fn plain_words(text: str) -> Vec<Tok> {
+    let chars: Vec<std.text.Char> = []
+    for c in text.chars() { chars.push(c) }
+    let out: Vec<Tok> = []
+    let word = ""
+    let gap = NO_PAUSE
+    let next = NO_PAUSE
+    for i in 0..chars.len() {
+        let c = chars[i]
+        let u = code(c)
+        if is_ideograph(u) {
+            if !word.is_empty() { out.push(Tok { w: std.mem.replace(mut word, ""), gap }); gap = next; next = NO_PAUSE }
+            let one = ""
+            std.text.push_scalar(mut one, u)
+            out.push(Tok { w: one, gap })
+            gap = NO_PAUSE
+            continue
+        }
+        let inside = !word.is_empty() && i + 1 < chars.len() && is_letter(chars[i + 1]) && !is_ideograph(code(chars[i + 1]))
+        // The comma in 1,299 goes; the point in 2.4 and in a.com stays.
+        if inside && u == ',' && is_digit(code(chars[i - 1])) && is_digit(code(chars[i + 1])) { continue }
+        if is_letter(c) || inside && is_inner(u) {
+            std.text.push_scalar(mut word, small(c))
+            continue
+        }
+        if !word.is_empty() {
+            out.push(Tok { w: std.mem.replace(mut word, ""), gap })
+            gap = NO_PAUSE
+        }
+        // A comma after a full stop says that it was an abbreviation: "a.m., sorry".
+        if pause_of(u) is .Some(p) { gap = if u == ',' { PAUSE } else { std.num.max(gap, p) } }
+        else if !std.text.is_whitespace(c) {
+            // Any other sign is worth a word of its own, so that nobody can add one unseen.
+            let sign = ""
+            std.text.push_scalar(mut sign, u)
+            out.push(Tok { w: match sign { "%" => "percent", "&" => "and", _ => sign }, gap })
+            gap = NO_PAUSE
+        }
+    }
+    if !word.is_empty() { out.push(Tok { w: word, gap }) }
+    out
+}
+
+/// The words in one form for all ways to write them.
+pub fn words(text: str, lang: str) -> Vec<Tok> {
+    let split: Vec<Tok> = []
+    for t in plain_words(text) { push_split(mut split, t, lang) }
+    joined_digits(with_digits(split, lang))
+}
+
+priv fn push_split(mut out: Vec<Tok>, t: Tok, lang: str) {
+    if t.w.contains("@") || t.w.contains("/") { out.push(t.clone()); return }
+    // a.m. and p.m.
+    if t.w == "a.m" || t.w == "p.m" { out.push(Tok { w: t.w.replace(".", ""), gap: t.gap }); return }
+    let parts: Vec<str> = if lang == "en" { long_form(t.w) } else { Vec.filled(1, t.w.clone()) }
+    let first = true
+    for p in parts {
+        // 3pm
+        let digits: u64 = 0
+        let bytes = std.bytes.of_str(p)
+        while digits < bytes.len() && bytes[digits] >= 48 && bytes[digits] <= 57 { digits += 1 }
+        let gap = if first { t.gap } else { NO_PAUSE }
+        first = false
+        if digits > 0 && digits < p.len() && !p.contains(".") && !p.contains(":") {
+            out.push(Tok { w: p[..digits].clone(), gap })
+            out.push(Tok { w: p[digits..].clone() })
+        } else { out.push(Tok { w: p.clone(), gap }) }
+    }
+}
+
+priv fn long_form(w: str) -> Vec<str> {
+    match w {
+        "can't" | "cannot" => return ["can", "not"]
+        "won't" => return ["will", "not"]
+        "let's" => return ["let", "us"]
+        "gonna" => return ["going", "to"]
+        "wanna" => return ["want", "to"]
+        "ok" => return ["okay"]
+        "it's" | "that's" | "what's" | "there's" | "he's" | "she's" | "who's" | "where's" | "here's" => return [w[..(w.len() - 2)].clone(), "is"]
+        _ => {}
+    }
+    for (short, long) in [("n't", "not"), ("'m", "am"), ("'re", "are"), ("'ve", "have"), ("'ll", "will"), ("'d", "would")] {
+        if w.ends_with(short) && w.len() > short.len() { return [w[..(w.len() - short.len())].clone(), long.clone()] }
+    }
+    [w.clone()]
+}
+
+/// 0 for no number. "one" is left alone: it is a pronoun as often.
+priv fn number_of(w: str, lang: str) -> u64 {
+    let list: [str] = match lang {
+        "en" => ["two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"]
+        "de" => ["zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun", "zehn", "elf", "zwölf"]
+        "es" => ["dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve", "diez", "once", "doce"]
+        "fr" => ["deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix", "onze", "douze"]
+        "ru" => ["два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять", "одиннадцать", "двенадцать"]
+        _ => []
+    }
+    for i in 0..list.len() { if list[i] == w { return i + 2 } }
+    if lang != "en" { return 0 }
+    let tens = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+    for i in 0..tens.len() { if tens[i] == w { return (i + 2) * 10 } }
+    0
+}
+
+pub fn is_number(w: str) -> bool { !w.is_empty() && w.byte(0) >= 48 && w.byte(0) <= 57 }
+
+priv fn with_digits(toks: [Tok], lang: str) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    while i < toks.len() {
+        let n = number_of(toks[i].w, lang)
+        let gap = toks[i].gap
+        let one = lang == "en" && toks[i].w == "one"
+        // Only in front of these is it surely a number.
+        let counts = one && i + 1 < toks.len() && (toks[i + 1].w == "hundred" || toks[i + 1].w == "thousand")
+        if n == 0 && !counts { out.push(toks[i].clone()); i += 1; continue }
+        if counts { n = 1 }
+        i += 1
+        let more = i < toks.len() && toks[i].gap == NO_PAUSE
+        if lang == "en" && n >= 20 && more {
+            let unit = if toks[i].w == "one" { 1 } else { number_of(toks[i].w, lang) }
+            if unit > 0 && unit < 10 { n += unit; i += 1 }
+        }
+        if i < toks.len() && toks[i].gap == NO_PAUSE && toks[i].w == "hundred" { n *= 100; i += 1 }
+        if i < toks.len() && toks[i].gap == NO_PAUSE && toks[i].w == "thousand" { n *= 1000; i += 1 }
+        out.push(Tok { w: "$n", gap })
+    }
+    out
+}
+
+/// Digits read out one by one: 7 7 3 9 is 7739.
+priv fn joined_digits(toks: [Tok]) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    while i < toks.len() {
+        let end = i
+        while end < toks.len() && toks[end].w.len() == 1 && is_number(toks[end].w) && (end == i || toks[end].gap == NO_PAUSE) { end += 1 }
+        if end - i >= 3 {
+            let all = ""
+            for k in i..end { all.push(toks[k].w) }
+            out.push(Tok { w: all, gap: toks[i].gap })
+            i = end
+        } else { out.push(toks[i].clone()); i += 1 }
+    }
+    out
+}
+
+pub fn same_words(a: [Tok], b: [Tok]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].w != b[i].w { return false } }
+    true
+}
+
+test "different ways to write the same words compare equal" {
+    let same: [(str, str, str); 9] = [
+        ("I don't know, it's ok.", "i do not know it is okay", "en"),
+        ("at three pm", "At 3 PM.", "en"),
+        ("twenty five people", "25 people", "en"),
+        ("two hundred euros", "200 euros", "en"),
+        ("seven seven three nine", "7739", "en"),
+        ("1,299.50 dollars", "1299.50 Dollars", "en"),
+        ("9 a.m., please", "9am please", "en"),
+        ("um drei Uhr", "Um 3 Uhr", "de"),
+        ("Ещё раз", "еще раз", "ru"),
+    ]
+    for (a, b, lang) in same { assert same_words(words(a, lang), words(b, lang)) }
+    let other: [(str, str); 4] = [("the red one", "the red 1"), ("a list", "- a * list"), ("me@a.com", "me@b.com"), ("fifty", "15")]
+    for (a, b) in other { assert !same_words(words(a, "en"), words(b, "en")) }
+}
+
+test "pauses are kept, and Chinese counts by character" {
+    let t = words("Yes, go. Now", "en")
+    assert t.len() == 3 && t[0].gap == NO_PAUSE && t[1].gap == PAUSE && t[2].gap == STOP
+    assert words("你好，世界", "zh").len() == 4 && words("你好，世界", "zh")[2].gap == PAUSE
+    assert words("write to anna.berg@example.com.", "en").len() == 3
+}

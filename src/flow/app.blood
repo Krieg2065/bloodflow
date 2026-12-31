@@ -1,0 +1,337 @@
+/// The window's state and what changes it. Each page keeps its own part in `pages/`.
+namespace tinydictate.flow
+
+/// The permission dictation needs. `Given` until the next dictation, so that the window can say it worked.
+@derive(Copy, Eq, Show)
+pub enum Access { Fine, Missing, Given }
+
+/// The dictation loop, as the window sees it.
+pub struct Status {
+    ready: bool = false
+    recording: bool = false
+    /// Why there is no speech model; "" when all is well.
+    problem: str = ""
+    access: Access = Access.Fine
+    languages: Vec<str> = []
+    /// The language packs, here and on their way.
+    stock: tinydictate.lang.Stock = tinydictate.lang.Stock {}
+    /// "Ctrl + Win"
+    talk_key: str = ""
+    /// Why the talk key may be missing on this keyboard; "" when all is well.
+    talk_key_doubt: str = ""
+    meeting: Option<MeetingStatus> = .None
+    /// The chosen AI provider has a key in the key store.
+    has_key: bool = false
+    /// Transforms whose shortcut the system did not give us: another program has it.
+    refused: Vec<i64> = []
+    mics: Vec<tinydictate.platform.MicDevice> = []
+    /// The talk keys that work on this system, with their names.
+    talk_keys: Vec<(tinydictate.platform.TalkKey, str)> = []
+    /// Where this program is, for programs that start it.
+    program: str = ""
+    clean: CleanStatus = CleanStatus {}
+    update: UpdateStatus = UpdateStatus {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum UpdateStep { Rest, Asking, Loading, Checking, Ready }
+
+/// How it stands with new versions of the program.
+pub struct UpdateStatus {
+    /// Of the program that runs now.
+    version: str = ""
+    step: UpdateStep = UpdateStep.Rest
+    /// The new one, once it is known.
+    next: str = ""
+    got: u64 = 0
+    total: u64 = 0
+    /// It has looked, and there was nothing newer.
+    newest: bool = false
+    problem: str = ""
+}
+
+pub enum Request {
+    Settings(tinydictate.core.Settings)
+    /// Downloads the pack with this language and ticks the language when it is here.
+    FetchLanguage(str)
+    /// Downloads every pack that is missing.
+    FetchAll
+    /// Stops the download of a pack; "" stops all.
+    StopFetching(str)
+    /// Deletes a pack.
+    RemovePack(str)
+    /// Puts text on the clipboard.
+    Copy(str)
+    /// Asks where to save `text` and writes it there. `name` is the suggested file name.
+    SaveText { name: str, text: str }
+    /// Records the microphone and the computer's sound until `StopMeeting`. The lines arrive in the database.
+    StartMeeting { title: str }
+    /// Also stops transcribing a file.
+    StopMeeting
+    /// Lets the user choose a recording or a transcript to import.
+    PickMeetingFile
+    /// Asks for the private calendar address, keeps it in the credential store and reads the calendar. The page never
+    /// sees the address: `on_fetched` gets the calendar.
+    ConnectCalendar
+    ForgetCalendar
+    RefreshCalendar
+    /// Sends `text` to the AI provider; `Flow.summary_arrived` gets the answer.
+    Summarise { meeting: i64, text: str }
+    /// Lets the user choose a text file; `on_picked` gets it, unless they cancel. `endings` without dots: ["json"].
+    OpenText { page: Page, title: str, endings: Vec<str> }
+    /// Shows a web page in the browser.
+    OpenUrl(str)
+    /// The user wants to allow what `Status.access` says is missing.
+    AskAccess
+    OpenLogs
+    /// Loads something from the web. The page must have told the user where it goes.
+    /// `on_fetched` gets the answer, with the page's own `tag`.
+    Fetch { page: Page, tag: str, request: tinydictate.platform.WebRequest }
+    /// Types text into the next place the user clicks, in another program.
+    Insert(str)
+    /// Asks for the chosen AI provider's key and puts it in the system's key store.
+    SaveKey
+    RemoveKey
+    /// Fills `Status.mics`.
+    ListMics
+    /// Sends a made-up sentence to the AI provider; `Msg.Tested` has the outcome.
+    TestAi
+    /// Undoes the last change a transform made, once the user is back at that place.
+    UndoChange
+    /// Asks the user for a file, then calls `Flow.import_file` or `Flow.export_file`.
+    ImportFile(Book)
+    ExportFile(Book)
+    /// About the clean-up models.
+    Clean(CleanRequest)
+    /// The user deleted the history, or `everything`: the loop forgets its copies too.
+    Forget { everything: bool }
+    LookForUpdate
+    RestartToUpdate
+    Quit
+}
+
+/// A file the user chose. `problem` says why there is no text, or is "".
+pub struct PickedFile { name: str, text: str = "", problem: str = "" }
+
+@derive(Copy, Eq, Show)
+pub enum Page { Home, Notetaker, Insights, Dictionary, Snippets, Style, Transforms, Scratchpad, Settings, Help }
+
+pub struct Flow {
+    page: Page = Page.Home
+    dark: bool = false
+    sidebar: bool = true
+    /// Where the system draws its buttons over the top bar.
+    buttons: tinydictate.platform.WindowButtons = tinydictate.platform.WindowButtons.usual()
+    /// The window's size when it opens.
+    size: ui.Size = ui.Size { w: 1180.0, h: 780.0 }
+    /// A short message at the bottom of the window; "" for none.
+    toast: str = ""
+    /// Wall clock, refreshed every turn of the window loop.
+    now_ms: i64 = 0
+    /// Local time minus UTC, now.
+    offset_ms: i64 = 0
+    zone: Zone = Zone {}
+    /// A page wants the clipboard's text; the window answers with `Msg.Pasted`.
+    wants_paste: bool = false
+    /// The empty part of the top bar was clicked: the system decides whether that was a double click, and what it does.
+    bar_clicked: bool = false
+    /// Something changed outside a message: draw again.
+    stale: bool = false
+    /// When `tell` put its toast up; 0 for none.
+    told_ms: i64 = 0
+    /// How the dictation loop is doing, refreshed every turn.
+    status: Status = Status {}
+    /// The user's settings as the loop has them. To change one, send `Request.Settings`.
+    prefs: tinydictate.core.Settings = tinydictate.core.Settings {}
+    rules: Rules = Rules {}
+    tools: Tools = Tools {}
+    cleaning: Cleaning = Cleaning {}
+    clean: CleanState = CleanState {}
+    /// The last text a transform has worked on.
+    change: Option<Change> = .None
+    /// What the pages want from the dictation loop. It empties this every turn.
+    requests: Vec<Request> = []
+    /// Answers to requests, waiting to be handled as messages.
+    inbox: Vec<Msg> = []
+    home: HomeState = HomeState {}
+    notetaker: NotetakerState = NotetakerState {}
+    insights: InsightsState = InsightsState {}
+    dictionary: DictionaryState = DictionaryState {}
+    snippets: SnippetsState = SnippetsState {}
+    style: StyleState = StyleState {}
+    transforms: TransformsState = TransformsState {}
+    scratchpad: ScratchpadState = ScratchpadState {}
+    settings: SettingsState = SettingsState {}
+    help: HelpState = HelpState {}
+}
+
+pub enum Msg {
+    Open(Page)
+    ToggleDark
+    ToggleSidebar
+    ClickBar
+    Toast(str)
+    ClearToast
+    CloseWindow
+    AskAccess
+    Picked(Page, PickedFile)
+    Tested(str, bool)
+    CleanTested(str, bool)
+    Fetched(Page, str, tinydictate.platform.WebReply)
+    Pasted(str)
+    ShowMeeting(i64)
+    Home(HomeMsg)
+    Notetaker(NotetakerMsg)
+    Insights(InsightsMsg)
+    Dictionary(DictionaryMsg)
+    Snippets(SnippetsMsg)
+    Style(StyleMsg)
+    Transforms(TransformsMsg)
+    Scratchpad(ScratchpadMsg)
+    Settings(SettingsMsg)
+    Clean(CleanMsg)
+    Help(HelpMsg)
+}
+
+/// Takes the waiting answers out, the first one last.
+pub fn Flow.waiting(mut s: Flow) -> Vec<Msg> {
+    let waiting = std.mem.replace(mut s.inbox, [])
+    waiting.reverse()
+    waiting
+}
+
+/// Handles waiting answers while there is no window to do it.
+pub fn Flow.take_inbox(mut s: Flow) needs { sql.Db } {
+    let cmds = ui.Cmds.new<Msg>()
+    let waiting = s.waiting()
+    while (try waiting.pop()).ok() is .Some(m) { s.on(move m, mut cmds) }
+    // Nobody was there to read it.
+    s.toast = ""
+}
+
+/// Runs one message. A database error becomes a toast: the window must never go down with it.
+pub fn Flow.on(mut s: Flow, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.Db } {
+    try { s.run(move msg, mut cmds)? } catch { e => s.complain(e, mut cmds) }
+}
+
+pub fn Flow.complain(mut s: Flow, _e: sql.Error, mut cmds: ui.Cmds<Msg>) {
+    s.say("Something could not be saved or read. Please try again.", mut cmds)
+}
+
+pub fn Flow.say(mut s: Flow, text: str, mut cmds: ui.Cmds<Msg>) {
+    s.toast = text.clone()
+    cmds.after(std.time.millis(3500), .ClearToast)
+}
+
+/// A toast from outside a message. The window takes it down.
+pub fn Flow.tell(mut s: Flow, text: str) {
+    s.toast = text.clone()
+    s.told_ms = s.now_ms
+    s.stale = true
+}
+
+priv fn Flow.run(mut s: Flow, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.Db } fails { sql.Error } {
+    match move msg {
+        .Open(page) => s.open(page)?
+        .ToggleDark => {
+            s.dark = !s.dark
+            put_setting("dark", if s.dark { "1" } else { "0" })?
+        }
+        .ToggleSidebar => s.sidebar = !s.sidebar
+        .ClickBar => s.bar_clicked = true
+        .Toast(text) => s.say(text, mut cmds)
+        .ClearToast => s.toast = ""
+        .CloseWindow => {}
+        .AskAccess => s.requests.push(.AskAccess)
+        .Picked(page, file) => s.on_picked(page, file, mut cmds)?
+        .Tested(text, ok) => s.tested(text, ok)
+        .CleanTested(text, ok) => s.router_tested(text, ok)
+        .Fetched(page, tag, reply) => s.on_fetched(page, tag, reply, mut cmds)?
+        .Pasted(text) => s.pasted(text, mut cmds)?
+        .ShowMeeting(id) => s.show_meeting(id)
+        .Home(m) => on_home(mut s, move m, mut cmds)?
+        .Notetaker(m) => on_notetaker(mut s, move m, mut cmds)?
+        .Insights(m) => on_insights(mut s, move m, mut cmds)
+        .Dictionary(m) => on_dictionary(mut s, move m, mut cmds)?
+        .Snippets(m) => on_snippets(mut s, move m, mut cmds)?
+        .Style(m) => on_style(mut s, move m, mut cmds)?
+        .Transforms(m) => on_transforms(mut s, move m, mut cmds)?
+        .Scratchpad(m) => on_scratchpad(mut s, move m, mut cmds)?
+        .Settings(m) => on_settings(mut s, move m, mut cmds)?
+        .Clean(m) => on_clean(mut s, move m, mut cmds)?
+        .Help(m) => on_help(mut s, move m)
+    }
+}
+
+/// A page that sends `Request.OpenText` adds its line here.
+priv fn Flow.on_picked(mut s: Flow, page: Page, file: PickedFile, mut cmds: ui.Cmds<Msg>) needs { sql.Db } fails { sql.Error } {
+    if file.problem != "" { s.say(file.problem, mut cmds); return }
+    match page {
+        _ => {}
+    }
+}
+
+/// A page that sends `Request.Fetch` adds its line here.
+priv fn Flow.on_fetched(mut s: Flow, page: Page, tag: str, reply: tinydictate.platform.WebReply, mut _cmds: ui.Cmds<Msg>)
+    needs { sql.Db } fails { sql.Error }
+{
+    if s.clean_fetched(tag, reply) { return }
+    match page {
+        .Notetaker => s.calendar_fetched(reply)
+        _ => {}
+    }
+}
+
+pub fn Flow.open(mut s: Flow, page: Page) needs { sql.Db } fails { sql.Error } {
+    s.page = page
+    match page {
+        .Home => enter_home(mut s)?
+        .Notetaker => enter_notetaker(mut s)?
+        .Insights => enter_insights(mut s)?
+        .Dictionary => enter_dictionary(mut s)?
+        .Snippets => enter_snippets(mut s)?
+        .Style => enter_style(mut s)?
+        .Transforms => enter_transforms(mut s)?
+        .Scratchpad => enter_scratchpad(mut s)?
+        .Settings => enter_settings(mut s)?
+        .Help => enter_help(mut s)
+    }
+}
+
+pub fn Flow.reload_rules(mut s: Flow) needs { sql.Db } fails { sql.Error } { 
+    let rev = s.rules.rev + 1
+    s.rules = Rules.load()?
+    s.rules.rev = rev
+}
+
+/// The clipboard's text, for the open page's text area.
+priv fn Flow.pasted(mut s: Flow, text: str, mut cmds: ui.Cmds<Msg>) needs { sql.Db } fails { sql.Error } {
+    let input = AreaInput { event: .Type(text.clone()), scroll: 0.0 }
+    match s.page {
+        .Scratchpad => on_scratchpad(mut s, .Body(move input), mut cmds)?
+        .Notetaker => on_notetaker(mut s, .Notes(move input), mut cmds)?
+        .Transforms => on_transforms(mut s, .Prompt(move input), mut cmds)?
+        _ => {}
+    }
+}
+
+
+/// Reads the open page again, for example after the clock or the zone became known.
+pub fn Flow.reopen(mut s: Flow) needs { sql.Db } {
+    let page = s.page
+    let _ = try s.open(page)
+}
+
+/// A dictation just finished: save it and refresh the open page.
+pub fn Flow.finished(mut s: Flow, d: Finished) needs { sql.Db } fails { sql.Error } {
+    if Keeping.load()?.on { save_dictation(d)? }
+    prune_history(d.at_ms)?
+    let page = s.page
+    s.open(page)?
+}
+
+pub fn Flow.load() -> Flow needs { sql.Db } fails { sql.Error } {
+    let s = Flow { dark: setting("dark")? == "1", rules: Rules.load()?, tools: Tools.load()?, cleaning: Cleaning.load()? }
+    s.open(.Home)?
+    s
+}

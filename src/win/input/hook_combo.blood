@@ -1,0 +1,89 @@
+/// Ctrl + Win held together: either Ctrl, either Win, in either order. Free of any Win32 call.
+///
+/// Until text is typed, Windows sees every key as it is, so its own Ctrl+Win shortcuts work.
+/// `Typer` then lifts both keys in the eyes of other apps, and from there this hides their repeats.
+/// Another key brings the hidden modifiers back and is replayed after them.
+///
+/// Nothing can stick: a real release is hidden only when Windows already thinks that key is up.
+namespace tinydictate.win.input
+
+const CTRLS: u32 = 0x3
+const WINS: u32 = 0xC
+
+/// One bit per member key; 0 for any other key.
+pub fn combo_bit(vk: u32) -> u32 {
+    match vk { VK_LCONTROL => 1, VK_RCONTROL => 2, VK_LWIN => 4, VK_RWIN => 8, _ => 0 }
+}
+
+pub const COMBO_VKS: [u32; 4] = [VK_LCONTROL, VK_RCONTROL, VK_LWIN, VK_RWIN]
+
+priv fn is_pair(members: u32) -> bool { members & CTRLS != 0 && members & WINS != 0 }
+
+pub fn combo_step(s: HookState, input: HookInput) -> Step {
+    match input {
+        .Member { bit, down, logical, chorded, now } =>
+            if down { member_down(s, bit, logical, chorded, now) } else { member_up(s, bit, logical) },
+        .Key { class, down, .. } => match class {
+            .Talk | .FakeCtrl => Step { next: s },
+            .Modifier => combo_other(s, down, .None),
+            .Other => combo_other(s, down, .Some(.UserInput)),
+        },
+        .TalkLifted => Step { next: HookState { lifted: s.phase != .Idle, ..s } },
+        .Click => other_down(s, true, .Some(.UserInput)),
+        .Tick { away, now, logical, .. } => combo_tick(s, logical, away, now),
+    }
+}
+
+priv fn member_down(s: HookState, bit: u32, logical: u32, chorded: bool, now: u32) -> Step {
+    let idle = s.phase == .Idle
+    let before = if idle { logical } else { s.members }
+    // Auto-repeat. During a hold it would press the key again in the middle of typed text.
+    if before & bit != 0 { return Step { next: s, swallow: !idle } }
+    let members = before | bit
+    let joined = HookState { members, ..s }
+    if s.phase == .Held { return Step { next: joined, swallow: true } }
+    if is_pair(members) && !is_pair(before) {
+        if !chorded {
+            let next = HookState { phase: .Held, misses: 0, seen: now, ..joined }
+            return Step { next, event: .Some(.Pressed), swallow: s.lifted }
+        }
+        if idle { return Step { next: HookState { phase: .Chord, seen: now, ..joined } } }
+    }
+    // Windows keeps track of a lone key by itself.
+    if idle { Step { next: s } } else { Step { next: joined, swallow: s.lifted } }
+}
+
+priv fn member_up(s: HookState, bit: u32, logical: u32) -> Step {
+    let swallow = logical & bit == 0
+    let members = s.members & ~bit
+    let ended = s.phase == .Held && !is_pair(members)
+    let event: Option<tinydictate.platform.KeyEvent> = if ended { .Some(.Released) } else { .None }
+    if members == 0 { return Step { next: HookState { key: s.key }, event, swallow } }
+    Step { next: HookState { phase: if ended { .Chord } else { s.phase }, members, ..s }, event, swallow }
+}
+
+priv fn combo_other(s: HookState, down: bool, idle: Option<tinydictate.platform.KeyEvent>) -> Step {
+    let r = other_down(s, down, idle)
+    if !down || !s.lifted { return r }
+    Step { next: HookState { lifted: false, ..r.next }, event: r.event, swallow: true, replay: s.members }
+}
+
+priv fn combo_tick(s: HookState, logical: u32, away: bool, now: u32) -> Step {
+    if s.phase == .Idle { return Step { next: s } }
+    if away || slept(s, now) { return lose(s, .Interrupted) }
+    // Hidden keys stay hidden unless Windows stopped calling our hook.
+    let wrong = if s.lifted { logical != 0 } else if s.phase == .Held { !is_pair(logical) } else { logical == 0 }
+    let misses: u32 = if wrong { s.misses + 1 } else { 0 }
+    if misses >= MISSES_TO_RELEASE { return lose(s, if s.lifted { .Interrupted } else { .Released }) }
+    Step { next: HookState { misses, seen: now, ..s } }
+}
+
+/// Presses the hidden `members` again, then the key that needs them.
+pub fn replay_keys(members: u32, vk: u32, scan: u32, is_extended: bool) -> Vec<KeyInput> {
+    let out: Vec<KeyInput> = []
+    for m in COMBO_VKS {
+        if members & combo_bit(m) != 0 { out.push(key_input(m, 0, if extended(m) { KEYEVENTF_EXTENDED } else { 0 })) }
+    }
+    out.push(key_input(vk, scan.to_u16(), if is_extended { KEYEVENTF_EXTENDED } else { 0 }))
+    out
+}

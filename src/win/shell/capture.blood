@@ -1,0 +1,44 @@
+/// Pictures of the shell's own windows, for the demo and tests. Never the screen or other apps.
+namespace tinydictate.win.shell
+
+priv const SETTLE_MS: u32 = 150
+priv const PW_RENDERFULLCONTENT: u32 = 2
+
+const MAX_SAME_CLASS: u64 = 1000
+
+/// The first window of `class` that belongs to this process, or 0.
+pub fn own_window(class: str) -> u64 needs { User, Kernel } {
+    let hwnd: u64 = 0
+    // Another copy of the app has windows of the same classes.
+    for _ in 0..MAX_SAME_CLASS {
+        hwnd = User.find_window_after(0, hwnd, wide(class), .None)
+        if hwnd == 0 { return 0 }
+        let process: u32 = 0
+        let _ = User.window_process(hwnd, mut process)
+        if process == Kernel.process_id() { return hwnd }
+    }
+    0
+}
+
+/// What `hwnd` shows, or `.None` when it is not a window of ours. A menu has to paint itself into
+/// the picture (`composed` false); other windows are copied as the desktop compositor has them.
+pub fn capture_window(hwnd: u64, composed: bool) -> Option<Canvas> needs { User, Gdi, Kernel } {
+    let process: u32 = 0
+    let _ = User.window_process(hwnd, mut process)
+    if hwnd == 0 || process != Kernel.process_id() { return .None }
+    let r = Rect {}
+    let _ = User.window_rect(hwnd, mut r)
+    if r.width() <= 0 || r.height() <= 0 { return .None }
+    let s = Surface.create(r.width().to_u64(), r.height().to_u64())
+    // The desktop compositor runs a few frames behind: the first picture only wakes it.
+    let how: u32 = if composed { PW_RENDERFULLCONTENT } else { 0 }
+    let _ = User.print_window(hwnd, s.dc, how)
+    let _ = User.wait_messages(0, [], SETTLE_MS, 0, 0)
+    let printed = User.print_window(hwnd, s.dc, how) != 0
+    let c = Canvas.new(s.width, s.height)
+    let _ = Gdi.copy_in(mut c.px, s.bits, s.width * s.height * 4)
+    s.free()
+    // GDI leaves alpha at 0 for opaque windows.
+    for p in mut c.px { p = p | 0xFF00_0000 }
+    if printed { .Some(c) } else { .None }
+}

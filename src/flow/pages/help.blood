@@ -1,0 +1,106 @@
+/// The Help page.
+namespace tinydictate.flow
+
+@derive(Copy)
+pub struct HelpState { licences: bool = false }
+
+@derive(Copy)
+pub enum HelpMsg { Logs, Licences }
+
+/// What the program contains, and under which terms.
+const PARTS: [(str, str); 8] = [
+    ("This program, a port of TinyDictate", "GNU GPL, version 3 or later"),
+    ("tinyasr and its speech models", "GNU GPL, version 3 or later"),
+    ("Silero VAD, finds speech in sound", "MIT"),
+    ("Blood, runtime and standard library", "MIT"),
+    ("Unicode tables", "Unicode License V3"),
+    ("Figtree typeface", "SIL Open Font License 1.1"),
+    ("EB Garamond typeface", "SIL Open Font License 1.1"),
+    ("Lucide icons", "ISC, some MIT"),
+]
+
+/// Called when the page opens. It shows nothing that has to be read.
+pub fn enter_help(mut s: Flow) { s.help.licences = false }
+
+pub fn on_help(mut s: Flow, move msg: HelpMsg) {
+    match msg {
+        .Logs => s.requests.push(.OpenLogs)
+        .Licences => { s.help.licences = !s.help.licences }
+    }
+}
+
+pub fn draw_help(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    page(mut v, p, "Help", COLUMN, { mut _v => }) { mut v =>
+        section(mut v, p, "how", "How to dictate") { mut v =>
+            step(mut v, p, "1", "Click where the text should go, in any program.")
+            step(mut v, p, "2", "Hold ${s.status.talk_key} and speak.")
+            step(mut v, p, "3", "Let go. The text is typed at the cursor.")
+        }
+        section(mut v, p, "speech", "Languages") { mut v =>
+            tip(mut v, p, "which", "Which languages", "All ${tinydictate.lang.LANGUAGES.len()} are in Settings, under Languages. Download the ones you speak and tick them.")
+            rule(mut v, p, "r1")
+            tip(mut v, p, "detect", "Finding the language by listening", "With more than one ticked, BloodFlow listens to the first two seconds or so and checks again at the end. The letters on the indicator show which one it hears. After a very short dictation it stays with the last language.")
+            rule(mut v, p, "r2")
+            tip(mut v, p, "mixed", "One language for each dictation", "A sentence that mixes two languages comes out in one of them. Let go of the key between them. If languages that sound alike are mixed up, choose one in the menu or in Settings.")
+        }
+        section(mut v, p, "keys", "Shortcuts") { mut v => draw_shortcuts(s, mut v, p) }
+        section(mut v, p, "wrong", "When something goes wrong") { mut v =>
+            tip(mut v, p, "nothing", "Nothing is typed", "Check the microphone in Settings. Password fields are skipped on purpose.")
+            if std.os.target() is .MacOs {
+                rule(mut v, p, "r1")
+                tip(mut v, p, "mac", "macOS asks for permissions", "Microphone, Accessibility and Input Monitoring are needed to hear you, type for you and notice the talk key.")
+            }
+            rule(mut v, p, "r2")
+            action_row(mut v, p, "logs", ("Log folder", "The log never holds what you said, only what the program did."), "Open", .Help(.Logs))
+        }
+        section(mut v, p, "about", "Licences") { mut v =>
+            say(mut v, "gpl", "BloodFlow is free software under the GNU GPL, version 3 or later. It comes without any warranty.", 13.0, FACE_TEXT, p.soft)
+            if s.help.licences {
+                for (name, terms) in PARTS {
+                    v.row("p-$name", ui.Box { gap: 16.0 }) { mut v =>
+                        say(mut v, "name", name, 13.5, FACE_MEDIUM, p.text)
+                        v.space()
+                        say(mut v, "terms", terms, 13.0, FACE_TEXT, p.soft)
+                    }
+                }
+            }
+            v.row("more", ui.Box {}) { mut v => button(mut v, p, "do", if s.help.licences { "Hide parts" } else { "Show all parts" }, .Outline, .Help(.Licences)) }
+        }
+    }
+}
+
+priv fn draw_shortcuts(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    shortcut(mut v, p, "talk", "Dictate, while held", s.status.talk_key, true)
+    for t in s.tools.items {
+        if hotkey_named(t.hotkey) is .Some(c) { shortcut(mut v, p, "t-${t.id}", "${t.name}: change the selected text", hotkey_label(c), s.tools.on) }
+    }
+    if !s.tools.on { say(mut v, "off", "Transforms are switched off, so their shortcuts do nothing.", 13.0, FACE_TEXT, p.soft) }
+}
+
+priv fn shortcut(mut v: ui.View<Msg>, p: Palette, key: str, name: str, keys: str, on: bool) {
+    v.row(key, ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+        say(mut v, "name", name, 14.0, FACE_MEDIUM, if on { p.text } else { p.soft })
+        v.space()
+        key_badge(mut v, p, keys, on)
+    }
+}
+
+priv fn step(mut v: ui.View<Msg>, p: Palette, n: str, text: str) {
+    v.row("s-$n", ui.Box { gap: 12.0 }) { mut v =>
+        v.row("no", ui.Box { w: .Fixed(12.0) }) { mut v => say(mut v, "n", n, 14.0, FACE_STRONG, p.accent) }
+        say(mut v, "text", text, 14.0, FACE_MEDIUM, p.text)
+    }
+}
+
+priv fn tip(mut v: ui.View<Msg>, p: Palette, key: str, name: str, about: str) {
+    v.col(key, ui.Box { gap: 3.0 }) { mut v =>
+        say(mut v, "name", name, 15.0, FACE_MEDIUM, p.text)
+        say(mut v, "about", about, 13.0, FACE_TEXT, p.soft)
+    }
+}
+
+test "the log folder is asked for" {
+    let s = Flow {}
+    on_help(mut s, .Logs)
+    assert s.requests.len() == 1 && s.requests[0] is .OpenLogs
+}

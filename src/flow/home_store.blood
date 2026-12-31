@@ -1,0 +1,105 @@
+/// The dictations on the Home page, and the totals beside them.
+namespace tinydictate.flow
+
+pub const DAY_MS: i64 = 86_400_000
+/// Dictations on one page of the list.
+pub const HOME_PAGE: i64 = 100
+
+@derive(sql.Row)
+pub struct Dictation { id: i64, at_ms: i64, text: str }
+
+@derive(Copy)
+pub struct Totals { words: i64 = 0, notes: i64 = 0, streak: i64 = 0 }
+
+/// Days since 1970 on the user's clock.
+pub fn day_of(at_ms: i64, offset_ms: i64) -> i64 {
+    let t = at_ms + offset_ms
+    let day = t / DAY_MS
+    if t % DAY_MS < 0 { day - 1 } else { day }
+}
+
+/// `%` and `_` in a search mean themselves.
+priv fn like(text: str) -> str { "%${text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%" }
+
+/// The first letter in capitals, as at the start of a sentence.
+priv fn capital_first(text: str) -> str { if text.is_empty() { "" } else { with_first_letter(text, 0, true, "") } }
+
+/// One page, the newest first, and whether there are older ones. SQLite only ignores the case of A to Z, so
+/// other alphabets are looked up as typed, in small letters, with a capital, and in capitals.
+pub fn dictations(query: str, page: i64) -> (Vec<Dictation>, bool) needs { sql.Db } fails { sql.Error } {
+    let q = query.trim()
+    let skip = page * HOME_PAGE
+    let most = HOME_PAGE + 1
+    let rows = if q.is_empty() {
+        sql"SELECT id, at_ms, text FROM dictations ORDER BY at_ms DESC, id DESC LIMIT $most OFFSET $skip".query_as<Dictation>()?
+    } else {
+        let low = std.text.lower(q)
+        let (a, b, c, d) = (like(q), like(low), like(capital_first(low)), like(std.text.upper(q)))
+        sql"SELECT id, at_ms, text FROM dictations WHERE text LIKE $a ESCAPE '\\' OR text LIKE $b ESCAPE '\\' OR text LIKE $c ESCAPE '\\' OR text LIKE $d ESCAPE '\\' ORDER BY at_ms DESC, id DESC LIMIT $most OFFSET $skip".query_as<Dictation>()?
+    }
+    let more = rows.len() > HOME_PAGE.to_u64()
+    if more { rows.truncate(HOME_PAGE.to_u64()) }
+    (rows, more)
+}
+
+pub fn delete_dictation(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM dictations WHERE id = $id".exec()? }
+
+/// Days in a row with a dictation, up to today. A day without one ends the streak only once it is over.
+pub fn streak_of(days: [i64], today: i64) -> i64 {
+    let n: i64 = 0
+    let next = today
+    for day in days {
+        if day > today { continue }
+        if n == 0 && day == today - 1 { next = day }
+        if day != next { break }
+        n += 1
+        next -= 1
+    }
+    n
+}
+
+pub fn totals(now_ms: i64, offset_ms: i64) -> Totals needs { sql.Db } fails { sql.Error } {
+    let days = sql"SELECT DISTINCT (at_ms + $offset_ms) / ${DAY_MS} AS day FROM dictations ORDER BY day DESC".query_as<DayRow>()?
+    let list: Vec<i64> = []
+    for d in days { list.push(d.day) }
+    Totals {
+        words: sql"SELECT coalesce(sum(words), 0) FROM dictations".scalar<i64>()?,
+        notes: sql"SELECT count(*) FROM meetings".scalar<i64>()?,
+        streak: streak_of(list, day_of(now_ms, offset_ms)),
+    }
+}
+
+@derive(sql.Row, Copy)
+priv struct DayRow { day: i64 }
+
+/// "Today", "Yesterday", "Monday, 3 March", and with the year when it is another one.
+pub fn day_name(day: i64, today: i64) -> str {
+    if day == today { return "Today" }
+    if day == today - 1 { return "Yesterday" }
+    let d = std.time.civil_from_days(std.num.clamp(day, 0, 2_000_000))
+    let number: u8 = d.day
+    let out = "${std.time.weekday_long(std.time.weekday(d))}, $number ${std.time.month_long(d.month)}"
+    if d.year != std.time.civil_from_days(std.num.clamp(today, 0, 2_000_000)).year { out.push(" ${d.year}") }
+    out
+}
+
+/// "09:05"
+pub fn clock_time(at_ms: i64, offset_ms: i64) -> str {
+    let minutes = (at_ms + offset_ms - day_of(at_ms, offset_ms) * DAY_MS) / 60_000
+    let out = ""
+    std.text.push_u64_pad_start(mut out, (minutes / 60).to_u64(), 2, std.text.Char('0'))
+    out.push(":")
+    std.text.push_u64_pad_start(mut out, (minutes % 60).to_u64(), 2, std.text.Char('0'))
+    out
+}
+
+/// 12345 as "12,345".
+pub fn grouped(n: i64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 && digits.byte(i - 1) != '-' { out.push(",") }
+        out.push(digits[i..(i + 1)])
+    }
+    out
+}

@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BloodFlow: private dictation for Mac and Windows</title>
+  <meta name="description" content="Hold two keys, speak, and your words are typed where your cursor is. Speech is recognised on your own computer. Free and open source, in alpha.">
+  <meta property="og:title" content="BloodFlow: private dictation for Mac and Windows">
+  <meta property="og:description" content="Hold two keys, speak, and your words are typed where your cursor is. Free, open source, and on your own computer.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://bloodflow-app.pages.dev/img/share.jpg">
+  <meta name="theme-color" content="#f3efea">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="preload" href="/fonts/EBGaramond-wght.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/Figtree-wght.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to the page</a>
+  <header class="bar">
+    <a class="brand" href="/"><svg class="mark" viewBox="0 0 18 18" aria-hidden="true"><rect x="1.6" y="7" width="1.9" height="3.9" rx=".9"/><rect x="4.8" y="4.7" width="1.9" height="8.7" rx=".9"/><rect x="8.1" y="1.5" width="1.9" height="15" rx=".9"/><rect x="11.3" y="4.7" width="1.9" height="8.7" rx=".9"/><rect x="14.5" y="7" width="1.9" height="3.9" rx=".9"/></svg> BloodFlow</a>
+    <nav aria-label="Page">
+      <a href="#features">Features</a>
+      <a href="#privacy">Privacy</a>
+      <a href="#install">Install</a>
+      <a href="#questions">Questions</a>
+    </nav>
+    <a class="button quiet small" href="%PROJECT%">GitHub</a>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <p class="tag"><b>Alpha</b> Free and open source</p>
+      <h1>Hold two keys. <em>Say it.</em></h1>
+      <p class="lead">BloodFlow types what you say, right where your cursor is. Your speech is recognised on your own computer, and there is no account.</p>
+      <div class="get">
+        <a class="button for-mac" data-if="mac" data-href="mac.url" href="%PROJECT%/releases">Download for Mac</a>
+        <a class="button for-windows" data-if="windows" data-href="windows.url" href="%PROJECT%/releases">Download for Windows</a>
+        <span class="button soon for-mac" data-if="no-mac">Mac: coming soon</span>
+        <span class="button soon for-windows" data-if="no-windows">Windows: coming soon</span>
+        <a class="button" data-if="unknown" href="%PROJECT%/releases">See the downloads on GitHub</a>
+      </div>
+      <p class="fine" data-if="out">Version <span data-text="version"></span>.
+        <span data-if="mac">Mac: <span data-text="mac.size"></span>, macOS 15 or newer, Apple silicon.</span>
+        <span data-if="windows">Windows: <span data-text="windows.size"></span>, Windows 10 (1809) or 11, 64-bit.</span></p>
+      <p class="fine" data-if="none">The first public version is being prepared. You can already read the code.</p>
+      <p class="fine" data-if="unknown">The newest version could not be looked up just now.</p>
+      <p class="fine phone">BloodFlow runs on Mac and Windows computers, so open this page there to install it.</p>
+
+      <div class="try" id="try">
+        <canvas id="flow" aria-hidden="true"></canvas>
+        <div class="sheet">
+          <p class="said" id="said"><span id="words">Thank you for the quick reply.</span><i class="caret"></i></p>
+          <p class="note" id="note">A small demonstration. This page does not listen.</p>
+        </div>
+        <button class="keys" id="keys" type="button" aria-describedby="note">
+          <span class="key"><i>⌃</i><span class="mac-key">control</span><span class="win-key">Ctrl</span></span>
+          <span class="key"><i class="mac-key">⌥</i><span class="mac-key">option</span><i class="win-key">⊞</i><span class="win-key">Win</span></span>
+          <span class="press">Press and hold</span>
+        </button>
+      </div>
+    </section>
+
+    <section class="features" id="features">
+      <h2>It writes what you <em>meant.</em></h2>
+      <div class="panel correct">
+        <div>
+          <h3>Change your mind mid-sentence</h3>
+          <p>Fillers and repeated words go away by themselves. For corrections like this one, a small model runs on your computer. BloodFlow downloads it once (640 MB), and you can remove it.</p>
+        </div>
+        <div class="correction">
+          <p class="you">You say</p>
+          <p class="line"><del>Oh,</del> I need to bring my <del>dog. No, I mean my</del> cat.</p>
+          <p class="you">BloodFlow types</p>
+          <p class="line typed">I need to bring my cat.</p>
+        </div>
+      </div>
+      <div class="pair">
+        <div class="panel tongues">
+          <h3>About 75 languages</h3>
+          <p class="names" aria-hidden="true">English <b>Русский</b> Українська Deutsch <b>Français</b> Español العربية <b>日本語</b> Italiano 한국어 <b>Polski</b> Türkçe हिन्दी</p>
+          <p>English, Russian and Ukrainian come with the app. You add the others with one click, and BloodFlow can find out by listening which one you speak.</p>
+        </div>
+        <div class="panel words">
+          <h3>Your own words</h3>
+          <dl>
+            <div><dt>btw</dt><dd>by the way</dd></div>
+            <div><dt>asap</dt><dd>as soon as possible</dd></div>
+            <div><dt>meeting link</dt><dd>https://meet.example.com/room</dd></div>
+          </dl>
+          <p>Teach it names, replacements and phrases that become longer text. You can also choose how formal it is for each kind of program.</p>
+        </div>
+      </div>
+      <div class="panel notes">
+        <div>
+          <h3>Meetings, written down</h3>
+          <p>Record a meeting as text: you as “Me”, and what your computer plays as “Others”. The transcript stays on your computer, next to your own notes.</p>
+        </div>
+        <img src="/img/notetaker.webp" width="1600" height="1058" loading="lazy" alt="BloodFlow's Notetaker with the transcript of a meeting. The lines are marked Me and Others.">
+      </div>
+    </section>
+
+    <section class="dark" id="privacy">
+      <h2>Your voice stays <em>with you.</em></h2>
+      <p class="lead">Speech is recognised on your computer, and the sound of a dictation is never saved. History, notes and settings are files on your own disk. There are no usage statistics.</p>
+      <h3>What does use the internet</h3>
+      <table>
+        <thead><tr><th>What</th><th>Where it goes</th><th>When</th></tr></thead>
+        <tbody>
+          <tr><th>Looking for updates</th><td>GitHub, which sees your internet address as any website does. Nothing about you is sent.</td><td>Now and then, unless you switch it off</td></tr>
+          <tr><th>The clean-up model</th><td>A download from Hugging Face</td><td>Once. You can cancel or remove it</td></tr>
+          <tr><th>More languages</th><td>A download from Hugging Face</td><td>When you add one</td></tr>
+          <tr><th>AI rewriting and meeting summaries</th><td>Your text goes to the AI provider you choose, with your own key, and they may charge you. With Ollama it stays on your computer.</td><td>Off until you set it up</td></tr>
+          <tr><th>Your calendar</th><td>Loaded from the address you enter</td><td>Only if you connect one</td></tr>
+          <tr><th>AI assistants</th><td>What an assistant reads in BloodFlow goes wherever that assistant sends it.</td><td>Off until you allow it</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="install" id="install">
+      <h2>Free. <em>Take it.</em></h2>
+      <p class="lead">No price, no trial, no sign-up. The code is open under the GPL-3.0 licence, so you can read it, change it and share it. <a href="%PROJECT%">Get the code on GitHub</a></p>
+      <p class="alpha"><b>This is an alpha.</b> It is an early version: things may break, and things may still change. Keep a copy of anything you cannot lose.</p>
+      <div class="pair systems">
+        <article class="panel for-mac">
+          <h3>Mac</h3>
+          <p class="needs">macOS 15 or newer, Apple silicon</p>
+          <a class="button" data-if="mac" data-href="mac.url" href="%PROJECT%/releases">Download <span data-text="mac.version"></span>, <span data-text="mac.size"></span></a>
+          <span class="button soon" data-if="no-mac">Coming soon</span>
+          <a class="button" data-if="unknown" href="%PROJECT%/releases">See the downloads on GitHub</a>
+          <ol>
+            <li>Open the downloaded file and drag BloodFlow to Applications.</li>
+            <li>Open BloodFlow. macOS says that it could not check the app for malware. Close that message.</li>
+            <li>Go to <b>System Settings, Privacy &amp; Security</b>, scroll down and choose <b>Open Anyway</b>.</li>
+            <li>BloodFlow then asks for the microphone and explains Accessibility, which it needs to type for you.</li>
+          </ol>
+          <p class="why">Why the warning? The app is signed, but Apple has not checked (notarized) it. You need to do this once. Only do it if you trust this download.</p>
+        </article>
+        <article class="panel for-windows">
+          <h3>Windows</h3>
+          <p class="needs">Windows 10 (version 1809) or 11, 64-bit</p>
+          <a class="button" data-if="windows" data-href="windows.url" href="%PROJECT%/releases">Download <span data-text="windows.version"></span>, <span data-text="windows.size"></span></a>
+          <span class="button soon" data-if="no-windows">Coming soon</span>
+          <a class="button" data-if="unknown" href="%PROJECT%/releases">See the downloads on GitHub</a>
+          <ol>
+            <li>Open the downloaded installer. It needs no administrator.</li>
+            <li>If Windows shows “Windows protected your PC”, choose <b>More info</b>, then <b>Run anyway</b>.</li>
+            <li>Follow the steps. BloodFlow's icon appears near the clock.</li>
+            <li>If Smart App Control is on, Windows may not let the installer run at all.</li>
+          </ol>
+          <p class="why">Why the warning? The installer is not signed with a paid certificate, so Windows does not know who made it. Only go on if you trust this download.</p>
+        </article>
+      </div>
+      <p class="fine" data-if="out">To check a download, compare it with the sums on the <a data-href="page" href="%PROJECT%/releases">release page</a>.</p>
+    </section>
+
+    <section class="questions" id="questions">
+      <h2>Good to know</h2>
+      <div>
+        <details><summary>Does it work without the internet?</summary><p>Yes. Dictation works offline. You need a connection to get updates, more languages or the clean-up model, and for an online AI provider if you choose one.</p></details>
+        <details><summary>How do updates work?</summary><p>BloodFlow looks for a new version now and then, downloads it in the background and checks its signature. It installs it when you are away, never during a dictation or a meeting. You can switch this off, or check by hand, in Settings. Versions before 0.5.0 cannot do this, so install 0.5.0 or newer by hand once.</p></details>
+        <details><summary>Which keys do I hold?</summary><p>Control and Option on a Mac, Ctrl and the Windows key on Windows. Wait for the short sound, speak, then let go. You can choose another key in Settings.</p></details>
+        <details><summary>What is Blood?</summary><p><a href="https://github.com/anomalyco/blood">Blood</a> is a programming language by Anomaly. BloodFlow is written in it, window included. Anomaly did not make BloodFlow and does not endorse it.</p></details>
+        <details><summary>Where do I report a problem?</summary><p>On <a href="%PROJECT%/issues">GitHub</a>. Please say which version you have. It is shown in Settings.</p></details>
+      </div>
+    </section>
+
+    <section class="end">
+      <h2>Own your <em>voice.</em></h2>
+      <div class="get">
+        <a class="button for-mac" data-if="mac" data-href="mac.url" href="%PROJECT%/releases">Download for Mac</a>
+        <a class="button for-windows" data-if="windows" data-href="windows.url" href="%PROJECT%/releases">Download for Windows</a>
+        <span class="button soon for-mac" data-if="no-mac">Mac: coming soon</span>
+        <span class="button soon for-windows" data-if="no-windows">Windows: coming soon</span>
+        <a class="button" data-if="unknown" href="%PROJECT%/releases">See the downloads on GitHub</a>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <a class="brand" href="/"><svg class="mark" viewBox="0 0 18 18" aria-hidden="true"><rect x="1.6" y="7" width="1.9" height="3.9" rx=".9"/><rect x="4.8" y="4.7" width="1.9" height="8.7" rx=".9"/><rect x="8.1" y="1.5" width="1.9" height="15" rx=".9"/><rect x="11.3" y="4.7" width="1.9" height="8.7" rx=".9"/><rect x="14.5" y="7" width="1.9" height="3.9" rx=".9"/></svg> BloodFlow</a>
+    <p>Built in <a href="https://github.com/anomalyco/blood">Blood</a> by <a href="https://anoma.ly">Anomaly</a>. BloodFlow is a separate project and is not made or endorsed by Anomaly.</p>
+    <p>It began as a port of <a href="https://github.com/caliperdynamics/TinyDictate">TinyDictate</a> by Caliper Dynamics. Speech recognition by <a href="https://github.com/dkaraush/tinyasr">tinyasr</a>.</p>
+    <p><a href="%PROJECT%">GitHub</a> <a href="%PROJECT%/blob/main/LICENSE">GPL-3.0 licence</a> <a href="%PROJECT%/releases">All versions</a></p>
+    <p>This page sets no cookies and has no tracking.</p>
+  </footer>
+  <script type="module" src="/src/page.js"></script>
+</body>
+</html>

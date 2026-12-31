@@ -1,0 +1,46 @@
+/// The card on Home and Settings while the permission for dictation is missing, and just after it was given.
+namespace tinydictate.flow
+
+priv const STEPS: [str; 3] = [
+    "Press the button below. System Settings opens at the list “Accessibility”.",
+    "Switch BloodFlow on. If it is not in the list, press + and choose it in Applications.",
+    "That is all. This card turns green by itself within a few seconds.",
+]
+
+pub fn access_card(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    match s.status.access {
+        .Fine => {}
+        .Given => card(mut v, p, "access", 18.0, 0.0) { mut v =>
+            v.row("ready", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                icon(mut v, "icon", ICON_CHECK, 18.0, p.good)
+                say(mut v, "title", "Ready: hold ${if s.status.talk_key == "" { "the talk key" } else { s.status.talk_key }} and speak", 15.0, FACE_STRONG, p.good)
+            }
+        }
+        .Missing => card(mut v, p, "access", 20.0, 14.0) { mut v => how_to_allow(mut v, p) }
+    }
+}
+
+priv fn how_to_allow(mut v: ui.View<Msg>, p: Palette) {
+    v.col("why", ui.Box { gap: 4.0 }) { mut v =>
+        say(mut v, "title", "Dictation needs Accessibility", 17.0, FACE_STRONG, p.text)
+        wrapped(mut v, "text", "It lets BloodFlow notice the talk key and type what you say into other programs. Notes and meetings work without it.", 13.5, FACE_TEXT, p.soft)
+    }
+    v.col("steps", ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..STEPS.len() {
+            v.row("step-$i", ui.Box { gap: 10.0 }) { mut v =>
+                let number = v.style(ui.Style { font: font(14.0, FACE_STRONG), color: .Some(p.accent) })
+                v.text_box("number", "${i + 1}.", .Fixed(14.0), .Hug, number)
+                wrapped(mut v, "text", STEPS[i], 14.0, FACE_TEXT, p.text)
+            }
+        }
+    }
+    let st = v.style(ui.Style { bg: .Some(p.well), radius: 10.0, pad: ui.Insets.all(12.0) })
+    v.col("stale", ui.Box { gap: 6.0, style: st }) { mut v =>
+        wrapped(mut v, "again", "BloodFlow is already switched on in the list but does not work? Remove it with the minus button and add it again with +.", 13.0, FACE_TEXT, p.text)
+        wrapped(mut v, "newer", "On macOS 27.3 or later the switch may be under “System & App Protection Override”.", 13.0, FACE_TEXT, p.soft)
+    }
+    v.row("do", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+        button(mut v, p, "allow", "Open Accessibility settings", .Filled, .AskAccess)
+        say(mut v, "state", "Not allowed yet", 13.0, FACE_TEXT, p.soft)
+    }
+}

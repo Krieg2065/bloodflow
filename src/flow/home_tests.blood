@@ -1,0 +1,42 @@
+namespace tinydictate.flow
+
+priv fn said(at_ms: i64, text: str) needs { sql.Db } fails { sql.Error } {
+    save_dictation(Finished { at_ms, text: text.clone(), heard: text.clone(), lang: "en", audio_ms: 1 })?
+}
+
+test "days and times follow the user's clock" {
+    let two_hours: i64 = 7_200_000
+    // 1970-01-02 23:30 in UTC is the 3rd two hours further east.
+    let at = DAY_MS * 2 - 1_800_000
+    assert day_of(at, 0) == 1 && day_of(at, two_hours) == 2
+    assert clock_time(at, 0) == "23:30" && clock_time(at, two_hours) == "01:30"
+    assert clock_time(0, -3_600_000) == "23:00" && day_of(0, -3_600_000) == -1
+    assert day_name(5, 5) == "Today" && day_name(4, 5) == "Yesterday"
+    assert day_name(0, 5) == "Thursday, 1 January" && day_name(0, 400) == "Thursday, 1 January 1970"
+    assert grouped(7) == "7" && grouped(1_234_567) == "1,234,567" && grouped(123) == "123"
+}
+
+test "the streak lasts until a whole day is missed" {
+    assert streak_of([], 10) == 0
+    assert streak_of([10, 9, 8, 6], 10) == 3
+    assert streak_of([9, 8], 10) == 2
+    assert streak_of([8, 7], 10) == 0
+}
+
+test "the list is found, paged and counted" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        said(DAY_MS * 3, "Привет, мир")?
+        said(DAY_MS * 4, "Hello 100% world")?
+        for i in 0..100i64 { said(DAY_MS * 5 + i, "plain words here")? }
+        let (first, more) = dictations("", 0)?
+        assert first.len() == 100 && more && first[0].at_ms == DAY_MS * 5 + 99
+        let (second, none) = dictations("", 1)?
+        assert second.len() == 2 && !none
+        for q in ["привет", "ПРИВЕТ", "МИР", "100%", "hello"] { assert dictations(q, 0)?.0.len() == 1 }
+        assert dictations("1_0", 0)?.0.len() == 0 && dictations("%", 0)?.0.len() == 1
+        let t = totals(DAY_MS * 5 + 1000, 0)?
+        assert t.words == 305 && t.notes == 0 && t.streak == 3
+        delete_dictation(second[0].id)?
+        assert dictations("100%", 0)?.0.len() == 0
+    }
+}

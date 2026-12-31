@@ -1,0 +1,197 @@
+/// `BloodFlow mcp`: lets an AI assistant the user connected read dictations, notes and meetings over MCP.
+/// It speaks on standard input and output and starts nothing else. Off until the user allows it in Settings.
+namespace tinydictate.assistant
+
+const OFF: str = "BloodFlow does not allow this. The user can change it in BloodFlow under Settings, Integrations."
+/// The longest answer in rows, and in lines of one meeting.
+const MOST: i64 = 100
+const USUAL: i64 = 20
+const MOST_LINES: i64 = 5000
+
+/// Asks what is allowed. Not a tool: the assistant cannot see or call it.
+pub const PERMISSION: str = "?"
+/// The app holds the database nearly always, so do not wait for it.
+const TRY_MS: u64 = 50
+
+/// The program's result code. Messages go to standard error: standard output belongs to the protocol.
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let dir = tinydictate.core.data_dir() ?? return 2
+    let path = std.path.join(dir, "BloodFlow.db")
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+        std.sys.Stdio.eprintln("BloodFlow: there is no database yet. Start BloodFlow once.")
+        return 1
+    }
+    serve(dir, path)
+}
+
+/// From the database when it is free, otherwise from the app that has it. Opened for one answer only, so that
+/// the app can always start.
+priv fn consult(dir: str, path: str, name: str, arguments: str) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { busy_ms: TRY_MS }) } { respond(name, arguments) }
+    } catch {
+        // Nearly always the app has it. If not, asking the app reports the trouble.
+        _ => ask_app(dir, Question { name: name.clone(), arguments: arguments.clone() })
+    }
+}
+
+priv fn serve(dir: str, path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let may = consult(dir, path, PERMISSION, "{}")
+    if !may.ok {
+        std.sys.Stdio.eprintln(may.text)
+        return 1
+    }
+    try {
+        let session = mcp.Session.new(mcp.Session.Config.new("bloodflow", tinydictate.update.VERSION.clone()), mcp.Catalog.new(tools: tools(may.text == "write")?)?)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let out = as_result(consult(dir, path, call.name, call.arguments_raw))
+                    let _ = session.reply_tool(call.id, move out)
+                }
+                _ => ()
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("BloodFlow: $message"); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("BloodFlow: $message"); 1 }
+    }
+}
+
+pub fn as_result(r: Reply) -> mcp.Tool.Result {
+    if r.ok { mcp.Tool.Result.text(r.text.clone()) } else { mcp.Tool.Result.error(r.text.clone()) }
+}
+
+/// Read anew for every call, so that a switch in Settings works at once. An older database without it says no.
+priv fn allowed(key: str) -> bool needs { sql.Db } { ((try tinydictate.flow.setting(key)).ok() ?? "") == "1" }
+
+priv const FIND: str = r#"{"type":"object","properties":{"query":{"type":"string","description":"Words to look for. Leave out for the newest ones."},"limit":{"type":"integer","minimum":1,"maximum":100}}}"#
+priv const BY_ID: str = r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}"#
+priv const NEW_NOTE: str = r#"{"type":"object","properties":{"title":{"type":"string"},"text":{"type":"string"}},"required":["text"]}"#
+
+pub fn tools(write: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
+    let out: Vec<mcp.Tool> = [
+        reads("search_dictations", "Search or list what the user dictated, newest first.", FIND)?,
+        reads("search_notes", "Search or list the user's notes, newest first, with the start of each.", FIND)?,
+        reads("read_note", "One whole note.", BY_ID)?,
+        reads("search_meetings", "Search or list the user's meetings, newest first. Looks in titles, notes, summaries and transcripts.", FIND)?,
+        reads("read_meeting", "One meeting with notes, summary and transcript.", BY_ID)?,
+    ]
+    if write {
+        let hints = mcp.Tool.Annotations { read_only_hint: .Some(false), destructive_hint: .Some(false), open_world_hint: .Some(false) }
+        out.push(mcp.Tool.new("add_note", "Adds a new note. Existing notes are never changed.", mcp.Schema.parse(NEW_NOTE)?).with_annotations(hints))
+    }
+    out
+}
+
+priv fn reads(name: str, about: str, schema: str) -> mcp.Tool fails { mcp.Error } {
+    let hints = mcp.Tool.Annotations { read_only_hint: .Some(true), open_world_hint: .Some(false) }
+    mcp.Tool.new(name.clone(), about.clone(), mcp.Schema.parse(schema)?).with_annotations(hints)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct FindArgs { query: str = "", limit: i64 = USUAL }
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+struct IdArgs { id: i64 }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct NoteArgs { title: str = "", text: str }
+
+/// Times are the user's local time.
+@derive(std.Json)
+struct Said { id: i64, time: str, text: str }
+@derive(std.Json)
+struct Dictations { dictations: Vec<Said> }
+@derive(std.Json)
+struct NoteHead { id: i64, title: str, changed: str, start: str }
+@derive(std.Json)
+struct Notes { notes: Vec<NoteHead> }
+@derive(std.Json)
+struct WholeNote { id: i64, title: str, changed: str, text: str }
+@derive(std.Json)
+struct MeetingHead { id: i64, title: str, started: str, people: str }
+@derive(std.Json)
+struct Meetings { meetings: Vec<MeetingHead> }
+@derive(std.Json)
+struct Line { speaker: str, text: str }
+@derive(std.Json)
+struct WholeMeeting { id: i64, title: str, started: str, people: str, notes: str, summary: str, transcript: Vec<Line>, transcript_cut: bool }
+@derive(Copy, std.Json)
+struct Added { id: i64 }
+
+/// Never fails: whatever goes wrong becomes an answer the assistant can read.
+pub fn respond(name: str, arguments: str) -> Reply needs { sql.Db, std.sys.Clock } {
+    if !allowed("mcp.on") { return refuse(OFF) }
+    if name == PERMISSION { return Reply { ok: true, text: if allowed("mcp.write") { "write" } else { "read" } } }
+    try { carry_out(name, arguments)? } catch {
+        std.json.Bad { .. } => refuse("The arguments do not fit this tool."),
+        // Only the kind of failure: it never holds text of the user.
+        e => refuse("BloodFlow's database could not be read: $e"),
+    }
+}
+
+priv fn told<T: std.Json>(value: T) -> Reply { Reply { ok: true, text: std.json.encode(value) } }
+
+priv fn carry_out(name: str, arguments: str) -> Reply needs { sql.Db, std.sys.Clock } fails { std.json.Bad, sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let zone = tinydictate.flow.Zone.load(now)
+    match name {
+        "search_dictations" => {
+            let args = std.json.decode_bytes<FindArgs>(arguments)?
+            let (rows, _) = tinydictate.flow.dictations(args.query, 0)?
+            let out: Vec<Said> = []
+            for d in rows { if out.len() < rows_of(args.limit) { out.push(Said { id: d.id, time: time_of(zone, d.at_ms), text: d.text.clone() }) } }
+            told(Dictations { dictations: out })
+        }
+        "search_notes" => {
+            let args = std.json.decode_bytes<FindArgs>(arguments)?
+            let out: Vec<NoteHead> = []
+            for n in tinydictate.flow.find_notes(args.query)? {
+                if out.len() < rows_of(args.limit) { out.push(NoteHead { id: n.id, title: n.name(), changed: time_of(zone, n.updated_ms), start: n.preview() }) }
+            }
+            told(Notes { notes: out })
+        }
+        "read_note" => {
+            let args = std.json.decode_bytes<IdArgs>(arguments)?
+            let .Some(n) = tinydictate.flow.load_note(args.id)? else { return missing("note") }
+            told(WholeNote { id: n.id, title: n.name(), changed: time_of(zone, n.updated_ms), text: n.body.clone() })
+        }
+        "search_meetings" => {
+            let args = std.json.decode_bytes<FindArgs>(arguments)?
+            let out: Vec<MeetingHead> = []
+            for m in tinydictate.flow.find_meetings(args.query, rows_of(args.limit).to_i64())? {
+                out.push(MeetingHead { id: m.id, title: m.title.clone(), started: time_of(zone, m.started_ms), people: m.people.clone() })
+            }
+            told(Meetings { meetings: out })
+        }
+        "read_meeting" => {
+            let args = std.json.decode_bytes<IdArgs>(arguments)?
+            let .Some(m) = tinydictate.flow.load_meeting(args.id)? else { return missing("meeting") }
+            let lines: Vec<Line> = []
+            for l in tinydictate.flow.meeting_transcript(m.id, MOST_LINES + 1)? { lines.push(Line { speaker: l.speaker.clone(), text: l.text.clone() }) }
+            let cut = lines.len() > MOST_LINES.to_u64()
+            if cut { lines.truncate(MOST_LINES.to_u64()) }
+            told(WholeMeeting {
+                id: m.id, title: m.title.clone(), started: time_of(zone, m.started_ms), people: m.people.clone(),
+                notes: m.notes.clone(), summary: m.summary.clone(), transcript: lines, transcript_cut: cut,
+            })
+        }
+        "add_note" => {
+            if !allowed("mcp.write") { return refuse(OFF.clone()) }
+            let args = std.json.decode_bytes<NoteArgs>(arguments)?
+            if std.text.trim(args.text).is_empty() { return refuse("The note has no text.") }
+            told(Added { id: tinydictate.flow.save_note(0, args.title, args.text, now)? })
+        }
+        _ => refuse("There is no such tool."),
+    }
+}
+
+priv fn rows_of(limit: i64) -> u64 { std.num.clamp(limit, 1, MOST).to_u64() }
+
+priv fn time_of(zone: tinydictate.flow.Zone, ms: i64) -> str { std.time.format_civil(zone.local(ms), "%Y-%m-%d %H:%M") }
+
+priv fn missing(what: str) -> Reply { refuse("There is no $what with this id.") }

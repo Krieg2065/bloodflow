@@ -1,0 +1,153 @@
+/// How dictations are cleaned up, and the models for it. Like `Tools`, a plain copy for the dictation loop; whoever
+/// changes something behind it calls `Flow.reload_cleaning`.
+namespace tinydictate.flow
+
+@derive(Copy, Eq, Show)
+pub enum CleanMode {
+    Off
+    /// Only what needs no model; instant.
+    Rules
+    /// A small model on this computer.
+    Local
+    OpenRouter
+    /// The same service and model as the transforms.
+    Provider
+}
+
+pub const CLEAN_MODES: [CleanMode; 5] = [.Off, .Rules, .Local, .OpenRouter, .Provider]
+
+pub fn CleanMode.name(m: CleanMode) -> str {
+    match m { .Off => "off", .Rules => "rules", .Local => "local", .OpenRouter => "openrouter", .Provider => "provider" }
+}
+
+@derive(sql.Row)
+pub struct CleanModel {
+    id: i64 = 0
+    name: str = ""
+    /// "cleanup1" or "chat", see `Speech`.
+    speech: str = "chat"
+    /// "owner/name@commit", or "" for the user's own file.
+    source: str = ""
+    /// A name in the models folder, or for the user's own file its whole path.
+    file: str = ""
+    /// 1 when BloodFlow fetched it, and so may delete it.
+    own: i64 = 0
+    bytes: i64 = 0
+    license: str = ""
+    /// See `Fitness`.
+    fitness: str = ""
+    /// Milliseconds for one sentence in the check.
+    pace: i64 = 0
+}
+
+pub struct Cleaning {
+    rev: u64 = 0
+    mode: CleanMode = CleanMode.Rules
+    models: Vec<CleanModel> = []
+    /// The chosen model's id.
+    chosen: i64 = 0
+    /// The user stopped or removed the usual model: it is not fetched again unasked.
+    declined: bool = false
+    idle_min: i64 = 5
+    /// "" for the suggested one.
+    router_model: str = ""
+}
+
+/// Minutes until an unused model leaves the memory.
+pub const IDLE_CHOICES: [i64; 4] = [1, 5, 15, 60]
+
+pub fn clean_mode() -> CleanMode needs { sql.Db } fails { sql.Error } {
+    let name = setting("clean.mode")?
+    for m in CLEAN_MODES { if m.name() == name { return m } }
+    // Before there were models, there was one switch. Whoever switched it off meant it.
+    if setting("cleanup.enabled")? == "0" { .Off } else { .Local }
+}
+
+pub fn Cleaning.load() -> Cleaning needs { sql.Db } fails { sql.Error } {
+    let idle = std.num.parse_i64(setting("clean.idle")?) ?? 5
+    let known = false
+    for choice in IDLE_CHOICES { if choice == idle { known = true } }
+    let c = Cleaning {
+        rev: 1, mode: clean_mode()?, declined: setting("clean.fetch")? == "declined", router_model: setting("clean.router_model")?,
+        idle_min: if known { idle } else { 5 }, chosen: std.num.parse_i64(setting("clean.model")?) ?? 0,
+        models: sql"SELECT id, name, speech, source, file, own, bytes, license, fitness, pace FROM clean_models ORDER BY id".query_as<CleanModel>()?,
+    }
+    if c.in_use() is .None { c.chosen = if c.models.len() > 0 { c.models[0].id } else { 0 } }
+    c
+}
+
+pub fn Cleaning.find(c: Cleaning, id: i64) -> Option<CleanModel> {
+    for m in c.models { if m.id == id { return .Some(m.clone()) } }
+    .None
+}
+
+pub fn Cleaning.in_use(c: Cleaning) -> Option<CleanModel> { c.find(c.chosen) }
+
+pub fn CleanModel.is_cleanup1(m: CleanModel) -> bool { m.speech == "cleanup1" }
+
+/// Whether the usual model is there.
+pub fn Cleaning.has_builtin(c: Cleaning) -> bool {
+    for m in c.models { if m.is_cleanup1() { return true } }
+    false
+}
+
+/// The model everybody gets, unless they said otherwise.
+pub fn Cleaning.wants_builtin(c: Cleaning) -> bool { c.mode == .Local && !c.declined && c.models.len() == 0 }
+
+pub fn Cleaning.router(c: Cleaning) -> tinydictate.ai.Config { tinydictate.ai.Config { provider: .OpenRouter, model: c.router_model.clone() } }
+
+/// Returns the id. The same file twice stays one model.
+pub fn CleanModel.add(m: CleanModel, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM clean_models WHERE file = ${m.file}".exec()?
+    sql"INSERT INTO clean_models(name, speech, source, file, own, bytes, license, fitness, pace, added_ms) VALUES(${m.name}, ${m.speech}, ${m.source}, ${m.file}, ${m.own}, ${m.bytes}, ${m.license}, ${m.fitness}, ${m.pace}, $now_ms) RETURNING id".scalar<i64>()?
+}
+
+pub fn note_fitness(id: i64, fitness: str, pace: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE clean_models SET fitness = $fitness, pace = $pace WHERE id = $id".exec()?
+}
+
+pub fn decline_builtin() needs { sql.Db } fails { sql.Error } { put_setting("clean.fetch", "declined")? }
+
+/// Forgets a model; its file is the loop's business.
+pub fn forget_model(m: CleanModel) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM clean_models WHERE id = ${m.id}".exec()?
+    if m.is_cleanup1() { decline_builtin()? }
+}
+
+pub fn Flow.reload_cleaning(mut s: Flow) needs { sql.Db } fails { sql.Error } {
+    let rev = s.cleaning.rev + 1
+    s.cleaning = Cleaning.load()?
+    s.cleaning.rev = rev
+    s.reload_rules()?
+}
+
+test "the model is the default, an old switch that was off stays off" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let c = Cleaning.load()?
+        assert c.mode == .Local && c.wants_builtin() && c.idle_min == 5 && c.in_use() is .None
+        assert Rules.load()?.cleanup
+        put_setting("cleanup.enabled", "0")?
+        assert Cleaning.load()?.mode == .Off && !Rules.load()?.cleanup
+        put_setting("cleanup.enabled", "1")?
+        assert Cleaning.load()?.mode == .Local
+        put_setting("clean.mode", "openrouter")?
+        assert !Cleaning.load()?.wants_builtin() && Rules.load()?.cleanup
+    }
+}
+
+test "models are kept, one is in use, and the usual one stays away once removed" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let first = CleanModel { name: "A", speech: "cleanup1", file: "a.gguf", own: 1, bytes: 5 }.add(1)?
+        let second = CleanModel { name: "B", file: "/x/b.gguf", bytes: 6 }.add(2)?
+        let c = Cleaning.load()?
+        assert c.models.len() == 2 && c.chosen == first && c.has_builtin() && !c.wants_builtin()
+        put_setting("clean.model", "$second")?
+        note_fitness(second, "well", 90)?
+        let b = Cleaning.load()?.in_use() ?? CleanModel {}
+        assert b.name == "B" && b.pace == 90 && b.own == 0
+        forget_model(c.models[0])?
+        forget_model(b)?
+        let after = Cleaning.load()?
+        assert after.models.len() == 0 && after.declined && !after.wants_builtin()
+    }
+}

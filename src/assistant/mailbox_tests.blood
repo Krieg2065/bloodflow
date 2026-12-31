@@ -1,0 +1,43 @@
+namespace tinydictate.assistant
+
+test "the app answers a question once and leaves no file behind" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } { provide { std.sys.MemFs } {
+        let dir = "/data"
+        answer_mail(dir)
+        let off = post(dir, Question { name: "search_notes", arguments: "{}" })?
+        assert collect(dir, off) is .None
+        answer_mail(dir)
+        assert collect(dir, off) is .Some(r) && !r.ok && r.text.contains("does not allow")
+        tinydictate.flow.put_setting("mcp.on", "1")?
+        tinydictate.flow.put_setting("mcp.write", "1")?
+        let id = post(dir, Question { name: "add_note", arguments: "{\"text\":\"Молоко\"}" })?
+        answer_mail(dir)
+        answer_mail(dir)
+        assert collect(dir, id) is .Some(r) && r.ok && r.text == "{\"id\":1}"
+        assert collect(dir, id) is .None
+        assert tinydictate.flow.load_note(2)? is .None
+        assert std.sys.Fs.list("/data/assistant")?.is_empty()
+    } }
+}
+
+test "damaged questions are refused and leftovers cleared" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } { provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data/assistant")?
+        std.sys.Fs.write("/data/assistant/7.ask", std.bytes.of_str("{oops"))?
+        std.sys.Fs.write("/data/assistant/keep.txt", std.bytes.of_str("x"))?
+        answer_mail("/data")
+        assert std.sys.Fs.exists("/data/assistant/7.told")?
+        clear_mail("/data")
+        assert std.sys.Fs.list("/data/assistant")?.len() == 1
+    } }
+}
+
+test "what the assistant may do" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        assert !respond(PERMISSION, "{}").ok
+        tinydictate.flow.put_setting("mcp.on", "1")?
+        assert respond(PERMISSION, "{}").text == "read"
+        tinydictate.flow.put_setting("mcp.write", "1")?
+        assert respond(PERMISSION, "{}").text == "write"
+    }
+}

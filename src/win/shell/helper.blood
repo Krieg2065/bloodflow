@@ -1,0 +1,38 @@
+/// The Windows layers for `platform/helper.blood`, over helper.c and machine.c.
+namespace tinydictate.win.shell
+
+pub extern service HelperSys {
+    fn start(program: [u8], mut detail: i64) -> u64 = "td_win_helper_start"
+    fn send(id: u64, line: [u8]) -> bool = "td_win_helper_send"
+    fn read(id: u64, mut out: [u8]) -> i64 = "td_win_helper_read"
+    fn stop(id: u64) = "td_win_helper_stop"
+    /// Whether the connection costs money.
+    fn is_metered() -> bool = "td_win_is_metered"
+    fn free_space(dir: [u8]) -> u64 = "td_win_free_space"
+    fn memory() -> u64 = "td_win_memory"
+}
+
+/// Longer than any answer to a dictation.
+priv const LINE_CAP: u64 = 65_536
+priv const NOTHING_MORE: i64 = -2
+
+pub layer WinHelper: tinydictate.platform.Helper needs { HelperSys } {
+    let over: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([])
+
+    fn start(program: str) -> u64 fails { tinydictate.platform.PlatformError } {
+        let detail: i64 = 0
+        let id = HelperSys.start(program, mut detail)
+        if id == 0 { fail tinydictate.platform.PlatformError { what: "The clean-up helper could not be started.", code: detail } }
+        id
+    }
+    fn send(id: u64, line: str) -> bool { HelperSys.send(id, line) }
+    fn read(id: u64) -> Option<str> {
+        let line: Vec<u8> = Vec.filled(LINE_CAP, 0)
+        let len = HelperSys.read(id, mut line)
+        if len == NOTHING_MORE { std.sync.Shared.with_mutex<Vec<u64>, ()>(over, { mut o => if !o.contains(id) { o.push(id) } }) }
+        if len < 0 { .None } else { (try std.text.from_utf8(line[0..len.to_u64()].to_vec())).ok() }
+    }
+    fn is_running(id: u64) -> bool { !std.sync.Shared.with_mutex<Vec<u64>, bool>(over, { mut o => o.contains(id) }) }
+    fn stop(id: u64) { HelperSys.stop(id) }
+    fn memory() -> u64 { HelperSys.memory() }
+}

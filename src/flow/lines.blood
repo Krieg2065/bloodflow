@@ -1,0 +1,155 @@
+/// Editing text of several lines: one text field per line, which act as one text.
+namespace tinydictate.flow
+
+const MAX_LINES: u64 = 200
+
+pub struct Lines { rows: Vec<ui.TextField> }
+
+pub enum LineMsg {
+    Change { row: u64, change: ui.FieldChange }
+    /// Enter: the text after the caret moves to a new line.
+    Split(u64)
+    /// Backspace at the start of a line, or Delete at the end of the one before.
+    Join(u64)
+    Go { row: u64, to_end: bool }
+}
+
+priv fn row_of(text: str, caret: u64) -> ui.TextField {
+    let f = ui.TextField {}
+    f.set(text)
+    let at = std.num.min(caret, f.value.len())
+    f.select(at, at)
+    f
+}
+
+/// All kinds of line ends as `\n`.
+priv fn plain_lines(text: str) -> Vec<str> { text.replace("\r\n", "\n").replace("\r", "\n").split("\n") }
+
+pub fn Lines.of(text: str) -> Lines {
+    let rows: Vec<ui.TextField> = []
+    for line in plain_lines(text) { rows.push(row_of(line, line.len())) }
+    Lines { rows }
+}
+
+pub fn Lines.text(l: Lines) -> str {
+    let out: Vec<str> = []
+    for f in l.rows { out.push(f.value.clone()) }
+    std.text.join(out, "\n")
+}
+
+/// Runs one message. Returns the row that should have the keyboard now, if it is another one.
+pub fn Lines.on(mut l: Lines, move msg: LineMsg) -> Option<u64> {
+    let n = l.rows.len()
+    match move msg {
+        .Change { row, change } => {
+            if row >= n { return .None }
+            if change.operation is .Paste && plain_lines(change.text).len() > 1 { return .Some(l.paste(row, change)) }
+            let _ = l.rows[row].apply_change(change)
+            .None
+        }
+        .Split(row) => {
+            if row >= n || n >= MAX_LINES { return .None }
+            let text = l.rows[row].value.clone()
+            let from = l.rows[row].selection.start()
+            let to = l.rows[row].selection.end()
+            l.rows[row] = row_of(text[..from], from)
+            l.replace(row + 1, 0, [row_of(text[to..], 0)])
+            .Some(row + 1)
+        }
+        .Join(row) => {
+            if row == 0 || row >= n { return .None }
+            let before = l.rows[row - 1].value.clone()
+            let after = l.rows[row].value.clone()
+            l.rows[row - 1] = row_of("$before$after", before.len())
+            l.replace(row, 1, [])
+            .Some(row - 1)
+        }
+        .Go { row, to_end } => {
+            if row >= n { return .None }
+            if to_end { let end = l.rows[row].value.len(); l.rows[row].select(end, end) }
+            .Some(row)
+        }
+    }
+}
+
+/// Puts `rows` in the place of the `count` rows from `at` on.
+priv fn Lines.replace(mut l: Lines, at: u64, count: u64, rows: [ui.TextField]) {
+    let out: Vec<ui.TextField> = []
+    for f in l.rows[..at] { out.push(f.clone()) }
+    for f in rows { out.push(f.clone()) }
+    for f in l.rows[at + count..] { out.push(f.clone()) }
+    l.rows = out
+}
+
+/// Takes over where the window has the caret: moving it with arrows or the mouse sends no message.
+/// Returns whether it moved. The rows are drawn under `parent`.
+pub fn Lines.follow(mut l: Lines, scene: ui.Scene<Msg>, parent: ui.Id) -> bool {
+    let focus = scene.focused()
+    for i in 0..l.rows.len() {
+        if parent.child("line-$i") != focus { continue }
+        let anchor = l.rows[i].selection.anchor
+        let caret = l.rows[i].selection.caret
+        if scene.eph.selection is .Some(x) && x.field == focus { anchor = x.anchor.to_u64(); caret = x.head.to_u64() }
+        else if scene.eph.caret is .Some(c) && c.field == focus { anchor = c.at.to_u64(); caret = anchor }
+        let end = l.rows[i].value.len()
+        if anchor > end || caret > end || (anchor == l.rows[i].selection.anchor && caret == l.rows[i].selection.caret) { return false }
+        l.rows[i].select(anchor, caret)
+        return true
+    }
+    false
+}
+
+/// A pasted text brings its line breaks.
+priv fn Lines.paste(mut l: Lines, row: u64, change: ui.FieldChange) -> u64 {
+    let text = l.rows[row].value.clone()
+    let head = text[..std.num.min(change.selection.start(), text.len())].clone()
+    let tail = text[std.num.min(change.selection.end(), text.len())..].clone()
+    let pasted = plain_lines(change.text)
+    let room = std.num.min(pasted.len(), MAX_LINES - l.rows.len() + 1)
+    let rows: Vec<ui.TextField> = []
+    for i in 0..room {
+        let line = pasted[i].clone()
+        if i == 0 { line = "$head$line" }
+        let caret = line.len()
+        if i == room - 1 { line.push(tail) }
+        rows.push(row_of(line, caret))
+    }
+    l.replace(row, 1, rows)
+    row + room - 1
+}
+
+/// The rows, each under the key "line-0", "line-1" ...
+pub fn draw_lines(l: Lines, mut v: ui.View<Msg>, p: Palette, wrap: fn(move LineMsg) -> Msg) {
+    let last = l.rows.len() - 1
+    let st = field_style(mut v, p, last == 0 && l.rows[0].value.is_empty())
+    for i in 0..l.rows.len() {
+        let f = l.rows[i].clone()
+        v.text_field("line-$i", if i == 0 && last == 0 { "Text to type" } else { " " }, f, ui.FieldSpec { h: .Fixed(24.0), style: st }) { move change => wrap(.Change { row: i, change }) }
+        v.on_key(.Enter, ui.Mods {}, wrap(.Split(i)))
+        let still = f.selection.anchor == f.selection.caret
+        if i > 0 {
+            if still && f.selection.caret == 0 { v.on_key(.Backspace, ui.Mods {}, wrap(.Join(i))) }
+            v.on_key(.Up, ui.Mods {}, wrap(.Go { row: i - 1, to_end: false }))
+        }
+        if i < last {
+            if still && f.selection.caret == f.value.len() { v.on_key(.Delete, ui.Mods {}, wrap(.Join(i + 1))) }
+            v.on_key(.Down, ui.Mods {}, wrap(.Go { row: i + 1, to_end: false }))
+        }
+    }
+}
+
+test "lines split, join and take a paste" {
+    let l = Lines.of("ab\r\ncd")
+    assert l.rows.len() == 2 && l.text() == "ab\ncd"
+    l.rows[0].select(1, 1)
+    assert l.on(.Split(0)) == .Some(1u64)
+    assert l.text() == "a\nb\ncd"
+    assert l.on(.Join(2)) == .Some(1u64)
+    assert l.text() == "a\nbcd" && l.rows[1].selection.caret == 1
+    l.rows[1].select(1, 2)
+    let at = l.rows[1].selection
+    let change = ui.FieldChange { operation: .Paste, selection: at, text: "X\nЇ" }
+    assert l.on(.Change { row: 1, change }) == .Some(2u64)
+    assert l.text() == "a\nbX\nЇd"
+    assert l.on(.Join(0)) is .None
+}

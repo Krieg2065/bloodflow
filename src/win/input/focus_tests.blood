@@ -1,0 +1,8 @@
+namespace tinydictate.win.input
+
+test "a program is known by its file name" {
+    let a = app_at("C:\\Program Files\\Slack\\Slack.exe")
+    assert a.name == "Slack" && a.id == "slack.exe"
+    assert app_at("Telegram.exe").name == "Telegram"
+    assert app_at("").id == "" && app_at("").name == ""
+}

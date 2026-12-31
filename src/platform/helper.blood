@@ -1,0 +1,19 @@
+/// More of the OS boundary, for the clean-up model: a small program of our own that runs beside the app. As in `platform.blood`, everything is called from the main thread and nothing waits.
+namespace tinydictate.platform
+
+/// Programs of our own that are talked to over their input and output, one line at a time. Each ends when its input
+/// closes, so none outlives the app. What goes back and forth is never logged.
+pub service Helper {
+    /// Starts it without a window. Returns a number for the other calls, never 0.
+    fn start(program: str) -> u64 fails { PlatformError }
+    /// `line` without a line break. False when the program is gone.
+    fn send(id: u64, line: str) -> bool
+    /// The next whole line it wrote.
+    fn read(id: u64) -> Option<str>
+    /// True until it has ended and every line was read.
+    fn is_running(id: u64) -> bool
+    /// Ends it at once, whatever it is doing.
+    fn stop(id: u64)
+    /// This computer's memory in bytes; 0 when unknown.
+    fn memory() -> u64
+}

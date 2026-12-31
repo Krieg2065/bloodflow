@@ -1,0 +1,121 @@
+/// Deciding which of the user's languages is being spoken.
+///
+/// A dictation starts at once in the language used last. All its sound is kept, and after enough speech the
+/// detector listens to it; when it clearly names another language, everything is recognised again in that one.
+namespace tinydictate.core
+
+/// How much speech there is at each look, in samples: 1.5, 2.5, 5, 10 and 20 s.
+const LOOKS: [u64; 5] = [24_000, 40_000, 80_000, 160_000, 320_000]
+/// With less speech than this the language stays as it was.
+const FEWEST_SPEECH: u64 = 16_000
+/// How often to count the speech: often while the user waits for the first words.
+const COUNT_EVERY: u64 = 4_000
+const COUNT_LATER: u64 = 16_000
+/// Words are held back until the first look, but not longer than this after the first sound of a voice.
+const HOLD_LIMIT: u64 = 56_000
+/// By then the language is settled, and the sound need not be kept any more.
+const KEEP_LIMIT: u64 = 960_000
+/// How many times likelier another language must be than the one in use, and one that sounds nearly the same.
+const CLEARLY: f32 = 2.0
+const CLEARLY_CLOSE: f32 = 3.0
+
+@derive(Copy, Eq, Show)
+enum Verdict {
+    /// The language in use is the likeliest.
+    Same
+    Unsure
+    /// Its place among the user's languages.
+    Other(u64)
+}
+
+/// `weights` go with `among`; empty when the detector can't tell.
+fn judge(weights: [f32], among: [Tongue], lang: str) -> Verdict {
+    if weights.len() != among.len() || among.len() == 0 { return .Unsure }
+    let best: u64 = 0
+    let now: f32 = 0.0
+    for i in 0..among.len() {
+        if weights[i] > weights[best] { best = i }
+        if among[i].lang == lang { now = weights[i] }
+    }
+    if weights[best] <= now { return .Same }
+    let needed = if tinydictate.lang.is_close(among[best].lang, lang) { CLEARLY_CLOSE } else { CLEARLY }
+    if weights[best] >= needed * now { .Other(best) } else { .Unsure }
+}
+
+/// One dictation while it runs, across changes of the language.
+struct Talk {
+    lang: str
+    /// Empty when the language is fixed.
+    among: Vec<Tongue>
+    kept: Vec<f32> = []
+    /// Samples so far.
+    heard: u64 = 0
+    looks: u64 = 0
+    count_at: u64 = 0
+    /// Where in the sound the first speech was found.
+    voice_at: Option<u64> = .None
+    /// Text is not shown yet, because its language is not sure.
+    hold: bool = false
+    /// All the sound is in.
+    ending: bool = false
+    ended_ns: u64 = 0
+}
+
+fn Talk.new(d: Dictation, can_detect: bool) -> Talk {
+    let detects = can_detect && d.among.len() > 1
+    Talk { lang: d.lang.clone(), among: if detects { d.among.clone() } else { [] }, hold: detects }
+}
+
+fn Talk.detects(t: Talk) -> bool { t.among.len() > 1 }
+
+fn Talk.add(mut t: Talk, samples: [f32]) {
+    t.heard += samples.len()
+    if !t.detects() { return }
+    t.kept.append_copy(samples.to_vec())
+    if t.kept.len() > KEEP_LIMIT { t.settle() }
+}
+
+/// The language is fixed from here on.
+fn Talk.settle(mut t: Talk) {
+    t.among = []
+    t.kept = []
+    t.hold = false
+}
+
+/// The languages to choose from, for the detector.
+fn Talk.codes(t: Talk) -> Vec<str> { codes_of(t.among) }
+
+priv fn codes_of(among: [Tongue]) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in among { out.push(a.lang.clone()) }
+    out
+}
+
+/// After new sound: the language to change to, if a look is due and names one.
+fn Talk.look(mut t: Talk, d: tinydictate.asr.Detector) -> Option<u64> needs { tinydictate.asr.Engine } {
+    if !t.detects() || t.looks >= LOOKS.len() || t.heard < t.count_at { return .None }
+    t.count_at = t.heard + (if t.hold { COUNT_EVERY } else { COUNT_LATER })
+    let speech = d.speech(t.kept)
+    if speech.len() == 0 { return .None }
+    let voice_at = t.voice_at ?? t.heard
+    t.voice_at = .Some(voice_at)
+    if speech.len() < LOOKS[t.looks] {
+        if t.heard > voice_at + HOLD_LIMIT { t.hold = false }
+        return .None
+    }
+    while t.looks < LOOKS.len() && speech.len() >= LOOKS[t.looks] { t.looks += 1 }
+    match judge(d.weigh(speech, t.codes()), t.among, t.lang) {
+        .Same => { t.hold = false; .None }
+        // One more look before the user sees anything.
+        .Unsure => { if t.looks > 1 { t.hold = false }; .None }
+        .Other(i) => { t.hold = false; .Some(i) }
+    }
+}
+
+/// At the end, with everything that was said.
+fn Talk.last_look(t: Talk, d: tinydictate.asr.Detector) -> Option<u64> needs { tinydictate.asr.Engine } {
+    if !t.detects() { return .None }
+    let speech = d.speech(t.kept)
+    if speech.len() < FEWEST_SPEECH { return .None }
+    if judge(d.weigh(speech, t.codes()), t.among, t.lang) is .Other(i) { .Some(i) } else { .None }
+}

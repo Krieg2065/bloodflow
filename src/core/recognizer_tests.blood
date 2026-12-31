@@ -1,0 +1,210 @@
+/// The worker on the real engine and models, from the package root.
+namespace tinydictate.core
+
+/// What `hello.wav` says. The model picks its own punctuation: it ends the greeting with "!".
+const HELLO: str = "hello world this is a test of the dictation engine running on windows"
+const PATIENCE_MS: u64 = 60_000
+
+priv fn models() -> tinydictate.asr.ModelConfig {
+    tinydictate.asr.ModelConfig {
+        asr_path: "assets/models/en-ru-uk.tzf",
+        vad_path: "assets/models/silero_vad.onnx",
+        para_path: "assets/models/tinypar.tpar",
+        lid_path: "assets/models/tinylid.bin",
+    }
+}
+
+priv fn hello() -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, WavError } {
+    parse_wav(std.sys.Fs.read("tests/audio/hello.wav")?)?
+}
+
+/// Pushes 100 ms pieces.
+priv fn feed(r: Recognizer, samples: [f32]) {
+    let at: u64 = 0
+    while at < samples.len() {
+        let to = std.num.min(at + 1_600, samples.len())
+        r.push(samples[at..to])
+        at = to
+    }
+}
+
+/// Waits for the end of the dictation `generation`; `"!why"` for a failure.
+priv fn final_of(mut r: Recognizer, generation: u64) -> str {
+    loop {
+        let .Some(event) = r.wait(PATIENCE_MS) else { return "!timeout" }
+        match event.update {
+            .Final { text, .. } => return if event.generation == generation { text.clone() } else { "!mixed up" },
+            .Failed(why) | .Unavailable(why) => return "!$why",
+            .Ready { .. } | .Refused { .. } | .Speaks(_) | .Heard(_) | .Taken { .. } | .MeetingOver => {}
+            .Text(_) => { if event.generation != generation { return "!mixed up" } }
+        }
+    }
+}
+
+priv fn words_of(text: str) -> str {
+    let words: Vec<str> = []
+    for word in split_words(lower_text(text)) { words.push(trim_punctuation(word)) }
+    std.text.join(words, " ")
+}
+
+test "live and whole-recording dictations, one after the other" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host } {
+        let audio = hello()?
+        let r = Recognizer.open_with(models(), "")?
+        defer Recognizer.close(move r)
+        let first = r.start(Dictation { lang: "en" })
+        feed(r, audio)
+        r.finish()
+        assert words_of(final_of(mut r, first)) == HELLO && r.generation() == 0
+        let second = r.start(Dictation { lang: "en", live: false })
+        assert second != first
+        feed(r, audio)
+        r.finish()
+        assert words_of(final_of(mut r, second)) == HELLO
+    }
+}
+
+test "cancel then restart never shows the old dictation" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host } {
+        let audio = hello()?
+        let r = Recognizer.open_with(models(), "")?
+        defer Recognizer.close(move r)
+        let old = r.start(Dictation { lang: "en" })
+        feed(r, audio)
+        r.finish()
+        r.cancel()
+        r.push(audio)
+        r.finish()
+        let silent = r.start(Dictation { lang: "en" })
+        assert silent != old && r.generation() == silent
+        r.push(tinydictate.asr.silence(16_000))
+        r.finish()
+        assert final_of(mut r, silent) == ""
+        // Replacing a running dictation without cancelling it works the same.
+        r.start(Dictation { lang: "en" })
+        feed(r, audio)
+        let last = r.start(Dictation { lang: "en", live: false })
+        r.finish()
+        assert final_of(mut r, last) == ""
+        assert r.poll() is .None
+    }
+}
+
+test "no audio, a short tap and an unknown language" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host } {
+        let audio = hello()?
+        let r = Recognizer.open_with(models(), "")?
+        defer Recognizer.close(move r)
+        for live in [true, false] {
+            let empty = r.start(Dictation { lang: "en", live })
+            r.finish()
+            assert final_of(mut r, empty) == ""
+            let tap = r.start(Dictation { lang: "en", live })
+            r.push(audio[..1_600])
+            r.finish()
+            assert final_of(mut r, tap) == ""
+        }
+        let unknown = r.start(Dictation { lang: "xx" })
+        r.push(audio)
+        assert final_of(mut r, unknown).contains("does not have the language")
+        assert r.generation() == 0
+        let after = r.start(Dictation { lang: "en" })
+        feed(r, audio)
+        r.finish()
+        assert words_of(final_of(mut r, after)) == HELLO
+    }
+}
+
+test "a missing model fails dictations instead of hanging" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host } {
+        let r = Recognizer.open_with(tinydictate.asr.ModelConfig { asr_path: "none.tzf", ..models() }, "")?
+        defer Recognizer.close(move r)
+        let .Some(event) = r.wait(PATIENCE_MS) else { fail std.NotFound {} }
+        assert event.generation == 0 && event.update is .Unavailable(_)
+        let id = r.start(Dictation { lang: "en" })
+        assert final_of(mut r, id).starts_with("!")
+    }
+}
+
+/// The languages reported on the way, the last text shown, and the final text.
+priv fn heard_as(mut r: Recognizer) -> (str, str, str) {
+    let spoken = ""
+    let shown = ""
+    loop {
+        let .Some(event) = r.wait(PATIENCE_MS) else { return (spoken, shown, "!timeout") }
+        match event.update {
+            .Speaks(lang) => spoken.push("$lang ")
+            .Text(text) => { shown = text.clone() }
+            .Final { text, .. } => return (spoken, shown, text.clone())
+            .Failed(why) => return (spoken, shown, "!$why")
+            _ => {}
+        }
+    }
+}
+
+test "the spoken language is found among the chosen ones" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host } {
+        let audio = hello()?
+        let r = Recognizer.open_with(models(), "")?
+        defer Recognizer.close(move r)
+        let all: Vec<Tongue> = [Tongue { lang: "uk" }, Tongue { lang: "ru" }, Tongue { lang: "en" }]
+        for live in [true, false] {
+            r.start(Dictation { lang: "uk", among: all.clone(), live })
+            feed(r, audio)
+            r.finish()
+            let (spoken, shown, text) = heard_as(mut r)
+            assert spoken == "en " && words_of(text) == HELLO
+            // Nothing was shown in the wrong language.
+            assert live == HELLO.starts_with(words_of(shown).split(" ")[0]) || !live
+        }
+        // Right from the start: nothing changes. Too short: nothing changes either.
+        r.start(Dictation { lang: "en", among: all.clone() })
+        feed(r, audio)
+        r.finish()
+        assert heard_as(mut r).0 == ""
+        r.start(Dictation { lang: "uk", among: all.clone() })
+        r.push(audio[..12_000])
+        r.finish()
+        assert heard_as(mut r).0 == ""
+        // A bad pack is reported and the dictation goes on in the language it had.
+        r.start(Dictation { lang: "uk", among: [Tongue { lang: "uk" }, Tongue { lang: "en", pack: "none.tzf" }] })
+        feed(r, audio)
+        r.finish()
+        let refused = false
+        loop {
+            let .Some(event) = r.wait(PATIENCE_MS) else { assert false; break }
+            if event.update is .Refused { pack, .. } { refused = pack == "none.tzf" }
+            if event.update is .Final { text, .. } { assert !text.is_empty(); break }
+            assert !(event.update is .Failed(_))
+        }
+        assert refused
+    }
+}
+
+test "packs are made ready, and a bad one leaves the built-in" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host } {
+        let r = Recognizer.open_with(models(), "none.tzf")?
+        defer Recognizer.close(move r)
+        assert r.wait(PATIENCE_MS) is .Some(first) && first.update is .Refused { pack: "none.tzf", .. }
+        assert r.wait(PATIENCE_MS) is .Some(second) && second.update is .Ready { .. }
+        // Two files of the same pack stand for two packs; the third pushes out the first.
+        r.prepare(["assets/models/en-ru-uk.tzf", "", "assets/../assets/models/en-ru-uk.tzf"], true)
+        let id = r.start(Dictation { lang: "en", pack: "assets/models/en-ru-uk.tzf" })
+        feed(r, hello()?)
+        r.finish()
+        assert words_of(final_of(mut r, id)) == HELLO
+    }
+}
+
+test "judging takes the likeliest language, and holds on to the one in use" {
+    let four: Vec<Tongue> = [Tongue { lang: "en" }, Tongue { lang: "ru" }, Tongue { lang: "uk" }, Tongue { lang: "ar" }]
+    assert judge([0.5, 0.3, 0.1, 0.1], four, "en") == .Same
+    assert judge([0.5, 0.3, 0.1, 0.1], four, "ru") == .Unsure
+    assert judge([0.7, 0.3, 0.1, 0.1], four, "ru") == .Other(0)
+    // Russian and Ukrainian sound alike: it takes more.
+    assert judge([0.0, 0.5, 0.2, 0.0], four, "uk") == .Unsure
+    assert judge([0.0, 0.9, 0.1, 0.0], four, "uk") == .Other(1)
+    assert judge([], four, "uk") == .Unsure
+    let written: Vec<Tongue> = [Tongue { lang: "zh-Hans" }, Tongue { lang: "zh-Hant" }]
+    assert judge([0.4, 0.4], written, "zh-Hant") == .Same
+}

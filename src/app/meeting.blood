@@ -1,0 +1,448 @@
+/// Recording a meeting, or transcribing a file: both keep the recogniser for themselves until they end, so
+/// dictation waits. Sound goes to the recogniser and is then gone; only text is kept.
+namespace tinydictate.app
+
+pub struct MeetingRun {
+    /// The row in `meetings`.
+    id: i64
+    generation: u64
+    /// Wall clock, and the monotonic clock that lines are timed by.
+    started_ms: i64
+    from_ns: u64
+    /// Samples handed over per voice, silence included.
+    near: i64 = 0
+    far: i64 = 0
+    /// Why a source is missing; "" when it is recorded.
+    mic_problem: str = ""
+    sound_problem: str = ""
+    mic_refused: bool = false
+    /// Samples of nothing but zeros in a row, and whether anything else ever came. A working microphone always hears
+    /// a little noise.
+    mic_zeros: i64 = 0
+    mic_heard: bool = false
+    /// For the log: the loudest moments, and the lines written down.
+    near_peak: f32 = 0.0
+    far_peak: f32 = 0.0
+    lines: u64 = 0
+    /// Samples loud enough for speech since the last line, both voices together.
+    unwritten: i64 = 0
+    /// The languages it was started with, by name.
+    listens_for: Vec<str> = []
+    /// When to try a lost microphone again, on the monotonic clock.
+    mic_again_ns: u64 = 0
+    near_level: f32 = 0.0
+    far_level: f32 = 0.0
+    stopping: bool = false
+    /// The last sign of life from the recogniser after Stop, on the monotonic clock.
+    alive_ns: u64 = 0
+    file: Option<FileRun> = .None
+}
+
+pub struct FileRun {
+    wav: tinydictate.core.WavFile
+    length_ms: i64
+    /// Handed to the recogniser, and worked through by it.
+    sent_ms: i64 = 0
+    taken_ms: i64 = 0
+}
+
+pub enum MeetingWish {
+    Record { title: str }
+    /// A WAV file.
+    File { path: str }
+    Stop
+}
+
+/// What the database still has to hear, in order.
+pub enum MeetingNews {
+    Line { id: i64, line: tinydictate.core.HeardLine }
+    Ended { id: i64, at_ms: i64 }
+}
+
+const SAMPLES_MS: i64 = 16
+/// A source may lag this much before silence takes its place.
+const LAG_MS: i64 = 1_500
+/// Zeros from the microphone are worth a word after this long: at the start, and once it has been heard.
+const MUTE_AT_START_MS: i64 = 4_000
+const MUTE_LATER_MS: i64 = 30_000
+/// Something as loud as speech for this long without a single word: most likely another language.
+const WORDLESS_MS: i64 = 20_000
+const SPEECH_LEVEL: f32 = 0.3
+const LAG_KEPT_MS: i64 = 500
+const MOST_SILENCE_MS: i64 = 10_000
+const MIC_RETRY_NS: u64 = 3_000_000_000
+const FILE_PIECE_MS: u64 = 1_000
+const FILE_AHEAD_MS: i64 = 20_000
+/// How long the last words may take without a sign of life. After that the meeting closes with what was heard.
+const LAST_WORDS_NS: u64 = 15_000_000_000
+
+pub fn App.refuse_dictation(a: App) needs { tinydictate.platform.Shell } {
+    a.cue(.Error)
+    let recording = if a.meeting is .Some(m) { m.file is .None } else { false }
+    tinydictate.platform.Shell.notify("Dictation is paused", if recording { "BloodFlow is recording a meeting. Stop the recording to dictate." } else { "BloodFlow is transcribing a file. Dictation works again when it is done." })
+}
+
+/// One turn of a meeting: wishes from the window and the menu, then sound.
+pub fn App.attend(mut a: App, mut r: tinydictate.core.Recognizer)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell }
+{
+    if a.meeting_sources_open {
+        a.meeting_sources_open = false
+        tinydictate.platform.Mic.close()
+        tinydictate.platform.SystemAudio.close()
+    }
+    if a.meeting_wish is .Some(wish) && wish is .Stop {
+        a.meeting_wish = .None
+        a.stop_meeting(mut r)
+    }
+    let .Some(m) = std.mem.replace(mut a.meeting, .None) else { return }
+    if m.generation == 0 && !m.stopping { a.open_meeting(mut m, mut r) }
+    if !m.stopping {
+        if m.file is .Some(_) { a.feed_file(mut m, mut r) } else { a.listen_in(mut m, r) }
+    }
+    let given_up = m.stopping && m.generation != 0 && std.perf.now_ns() > m.alive_ns + LAST_WORDS_NS
+    a.meeting = .Some(move m)
+    if given_up {
+        r.cancel()
+        a.log(.EngineError { reason: "the last words of a meeting took too long" })
+        tinydictate.platform.Shell.notify("The meeting is saved", "Its last words took too long and may be missing.")
+        a.meeting_over("")
+    }
+}
+
+/// Starts the sources of a meeting whose row exists.
+priv fn App.open_meeting(a: App, mut m: MeetingRun, mut r: tinydictate.core.Recognizer)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell }
+{
+    let hints = a.words.hints("", m.started_ms / 1000)
+    let spoken = a.speech(false, tinydictate.asr.Hints { vocabulary: move hints })
+    m.listens_for = []
+    for t in spoken.among { m.listens_for.push(tinydictate.lang.english_name(t.lang)) }
+    if m.listens_for.is_empty() { m.listens_for.push(tinydictate.lang.english_name(spoken.lang)) }
+    m.generation = r.start_meeting(spoken)
+    m.from_ns = std.perf.now_ns()
+    if m.file is .Some(_) { return }
+    a.open_mic(mut m)
+    try { tinydictate.platform.SystemAudio.open()? } catch {
+        e => {
+            a.log(.SystemError { area: .Meeting, code: e.code })
+            m.sound_problem = e.what.clone()
+        }
+    }
+    a.cue(.Start)
+    if a.settings.detect { tinydictate.platform.Shell.hud_label("") } else { a.show_language() }
+    tinydictate.platform.Shell.hud(.Meeting, 0.0)
+}
+
+priv fn App.open_mic(a: App, mut m: MeetingRun) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic } {
+    m.mic_problem = ""
+    m.mic_refused = false
+    try { tinydictate.platform.Mic.open(a.settings.microphone)? } catch { e => a.lose_mic(mut m, e) }
+}
+
+priv fn App.lose_mic(a: App, mut m: MeetingRun, e: tinydictate.platform.PlatformError) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic } {
+    // Tried again every few seconds: one line in the log is enough.
+    if m.mic_again_ns == 0 { a.log(.SystemError { area: .Microphone, code: e.code }) }
+    tinydictate.platform.Mic.close()
+    m.mic_problem = whole_sentence(e.what)
+    m.mic_refused = e.needs_permission
+    m.mic_zeros = 0
+    m.near_level = 0.0
+    m.mic_again_ns = std.perf.now_ns() + MIC_RETRY_NS
+}
+
+/// Moves sound of both voices to the recogniser. Where a source gives nothing, silence keeps the two in step.
+priv fn App.listen_in(a: App, mut m: MeetingRun, r: tinydictate.core.Recognizer)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell }
+{
+    if !m.mic_problem.is_empty() && std.perf.now_ns() >= m.mic_again_ns { a.open_mic(mut m) }
+    let near: Vec<f32> = []
+    if m.mic_problem.is_empty() {
+        try { let _ = tinydictate.platform.Mic.read(mut near)? } catch { e => a.lose_mic(mut m, e) }
+    }
+    let far: Vec<f32> = []
+    if m.sound_problem.is_empty() {
+        try { let _ = tinydictate.platform.SystemAudio.read(mut far)? } catch {
+            e => {
+                a.log(.SystemError { area: .Meeting, code: e.code })
+                tinydictate.platform.SystemAudio.close()
+                m.sound_problem = e.what.clone()
+                m.far_level = 0.0
+            }
+        }
+    }
+    let due = ((std.perf.now_ns() - m.from_ns) / 1_000_000).to_i64()
+    m.count_zeros(near)
+    if near.len() > 0 { m.near_level = level_of(near) }
+    if far.len() > 0 { m.far_level = level_of(far) }
+    if near.len() > 0 && m.near_level >= SPEECH_LEVEL { m.unwritten += near.len().to_i64() }
+    if far.len() > 0 && m.far_level >= SPEECH_LEVEL { m.unwritten += far.len().to_i64() }
+    m.near_peak = std.num.max(m.near_peak, m.near_level)
+    m.far_peak = std.num.max(m.far_peak, m.far_level)
+    m.near += hand_over(r, .Me, near, m.near, due)
+    m.far += hand_over(r, .Others, far, m.far, due)
+    tinydictate.platform.Shell.hud(.Meeting, std.num.max(m.near_level, m.far_level))
+}
+
+priv fn MeetingRun.count_zeros(mut m: MeetingRun, near: [f32]) {
+    for s in near {
+        if s == 0.0 { m.mic_zeros += 1 } else {
+            m.mic_zeros = 0
+            m.mic_heard = true
+        }
+    }
+}
+
+/// What to say about a microphone that is open but sends nothing except zeros.
+priv fn MeetingRun.mic_doubt(m: MeetingRun) -> str {
+    let long = if m.mic_heard { MUTE_LATER_MS } else { MUTE_AT_START_MS }
+    if m.mic_zeros / SAMPLES_MS < long { "" } else { SILENT_MIC.clone() }
+}
+
+const SILENT_MIC: str = "Only silence is coming from your microphone. Check that it is not muted, that the right one is chosen in BloodFlow's settings, and that the system lets BloodFlow use it."
+const REFUSED: str = "The others are not being recorded: the system does not let BloodFlow record the computer's sound. Allow it in the settings; BloodFlow then tries again by itself."
+
+/// Returns how many samples went over.
+priv fn hand_over(r: tinydictate.core.Recognizer, voice: tinydictate.core.Voice, samples: [f32], before: i64, due_ms: i64) -> i64 {
+    // What a source delivers late belongs after the gap, not before it.
+    let gap = missing_samples(before + samples.len().to_i64(), due_ms)
+    if gap > 0 { r.push_voice(voice, tinydictate.asr.silence(gap.to_u64())) }
+    r.push_voice(voice, samples)
+    gap + samples.len().to_i64()
+}
+
+/// Silence to add for a voice that has `have` samples when `due_ms` have gone by.
+pub fn missing_samples(have: i64, due_ms: i64) -> i64 {
+    let behind = due_ms - have / SAMPLES_MS
+    if behind < LAG_MS { 0 } else { std.num.min(behind - LAG_KEPT_MS, MOST_SILENCE_MS) * SAMPLES_MS }
+}
+
+priv fn App.feed_file(mut a: App, mut m: MeetingRun, mut r: tinydictate.core.Recognizer) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(f) = std.mem.replace(mut m.file, .None) else { return }
+    if f.sent_ms < f.taken_ms + FILE_AHEAD_MS {
+        let samples: Vec<f32> = []
+        let more = f.wav.next(FILE_PIECE_MS, mut samples) catch { _ => {
+            a.log(.SystemError { area: .Meeting, code: 0 })
+            false
+        } }
+        f.sent_ms += samples.len().to_i64() / SAMPLES_MS
+        r.push_voice(.File, samples)
+        if !more {
+            m.stopping = true
+            m.alive_ns = std.perf.now_ns()
+            r.finish()
+        }
+    }
+    m.file = .Some(move f)
+}
+
+/// Ends the recording. The last words still arrive, up to `MeetingOver`.
+pub fn App.stop_meeting(mut a: App, mut r: tinydictate.core.Recognizer)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell }
+{
+    let .Some(m) = std.mem.replace(mut a.meeting, .None) else { return }
+    if m.stopping {
+        a.meeting = .Some(move m)
+        return
+    }
+    if m.file is .None && m.generation != 0 {
+        // Before and after closing, as in `finish`.
+        a.listen_in(mut m, r)
+        tinydictate.platform.Mic.close()
+        tinydictate.platform.SystemAudio.close()
+        let last: Vec<f32> = []
+        if m.mic_problem.is_empty() { let _ = tinydictate.platform.Mic.read(mut last) ?? 0 }
+        r.push_voice(.Me, last)
+        a.cue(.Stop)
+        a.meeting_news.push(.Ended { id: m.id, at_ms: std.sys.Clock.wall().ns / 1_000_000 })
+    }
+    m.stopping = true
+    m.alive_ns = std.perf.now_ns()
+    if m.generation != 0 {
+        r.finish()
+        tinydictate.platform.Shell.hud(if m.file is .None { .Finalizing } else { .Hidden }, 0.0)
+        a.meeting = .Some(move m)
+    } else {
+        a.meeting_news.push(.Ended { id: m.id, at_ms: m.started_ms })
+        a.phase = Phase.Idle
+    }
+}
+
+pub fn App.heard_in_meeting(mut a: App, lines: [tinydictate.core.HeardLine]) {
+    let .Some(m) = std.mem.replace(mut a.meeting, .None) else { return }
+    let id = m.id
+    m.lines += lines.len()
+    m.unwritten = 0
+    m.alive_ns = std.perf.now_ns()
+    a.meeting = .Some(move m)
+    for l in lines { a.meeting_news.push(.Line { id, line: l.clone() }) }
+}
+
+pub fn App.meeting_taken(mut a: App, voice: tinydictate.core.Voice, ms: i64) {
+    let .Some(m) = std.mem.replace(mut a.meeting, .None) else { return }
+    if std.mem.replace(mut m.file, .None) is .Some(found) {
+        let f = found
+        if voice == .File { f.taken_ms = ms }
+        m.file = .Some(move f)
+    }
+    m.alive_ns = std.perf.now_ns()
+    a.meeting = .Some(move m)
+}
+
+/// The recogniser is done with it, or gave up for `reason`.
+pub fn App.meeting_over(mut a: App, reason: str) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell } {
+    let .Some(m) = std.mem.replace(mut a.meeting, .None) else { return }
+    if m.file is .Some(f) { a.meeting_news.push(.Ended { id: m.id, at_ms: m.started_ms + f.taken_ms }) }
+    if m.file is .None {
+        a.log(.MeetingRecorded { audio_ms: m.near / SAMPLES_MS, mic_peak: percent_of(m.near_peak), sound_peak: percent_of(m.far_peak), lines: m.lines })
+    }
+    if !reason.is_empty() {
+        a.log(.EngineError { reason: reason.clone() })
+        a.cue(.Error)
+        tinydictate.platform.Shell.notify("The meeting stopped", "Speech recognition failed. Everything heard until then is saved.")
+        if m.file is .None { a.meeting_news.push(.Ended { id: m.id, at_ms: std.sys.Clock.wall().ns / 1_000_000 }) }
+        a.meeting_sources_open = !m.stopping && m.file is .None
+    }
+    a.phase = Phase.Idle
+    tinydictate.platform.Shell.hud(.Hidden, 0.0)
+}
+
+priv fn percent_of(level: f32) -> i64 { (level * 100.0 + 0.5).to_i64() }
+
+/// Windows reports "open the microphone", to go after "could not"; the Mac reports whole sentences.
+priv fn whole_sentence(what: str) -> str {
+    let first = what[..std.text.next_grapheme(what, 0)]
+    if std.text.lower(first) == first && !first.is_empty() { "BloodFlow could not $what." } else { what.clone() }
+}
+
+pub fn App.meeting_status(a: App) -> Option<tinydictate.flow.MeetingStatus> needs { tinydictate.platform.SystemAudio } {
+    let .Some(m) = a.meeting else { return .None }
+    let listens = m.sound_problem.is_empty() && m.file is .None && !m.stopping
+    let refused = listens && tinydictate.platform.SystemAudio.is_refused()
+    let muted = listens && tinydictate.platform.SystemAudio.is_muted()
+    let mic_doubt = if m.stopping { "" } else { m.mic_doubt() }
+    .Some(tinydictate.flow.MeetingStatus {
+        id: m.id, started_ms: m.started_ms, stopping: m.stopping, near_level: m.near_level, far_level: m.far_level,
+        mic_problem: m.mic_problem.clone(), sound_problem: m.sound_problem.clone(), sound_doubt: if refused { REFUSED } else if muted { MUTED } else { "" },
+        mic_settings: m.mic_refused || !mic_doubt.is_empty(), sound_settings: refused || muted, mic_doubt,
+        words_doubt: if m.unwritten / SAMPLES_MS < WORDLESS_MS || m.stopping { "" } else { wordless(m.listens_for) },
+        percent: if m.file is .Some(f) { .Some(std.num.min(f.taken_ms * 100 / std.num.max(f.length_ms, 1), 100)) } else { .None },
+    })
+}
+
+/// The recogniser leaves out what is in none of the languages it listens for, without a word.
+priv fn wordless(names: [str]) -> str {
+    let (heard, change) = if names.len() > MOST_NAMED { ("the ${names.len()} languages you ticked", "tick more languages") } else if names.len() > 1 { (tinydictate.flow.and_list(names), "tick more languages") } else { (tinydictate.flow.and_list(names), "change the language") }
+    "Sound is coming in, but no words were recognised in it. BloodFlow listens for $heard; other languages are left out. You can $change in BloodFlow's settings before the next recording."
+}
+
+const MOST_NAMED: u64 = 4
+
+const MUTED: str = "Only silence has come from the computer so far, though a program is using the loudspeaker. If you can hear the others, check in the system's privacy settings that BloodFlow may record the computer's sound."
+
+/// Everything about meetings that needs the database: new rows, lines, ends. A line that cannot be written now is
+/// tried again next turn, so that nothing is lost while the disk is full or busy.
+pub fn App.file_meeting(mut a: App, mut flow: tinydictate.flow.Flow)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell }
+{
+    if a.meeting_wish is .Some(wish) && !(wish is .Stop) {
+        let next = wish.clone()
+        a.meeting_wish = .None
+        try { a.begin_meeting(next, mut flow)? } catch { _ => {
+            a.log(.SystemError { area: .Database, code: 0 })
+            tinydictate.platform.Shell.notify("Recording not started", "The meeting could not be saved, so nothing is being recorded.")
+        } }
+    }
+    if std.mem.replace(mut a.show_recording, false) && a.meeting is .Some(m) && !flow.shows_meeting(m.id) { flow.show_meeting(m.id) }
+    if a.meeting_news.len() == 0 { return }
+    let news = std.mem.replace(mut a.meeting_news, [])
+    for i in 0..news.len() {
+        let saved = try { save_news(news[i])? }
+        if saved.is_err() {
+            for later in news[i..] { a.meeting_news.push(later.clone()) }
+            break
+        }
+        flow.meeting_changed(match news[i] { .Line { id, .. } => id, .Ended { id, .. } => id })
+    }
+}
+
+priv fn save_news(n: MeetingNews) needs { sql.Db } fails { sql.Error } {
+    match n {
+        .Line { id, line } => tinydictate.flow.add_heard(id, line)?
+        .Ended { id, at_ms } => tinydictate.flow.end_meeting(id, at_ms)?
+    }
+}
+
+priv fn App.begin_meeting(mut a: App, wish: MeetingWish, mut flow: tinydictate.flow.Flow)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error }
+{
+    if a.phase != Phase.Idle {
+        flow.tell(match a.phase {
+            .Loading => "The speech model is still loading. Please try again in a moment."
+            .Unavailable => "There is no speech model, so nothing can be transcribed."
+            .Meeting => "Another recording is still running."
+            _ => "Finish the dictation first."
+        })
+        return
+    }
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    match wish {
+        .Record { title } => {
+            let id = tinydictate.flow.begin_meeting(title, now, tinydictate.flow.MEETING_RECORDED)?
+            a.meeting = .Some(MeetingRun { id, generation: 0, started_ms: now, from_ns: 0 })
+            a.phase = Phase.Meeting
+            flow.show_meeting(id)
+        }
+        .File { path } => {
+            let wav = tinydictate.core.WavFile.open(path) catch {
+                tinydictate.core.WavError { what } => { flow.tell("The file was not imported: $what."); return }
+                std.sys.IoError { .. } => { flow.tell("The file could not be read."); return }
+            }
+            let id = tinydictate.flow.begin_meeting(tinydictate.flow.title_of_file(path), now, tinydictate.flow.MEETING_IMPORTED)?
+            let length_ms = wav.length_ms()
+            a.meeting = .Some(MeetingRun { id, generation: 0, started_ms: now, from_ns: 0, file: .Some(FileRun { wav: move wav, length_ms }) })
+            a.phase = Phase.Meeting
+            flow.show_meeting(id)
+        }
+        .Stop => {}
+    }
+}
+
+/// A recording or transcript the user chose.
+pub fn App.import_file(mut a: App, path: str, mut flow: tinydictate.flow.Flow) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    if std.text.ascii_lower_str(path).ends_with(".wav") {
+        a.meeting_wish = .Some(.File { path: path.clone() })
+        return
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MOST_TRANSCRIPT_BYTES) catch { _ => { flow.tell("The file could not be read, or it is too large."); return } }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    try {
+        if tinydictate.flow.import_transcript(path, text, std.sys.Clock.wall().ns / 1_000_000)? is .Some(id) { flow.show_meeting(id) } else { flow.tell("There is no text in this file.") }
+    } catch { _ => {
+        a.log(.SystemError { area: .Database, code: 0 })
+        flow.tell("The transcript could not be saved.")
+    } }
+}
+
+const MOST_TRANSCRIPT_BYTES: u64 = 20_000_000
+
+/// Quitting: stop, and wait for the last words so that they are saved too.
+pub fn App.leave_meeting(mut a: App, mut r: tinydictate.core.Recognizer, mut flow: tinydictate.flow.Flow)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell, tinydictate.platform.Typer }
+{
+    a.stop_meeting(mut r)
+    let until = std.perf.now_ns() + LAST_WORDS_NS
+    while a.meeting is .Some(_) && std.perf.now_ns() < until {
+        if r.wait(100) is .Some(event) { a.on_update(event) }
+        a.file_meeting(mut flow)
+    }
+    a.file_meeting(mut flow)
+}
+
+test "the hint about missing words names what is listened for" {
+    let one = wordless(["English"])
+    assert one.contains("listens for English;") && one.contains("change the language")
+    let some = wordless(["English", "Ukrainian", "German"])
+    assert some.contains("listens for English, Ukrainian and German;") && some.contains("tick more languages")
+    assert wordless(["a", "b", "c", "d", "e"]).contains("listens for the 5 languages you ticked;")
+}

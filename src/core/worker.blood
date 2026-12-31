@@ -1,0 +1,138 @@
+/// The recognition thread behind `Recognizer`: which packs are loaded, and one dictation after the other.
+namespace tinydictate.core
+
+/// Taps of the talk key shorter than 0.1 s hold no speech.
+const MIN_SAMPLES: u64 = 1_600
+
+priv enum Command {
+    Start { generation: u64, dictation: Dictation }
+    Audio { generation: u64, samples: Vec<f32> }
+    Meet { generation: u64, dictation: Dictation }
+    Sound { generation: u64, voice: Voice, samples: Vec<f32> }
+    Finish { generation: u64 }
+    /// Have these packs in memory and no others.
+    Prepare { packs: Vec<str>, detect: bool }
+    /// Wakes a worker whose dictation is no longer wanted.
+    Cancel
+}
+
+priv linear struct Worker {
+    config: tinydictate.asr.ModelConfig
+    /// The pack to begin with; "" for the built-in one.
+    first: str
+    commands: std.sync.Channel<Command>
+    events: std.sync.Sink<Event>
+    wanted: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// What the worker works with.
+linear struct Bench {
+    rack: Rack
+    detector: Option<tinydictate.asr.Detector>
+}
+
+priv fn run_worker(move w: Worker) needs { tinydictate.asr.Engine, std.sys.Fs } {
+    let started = std.perf.now_ns()
+    let b = Bench { rack: Rack.new(), detector: .None }
+    match (try b.start(w)) {
+        .Ok(_) => {
+            let model = b.rack.in_use()
+            report(w, 0, .Ready { languages: model.languages(), load_ms: ms_since(started), para_error: model.para_error() })
+            serve(w, mut b)
+        }
+        .Err(e) => {
+            report(w, 0, .Unavailable(e.what.clone()))
+            refuse(w, e.what)
+        }
+    }
+    let Bench { rack, detector } = move b
+    rack.close()
+    if move detector is .Some(d) { d.close() }
+    release_worker(move w)
+}
+
+/// A downloaded pack that can't be loaded is no reason to be without any.
+fn Bench.start(mut b: Bench, w: Worker) needs { tinydictate.asr.Engine } fails { tinydictate.asr.AsrError } {
+    if w.first != "" && (try b.rack.fetch(w.config, w.first)) is .Err(e) { report(w, 0, .Refused { pack: w.first.clone(), why: e.what.clone() }) }
+    if b.rack.loaded.len() == 0 { b.rack.fetch(w.config, "")? }
+}
+
+/// Loads the language detector if it is wanted and there. Without it the language stays as it is.
+fn Bench.want_detector(mut b: Bench, w: Worker) needs { tinydictate.asr.Engine, std.sys.Fs } {
+    if b.detector is .Some(_) || w.config.lid_path == "" { return }
+    let model = std.sys.Fs.read(w.config.lid_path) catch { _ => return }
+    let vad = std.sys.Fs.read(w.config.vad_path) catch { _ => return }
+    if move (try tinydictate.asr.Detector.load(model, vad, w.config.threads)) is .Ok(d) {
+        if move std.mem.replace(mut b.detector, .Some(move d)) is .Some(old) { old.close() }
+    }
+}
+
+/// Between dictations: load what the next one will need.
+fn Bench.prepare(mut b: Bench, w: Worker, packs: [str], detect: bool) needs { tinydictate.asr.Engine, std.sys.Fs } {
+    b.rack.keep_only(packs)
+    // The first one is the likeliest to be used, so it comes last.
+    let i = std.num.min(packs.len(), MOST_PACKS)
+    while i > 0 {
+        i -= 1
+        if (try b.rack.fetch(w.config, packs[i])) is .Err(e) { report(w, 0, .Refused { pack: packs[i].clone(), why: e.what.clone() }) }
+    }
+    if detect { b.want_detector(w) } else if move std.mem.replace(mut b.detector, .None) is .Some(old) { old.close() }
+}
+
+priv fn release_worker(move w: Worker) {
+    let Worker { commands, events, wanted, .. } = move w
+    std.sync.Channel.release(move commands)
+    std.sync.Sink.release(move events)
+    std.sync.Shared.release_atomic(move wanted)
+}
+
+priv fn report(w: Worker, generation: u64, move update: Update) {
+    let _ = w.events.try_send(Event { generation, update: move update })
+}
+
+priv fn is_wanted(w: Worker, generation: u64) -> bool {
+    w.wanted.with { g => g.load(.Acquire) } == generation
+}
+
+priv fn ms_since(start_ns: u64) -> u64 { (std.perf.now_ns() - start_ns) / 1_000_000 }
+
+/// Without a model, answers every dictation with the reason, until the handle closes.
+priv fn refuse(w: Worker, why: str) {
+    while (try w.commands.recv()).ok() is .Some(command) {
+        if command is .Start { generation, .. } | .Meet { generation, .. } { report(w, generation, .Failed(why.clone())) }
+    }
+}
+
+/// Runs dictations one after the other until the handle closes. What isn't a wanted `Start` here
+/// belongs to a dictation that is already over.
+priv fn serve(w: Worker, mut b: Bench) needs { tinydictate.asr.Engine, std.sys.Fs } {
+    let pending: Option<Command> = .None
+    loop {
+        if pending is .None { pending = (try w.commands.recv()).ok() }
+        let .Some(command) = std.mem.replace(mut pending, .None) else { return }
+        match command {
+            .Start { generation, dictation } => { if is_wanted(w, generation) { pending = dictate(w, mut b, generation, dictation) } }
+            .Meet { generation, dictation } => { if is_wanted(w, generation) { pending = attend(w, mut b, generation, dictation) } }
+            .Prepare { packs, detect } => b.prepare(w, packs, detect)
+            _ => {}
+        }
+    }
+}
+
+/// What the worker should do next for `generation`.
+priv enum Step {
+    Audio(Vec<f32>)
+    Finish
+    /// Cancelled, replaced by the command inside, or the handle is closing.
+    Stop(Option<Command>)
+}
+
+priv fn next_step(w: Worker, generation: u64) -> Step {
+    let .Some(command) = (try w.commands.recv()).ok() else { return .Stop(.None) }
+    if !is_wanted(w, generation) { return .Stop(.Some(move command)) }
+    match move command {
+        .Audio { samples, .. } => .Audio(move samples),
+        .Finish { .. } => .Finish,
+        .Start { .. } | .Meet { .. } | .Sound { .. } | .Prepare { .. } | .Cancel => .Stop(.None),
+    }
+}

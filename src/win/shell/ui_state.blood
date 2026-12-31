@@ -1,0 +1,85 @@
+/// What the UI thread knows, kept in a `std.hot` box whose handle is the owner window's user data:
+/// Blood has no mutable globals, and a window procedure gets no other context.
+///
+/// Windows calls back into the owner procedure from inside many calls, so a borrow never spans one:
+/// copy out what is needed, let go, then call Windows.
+namespace tinydictate.win.shell
+
+// Main thread to UI thread, sent or posted to the owner window.
+pub const UI_TRAY: u32 = 0x8001
+pub const UI_SET_MENU: u32 = 0x8002
+pub const UI_HUD: u32 = 0x8003
+pub const UI_NOTIFY: u32 = 0x8004
+pub const UI_DIALOG: u32 = 0x8005
+pub const UI_STOP: u32 = 0x8006
+pub const UI_OPEN_MENU: u32 = 0x8007
+pub const UI_SETUP: u32 = 0x8008
+pub const UI_CLOSE_MENU: u32 = 0x8009
+pub const UI_HUD_LABEL: u32 = 0x800B
+/// From now on never take the foreground and keep dialogs off the screen: the demo and the tests
+/// run while someone is using the computer.
+pub const UI_QUIET: u32 = 0x800A
+
+// UI thread to main thread, through a port that `Shell.poll` empties. Not as messages: while the app's window
+// is open, its own message loop would take them.
+pub const EVENT_MENU: u32 = 0x82D0
+pub const EVENT_MENU_OPENING: u32 = 0x82D1
+pub const EVENT_QUIT: u32 = 0x82D2
+pub const EVENT_REOPEN: u32 = 0x82D3
+
+pub const TIMER_HUD: u64 = 1
+pub const TIMER_MENU: u64 = 2
+pub const TIMER_TRAY: u64 = 3
+
+priv const GWLP_USERDATA: i32 = -21
+
+pub struct Ui {
+    pub app: str
+    pub main_thread: u32
+    /// The port to the main thread.
+    pub events: u64
+    pub items: Vec<tinydictate.platform.MenuItem> = []
+    pub taskbar_created: u32 = 0
+    pub tray_icon: u64 = 0
+    /// The icon was clicked and the main loop has not answered with `set_menu` yet.
+    pub menu_wanted: bool = false
+    pub menu_open: bool = false
+    pub anchor: Pos = Pos {}
+    pub by_keyboard: bool = false
+    /// The open dialog, or 0.
+    pub dialog: u64 = 0
+    pub quiet: bool = false
+    /// Set by `stop`: a late theme broadcast must not bring the icon back.
+    pub stopping: bool = false
+    pub hud: Hud = Hud {}
+}
+
+/// Hands `state` to `owner`.
+pub fn attach_ui(owner: u64, move state: Ui) needs { User } {
+    let _ = User.set_long(owner, GWLP_USERDATA, std.hot.box_new<Ui>(move state).to_i64())
+}
+
+pub fn detach_ui(owner: u64) needs { User } {
+    let raw = User.set_long(owner, GWLP_USERDATA, 0).to_u64()
+    let _ = std.hot.try_box_drop<Ui>(raw)
+}
+
+/// Runs `f` on the state, or gives `.None` before it is attached and after it is gone.
+pub fn with_ui<R>(owner: u64, f: (mut Ui) -> R) -> Option<R> needs { User } {
+    std.hot.try_with_box_mut<Ui, R>(User.get_long(owner, GWLP_USERDATA).to_u64(), f)
+}
+
+/// Whether the shell must leave the focus alone, see `UI_QUIET`.
+pub fn is_quiet(owner: u64) -> bool needs { User } { with_ui(owner) { mut u => u.quiet } ?? true }
+
+pub fn bring_forward(owner: u64, hwnd: u64) needs { User } {
+    if !is_quiet(owner) { let _ = User.set_foreground(hwnd) }
+}
+
+/// Queues an event for `Shell.poll`.
+pub fn tell_main(owner: u64, event: u32, id: u32) needs { User, Kernel } {
+    let .Some((thread, events)) = with_ui(owner) { mut u => (u.main_thread, u.events) } else { return }
+    let _ = Kernel.port_post(events, event, id.to_u64(), 0)
+    // Wakes a `poll` that is waiting. It carries nothing, so it may get lost.
+    let _ = User.post_thread(thread, WM_NULL, 0, 0)
+}

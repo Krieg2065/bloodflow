@@ -1,0 +1,99 @@
+namespace tinydictate.core
+
+test "words become lines at pauses, with times from the start of the meeting" {
+    let piece = r#"[{"text":"Hello","start":0.3,"end":0.6},{"text":"there.","start":0.7,"end":1.0},{"text":"Next","start":4.0,"end":4.4}]"#
+    let lines = meeting_lines([piece, "nonsense", "[]"], .Me, 10_000, "en")
+    assert lines == [
+        HeardLine { voice: .Me, at_ms: 10_000, end_ms: 10_700, text: "Hello there." },
+        HeardLine { voice: .Me, at_ms: 13_700, end_ms: 14_100, text: "Next" },
+    ]
+}
+
+test "a meeting hears both voices, then a dictation works again" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host } {
+        let audio = hello()?
+        let r = Recognizer.open_with(tinydictate.asr.ModelConfig {
+            asr_path: "assets/models/en-ru-uk.tzf", vad_path: "assets/models/silero_vad.onnx", para_path: "assets/models/tinypar.tpar",
+        }, "")?
+        defer Recognizer.close(move r)
+        let quiet = tinydictate.asr.silence(32_000)
+        r.start_meeting(Dictation { lang: "en" })
+        r.push_voice(.Me, audio)
+        r.push_voice(.Others, quiet)
+        r.push_voice(.Others, audio)
+        r.finish()
+        let lines: Vec<HeardLine> = []
+        let taken: i64 = 0
+        let over = false
+        for _ in 0..200 {
+            let .Some(event) = r.wait(500) else { continue }
+            match event.update {
+                .Heard(found) => { for l in found { lines.push(HeardLine { voice: l.voice, at_ms: l.at_ms, end_ms: l.end_ms, text: l.text.clone() }) } }
+                .Taken { voice, ms } => { if voice == .Others { taken = ms } }
+                .MeetingOver => { over = true; break }
+                _ => {}
+            }
+        }
+        assert over && r.generation() == 0
+        assert taken == 2_000 + (audio.len() / 16).to_i64()
+        let mine = ""
+        let theirs = ""
+        for l in lines { if l.voice == .Me { mine.push(l.text) } else { theirs.push(l.text); assert l.at_ms >= 1_500 } }
+        assert std.text.lower(mine).contains("dictation engine")
+        assert std.text.lower(theirs).contains("dictation engine")
+        r.start(Dictation { lang: "en", live: false })
+        r.push(audio)
+        r.finish()
+        let text = ""
+        for _ in 0..200 { if r.wait(500) is .Some(event) { if event.update is .Final { text: t, .. } { text = t.clone(); break } } }
+        assert std.text.lower(text).contains("dictation engine")
+    }
+}
+
+test "turns end at pauses, and long ones at a quiet place" {
+    let t = Turns.new(.Me, Dictation { lang: "en" })
+    let tone: Vec<f32> = Vec.filled(16_000, 0.1)
+    assert !t.add(tinydictate.asr.silence(160_000)) && t.sound.len() == TURN_LEAD && t.before == 155_200
+    assert !t.add(tone) && !t.add(tinydictate.asr.silence(8_000)) && !t.add(tone)
+    assert t.add(tinydictate.asr.silence(12_800))
+    assert t.take_turn().len() == 4_800 + 16_000 + 8_000 + 16_000 + 12_800 && t.sound.len() == 0 && !t.loud
+    let ready = false
+    for i in 0..25u64 {
+        ready = t.add(tone)
+        // A soft tenth of a second in the 23rd second.
+        if i == 22 { for j in 0..1_600u64 { t.sound[t.sound.len() - 8_000 + j] = 0.01 } }
+    }
+    assert ready
+    let cut = t.take_turn().len()
+    assert cut > 22 * 16_000 && cut < 23 * 16_000 && t.sound.len() == 400_000 - cut && t.loud
+}
+
+test "each turn of a meeting is heard in its own language" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host } {
+        let audio = hello()?
+        let r = Recognizer.open_with(models(), "")?
+        defer Recognizer.close(move r)
+        r.start_meeting(Dictation { lang: "uk", among: [Tongue { lang: "uk" }, Tongue { lang: "en" }] })
+        r.push_voice(.Me, tinydictate.asr.silence(32_000))
+        r.push_voice(.Me, audio)
+        r.push_voice(.Me, tinydictate.asr.silence(32_000))
+        r.push_voice(.Me, audio)
+        r.finish()
+        let said = ""
+        let starts: Vec<i64> = []
+        let taken: i64 = 0
+        loop {
+            let .Some(event) = r.wait(PATIENCE_MS) else { assert false; break }
+            match event.update {
+                .Heard(lines) => { for l in lines { said.push("${l.text} "); starts.push(l.at_ms) } }
+                .Taken { ms, .. } => { taken = ms }
+                .MeetingOver => break
+                .Failed(_) => { assert false }
+                _ => {}
+            }
+        }
+        assert words_of(said) == "$HELLO $HELLO"
+        let length = (audio.len() / 16).to_i64()
+        assert taken == 4_000 + 2 * length && starts[0] >= 1_500 && starts[starts.len() - 1] >= 3_500 + length
+    }
+}

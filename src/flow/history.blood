@@ -1,0 +1,49 @@
+/// Saves finished dictations. Pages read them back with their own queries.
+namespace tinydictate.flow
+
+pub struct Finished {
+    at_ms: i64
+    /// As typed, and as recognised.
+    text: str
+    heard: str
+    lang: str
+    audio_ms: u64
+    /// Name of the program typed into, "" if unknown.
+    app: str = ""
+    kind: AppKind = AppKind.Other
+}
+
+pub fn word_count(text: str) -> i64 {
+    let n: i64 = 0
+    let inside = false
+    for c in text.chars() {
+        let space = c == ' ' || c == '\n' || c == '\t'
+        if !space && !inside { n += 1 }
+        inside = !space
+    }
+    n
+}
+
+pub fn save_dictation(d: Finished) needs { sql.Db } fails { sql.Error } {
+    if word_count(d.text) == 0 { return }
+    let audio = d.audio_ms.to_i64()
+    let kind = kind_name(d.kind)
+    let words = word_count(d.text)
+    let _ = sql"INSERT INTO dictations(at_ms, text, heard, lang, audio_ms, words, app, app_kind) VALUES(${d.at_ms}, ${d.text}, ${d.heard}, ${d.lang}, $audio, $words, ${d.app}, $kind)".exec()?
+}
+
+pub fn kind_name(kind: AppKind) -> str {
+    match kind { .Personal => "personal", .Work => "work", .Email => "email", .Prompt => "prompt", .Document => "document", .Other => "other" }
+}
+
+test "a finished dictation is saved with its word count, an empty one is not" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        save_dictation(Finished { at_ms: 5, text: "Hello  big\nworld", heard: "hello big world", lang: "en", audio_ms: 900 })?
+        save_dictation(Finished { at_ms: 6, text: " ", heard: "", lang: "en", audio_ms: 900 })?
+        assert sql"SELECT words FROM dictations".query_as<Words>()?.len() == 1
+        assert sql"SELECT words FROM dictations".scalar<i64>()? == 3
+    }
+}
+
+@derive(sql.Row)
+priv struct Words { words: i64 }

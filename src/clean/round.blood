@@ -1,0 +1,88 @@
+/// One dictation on its way through a model: cut into pieces, each answer checked, and put together again. Whatever is
+/// missing or refused stays as the rules left it.
+namespace tinydictate.clean
+
+pub struct Piece {
+    said: str
+    /// With the blanks after it.
+    result: str
+    waiting: bool
+}
+
+pub struct Round {
+    lang: str
+    terms: Vec<str>
+    /// Phrases the rules still have to find after the model: snippets and replacements.
+    phrases: Vec<str>
+    pieces: Vec<Piece>
+    refused: u64 = 0
+}
+
+/// `text` is what the rules made of the dictation.
+pub fn Round.new(text: str, lang: str, terms: [str]) -> Round { Round.keeping(text, lang, terms, []) }
+
+pub fn Round.keeping(text: str, lang: str, terms: [str], phrases: [str]) -> Round {
+    let r = Round { lang: lang.clone(), terms: terms.to_vec(), phrases: phrases.to_vec(), pieces: [] }
+    for p in pieces(text, lang) {
+        r.pieces.push(Piece { said: std.text.trim(p).clone(), result: p.clone(), waiting: needs_model(p, lang) })
+    }
+    r
+}
+
+pub fn Round.is_done(r: Round) -> bool {
+    for p in r.pieces { if p.waiting { return false } }
+    true
+}
+
+/// How many pieces the model has to look at.
+pub fn Round.open_words(r: Round) -> u64 {
+    let n: u64 = 0
+    for p in r.pieces { if p.waiting { n += plain_words(p.said).len() } }
+    n
+}
+
+/// The answer for piece `i`; "" for none.
+pub fn Round.take(mut r: Round, i: u64, answer: str) {
+    if i >= r.pieces.len() || !r.pieces[i].waiting { return }
+    r.pieces[i].waiting = false
+    let text = bare_answer(answer)
+    if judge(r.pieces[i].said, text, r.lang, r.terms) == .Refused || r.loses_phrase(r.pieces[i].said, text) { r.refused += 1; return }
+    let p = r.pieces[i].result.clone()
+    let start = p.find(r.pieces[i].said) ?? 0
+    r.pieces[i].result = "${p[..start]}$text${p[(start + r.pieces[i].said.len())..]}"
+}
+
+priv fn Round.loses_phrase(r: Round, said: str, answer: str) -> bool {
+    for p in r.phrases {
+        if tinydictate.flow.has_phrase(said, p) && !tinydictate.flow.has_phrase(answer, p) { return true }
+    }
+    false
+}
+
+pub fn Round.text(r: Round) -> str {
+    let out = ""
+    for p in r.pieces { out.push(p.result) }
+    out
+}
+
+test "good answers are used, bad and missing ones leave the text as it was" {
+    let filler = ""
+    for i in 1..9 { filler.push("Day $i was a long walk by the sea. ") }
+    let r = Round.new("I like the dog. No, I mean the cat. ${filler}Um, bye now", "en", [])
+    assert r.pieces.len() == 2 && !r.is_done() && r.open_words() > 40
+    r.take(0, "What a nice dog you have!")
+    assert r.refused == 1 && r.text().starts_with("I like the dog. No, I mean the cat. Day 1")
+    r.take(1, r.pieces[1].said.replace("Um, bye now", "Bye now."))
+    assert r.is_done() && r.text().ends_with("sea. Bye now.")
+    // A second answer for the same piece comes too late.
+    r.take(1, "Um, bye now")
+    assert r.text().ends_with("sea. Bye now.")
+    assert Round.new("Thanks, that works.", "en", []).is_done() && Round.new("", "en", []).text() == ""
+}
+
+test "an answer that breaks a snippet's phrase is refused" {
+    let r = Round.keeping("Um, um, put my my sig here, uh, please", "en", [], ["my my sig"])
+    assert !r.is_done()
+    r.take(0, "Put my sig here, please.")
+    assert r.refused == 1 && r.text().contains("my my sig")
+}

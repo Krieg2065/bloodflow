@@ -1,0 +1,75 @@
+/// The database, `BloodFlow.db` in the data folder. A released migration never changes: add a new one.
+namespace tinydictate.flow
+
+const FIRST: str = """
+CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE dictations(
+    id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, text TEXT NOT NULL, heard TEXT NOT NULL, lang TEXT NOT NULL,
+    audio_ms INTEGER NOT NULL, words INTEGER NOT NULL, app TEXT NOT NULL, app_kind TEXT NOT NULL);
+CREATE INDEX dictations_at ON dictations(at_ms);
+CREATE TABLE dictionary(
+    id INTEGER PRIMARY KEY, phrase TEXT NOT NULL, replacement TEXT, created_ms INTEGER NOT NULL, uses INTEGER NOT NULL DEFAULT 0);
+CREATE UNIQUE INDEX dictionary_phrase ON dictionary(phrase);
+CREATE TABLE snippets(
+    id INTEGER PRIMARY KEY, phrase TEXT NOT NULL, body TEXT NOT NULL, created_ms INTEGER NOT NULL, uses INTEGER NOT NULL DEFAULT 0);
+CREATE UNIQUE INDEX snippets_phrase ON snippets(phrase);
+CREATE TABLE transforms(
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, about TEXT NOT NULL, prompt TEXT NOT NULL, hotkey TEXT NOT NULL,
+    position INTEGER NOT NULL, builtin INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE notes(
+    id INTEGER PRIMARY KEY, body TEXT NOT NULL, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL);
+CREATE TABLE folders(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE meetings(
+    id INTEGER PRIMARY KEY, title TEXT NOT NULL, started_ms INTEGER NOT NULL, ended_ms INTEGER,
+    notes TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', people TEXT NOT NULL DEFAULT '',
+    folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL, source TEXT NOT NULL);
+CREATE TABLE meeting_lines(
+    id INTEGER PRIMARY KEY, meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    at_ms INTEGER NOT NULL, speaker TEXT NOT NULL, text TEXT NOT NULL);
+CREATE INDEX meeting_lines_meeting ON meeting_lines(meeting_id, at_ms);
+"""
+
+const NOTE_TITLES: str = "ALTER TABLE notes ADD COLUMN title TEXT NOT NULL DEFAULT ''"
+
+/// Copied from the user's calendar, so that the page can show it at once and offline.
+const CALENDAR: str = """
+CREATE TABLE calendar_events(
+    id INTEGER PRIMARY KEY, title TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+    place TEXT NOT NULL, link TEXT NOT NULL);
+CREATE INDEX calendar_events_start ON calendar_events(start_ms);
+"""
+
+/// Models that clean up dictations. `file` is a name in the models folder, or the whole path of the user's own file.
+const CLEAN_MODELS: str = """
+CREATE TABLE clean_models(
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, speech TEXT NOT NULL, source TEXT NOT NULL, file TEXT NOT NULL UNIQUE,
+    own INTEGER NOT NULL, bytes INTEGER NOT NULL, license TEXT NOT NULL, fitness TEXT NOT NULL DEFAULT '',
+    pace INTEGER NOT NULL DEFAULT 0, added_ms INTEGER NOT NULL);
+"""
+
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "first", up: FIRST },
+        sql.Migration { version: 2, name: "scratchpad: note titles", up: NOTE_TITLES },
+        sql.Migration { version: 3, name: "notetaker: upcoming meetings", up: CALENDAR },
+        sql.Migration { version: 4, name: "cleanup: models", up: CLEAN_MODELS },
+    ]
+}
+
+/// "" when never set.
+pub fn setting(key: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM settings WHERE key = $key".scalar_opt<str>()? ?? ""
+}
+
+pub fn put_setting(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO settings(key, value) VALUES($key, $value) ON CONFLICT(key) DO UPDATE SET value = excluded.value".exec()?
+}
+
+test "settings are kept, and the newest wins" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        assert setting("dark")? == ""
+        put_setting("dark", "1")?
+        put_setting("dark", "0")?
+        assert setting("dark")? == "0"
+    }
+}

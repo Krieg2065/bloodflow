@@ -1,0 +1,86 @@
+/// Unpacking next to the main loop, with one thread for each pack.
+namespace tinydictate.lang
+
+@derive(Copy)
+priv struct Outcome { id: u64, problem: UnpackProblem }
+priv struct UnpackState { next: u64 = 1, done: Vec<Outcome> = [] }
+
+priv linear struct UnpackTask {
+    state: std.sync.Shared<std.sync.Mutex<UnpackState>>
+    id: u64
+    job: UnpackJob
+}
+
+priv fn note(state: view std.sync.Shared<std.sync.Mutex<UnpackState>>, id: u64, problem: UnpackProblem) {
+    std.sync.Shared.with_mutex<UnpackState, ()>(state, { mut s => s.done.push(Outcome { id, problem }) })
+}
+
+priv fn run_unpack(move task: UnpackTask) needs { std.sys.Fs } {
+    let UnpackTask { state, id, job } = move task
+    note(state, id, unpack(job))
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn next_id(state: view std.sync.Shared<std.sync.Mutex<UnpackState>>) -> u64 {
+    std.sync.Shared.with_mutex<UnpackState, u64>(state, { mut s =>
+        s.next += 1
+        s.next - 1
+    })
+}
+
+priv fn take(state: view std.sync.Shared<std.sync.Mutex<UnpackState>>, id: u64) -> Option<UnpackProblem> {
+    std.sync.Shared.with_mutex<UnpackState, Option<UnpackProblem>>(state, { mut s =>
+        for i in 0..s.done.len() {
+            if s.done[i].id != id { continue }
+            let problem = s.done[i].problem
+            let _ = (try s.done.remove(i)).ok()
+            return .Some(problem)
+        }
+        .None
+    })
+}
+
+priv fn spawn_unpack(move task: UnpackTask) needs { std.sys.Threads, std.sys.Fs } {
+    let options = std.sys.Thread.Options { name: .Some("unpack") }
+    match move std.sys.Thread.spawn(move task, options, { move t =>
+        run_unpack(move t)
+        0u64
+    }) {
+        .Ok(t) => forget_thread(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let UnpackTask { state, id, .. } = move arg
+            note(state, id, .NoFile)
+            std.sync.Shared.release_mutex(move state)
+        }
+    }
+}
+
+/// None of its calls wait.
+pub linear struct Unpacker { priv state: std.sync.Shared<std.sync.Mutex<UnpackState>> }
+
+pub fn Unpacker.open() -> Unpacker { Unpacker { state: std.sync.Shared.new_mutex<UnpackState>(UnpackState {}) } }
+
+/// Never 0.
+pub fn Unpacker.start(u: Unpacker, job: UnpackJob) -> u64 needs { std.sys.Threads, std.sys.Fs } {
+    let id = next_id(u.state)
+    spawn_unpack(UnpackTask { state: std.sync.Shared.share(u.state), id, job: job.clone() })
+    id
+}
+
+/// The outcome, once.
+pub fn Unpacker.poll(u: Unpacker, id: u64) -> Option<UnpackProblem> { take(u.state, id) }
+
+/// A pack still being unpacked is not waited for; `Library.open` clears up after it.
+pub fn Unpacker.close(move u: Unpacker) {
+    let Unpacker { state } = move u
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// A finished thread keeps only its small handle; a running one must not hold up the main loop, so nobody joins it.
+priv fn forget_thread(move t: std.sys.Thread<u64>) {
+    match move std.hot.try_box_new<std.sys.Thread<u64>>(move t) {
+        .Ok(_) => {}
+        .Err(back) => { let _ = std.sys.Thread.join(move back) }
+    }
+}

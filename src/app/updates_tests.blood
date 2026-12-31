@@ -1,0 +1,203 @@
+/// New versions on the desktop in memory.
+namespace tinydictate.app
+
+const DIGEST: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn feed(version: str) -> str {
+    let one = "{\"platform\":\"macos-arm64\",\"version\":\"$version\",\"update\":{\"url\":\"https://example.org/BloodFlow.zip\",\"bytes\":1000,\"sha256\":\"$DIGEST\"}}"
+    tinydictate.update.sealed("{\"format\":1,\"product\":\"BloodFlow\",\"platforms\":[$one]}")
+}
+
+priv fn update_turns(mut a: App, mut flow: tinydictate.flow.Flow, n: u64)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Web, tinydictate.platform.Downloads, tinydictate.platform.Updater }
+{
+    for _ in 0..n { a.update_turn(mut flow) }
+}
+
+/// The server's next answer.
+priv fn feed_answers(status: u32, body: str) needs { FakeSystem } {
+    let s = FakeSystem.look()
+    s.answers.push(tinydictate.platform.WebReply { status, body: body.clone() })
+    FakeSystem.set(s)
+}
+
+/// The download stands here.
+priv fn loaded(got: u64, done: bool, problem: tinydictate.platform.WebProblem) needs { tinydictate.lang.FakeNet } {
+    let s = tinydictate.lang.FakeNet.look()
+    s.load = tinydictate.platform.Download { got, done, problem }
+    tinydictate.lang.FakeNet.set(s)
+}
+
+priv fn started(dir: str) -> (App, tinydictate.flow.Flow) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let a = App.load(dir)
+    a.phase = Phase.Idle
+    // Its turn has come.
+    a.updates.next_ns = 1
+    (a, tinydictate.flow.Flow.load()?)
+}
+
+priv fn away() needs { FakeUpdate } { FakeUpdate.set(FakeUpdateState { idle_ms: AWAY_MS, ..FakeUpdate.look() }) }
+
+test "a newer version is loaded, checked, and put in place once nobody is there" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-update")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = started(dir.path())?
+        feed_answers(200, feed("9.0.0"))
+        update_turns(mut a, mut flow, 3)
+        let sent = FakeSystem.look().sent
+        assert sent.len() == 1 && sent[0].url == tinydictate.update.FEED && sent[0].method == "GET" && sent[0].headers.is_empty() && sent[0].body == ""
+        let loads = tinydictate.lang.FakeNet.look().loads
+        assert loads.len() == 1 && loads[0].spare && loads[0].bytes == 1000 && loads[0].path.ends_with("0123456789abcdef.${if std.os.target() is .Windows { "exe" } else { "zip" }}")
+        assert a.update_status().step == .Loading && a.update_status().next == "9.0.0"
+        loaded(1000, true, .None)
+        update_turns(mut a, mut flow, 3)
+        assert a.updates.step == .Ready && FakeUpdate.look().prepared[0].sha256 == DIGEST && FakeUpdate.look().installed.is_empty()
+        // Someone is at the computer; then they are away, but in the middle of something.
+        update_turns(mut a, mut flow, 5)
+        away()
+        a.current = Current { generation: 1 }
+        update_turns(mut a, mut flow, 3)
+        a.current = Current {}
+        a.phase = Phase.Meeting
+        update_turns(mut a, mut flow, 3)
+        a.phase = Phase.Idle
+        a.meeting_wish = .Some(.Record { title: "Weekly" })
+        update_turns(mut a, mut flow, 3)
+        a.meeting_wish = .None
+        a.window = true
+        update_turns(mut a, mut flow, 3)
+        assert FakeUpdate.look().installed.is_empty() && !a.quit
+        a.window = false
+        update_turns(mut a, mut flow, 1)
+        assert FakeUpdate.look().installed == [(true, false)] && a.quit
+    }
+}
+
+test "the same or an older version changes nothing, and it does not ask again soon" {
+    for version in [tinydictate.update.VERSION.clone(), "0.4.1"] {
+        provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+            let dir = std.test.TempDir.with_prefix("td-update")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let (a, flow) = started(dir.path())?
+            feed_answers(200, feed(version))
+            update_turns(mut a, mut flow, 9)
+            assert FakeSystem.look().sent.len() == 1 && tinydictate.lang.FakeNet.look().loads.is_empty() && a.update_status().newest && a.update_status().problem == ""
+        }
+    }
+}
+
+test "a bad signature, no network and an error leave everything as it is" {
+    for case in 0..4u64 {
+        provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+            let dir = std.test.TempDir.with_prefix("td-update")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let (a, flow) = started(dir.path())?
+            if case == 0 {
+                FakeUpdate.set(FakeUpdateState { seal: 8 })
+                feed_answers(200, feed("9.0.0"))
+            } else if case == 1 {
+                FakeSystem.set(FakeSystemState { answers: [tinydictate.platform.WebReply { problem: .Offline }] })
+            } else if case == 2 { feed_answers(404, "Not Found") } else { feed_answers(200, "<html>") }
+            update_turns(mut a, mut flow, 9)
+            assert FakeSystem.look().sent.len() == 1 && tinydictate.lang.FakeNet.look().loads.is_empty() && FakeUpdate.look().prepared.is_empty()
+            assert a.updates.step == .Rest && a.update_status().problem != "" && !a.quit
+        }
+    }
+}
+
+test "a download that breaks off or is damaged is never installed, and is given up after some tries" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-update")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = started(dir.path())?
+        away()
+        loaded(400, true, .NoAnswer)
+        for _ in 0..12u64 { feed_answers(200, feed("9.0.0")) }
+        update_turns(mut a, mut flow, 9)
+        assert a.updates.step == .Rest && FakeUpdate.look().prepared.is_empty() && a.updates.problem.contains("tries again")
+        // Too short, though the server called it whole.
+        loaded(400, true, .None)
+        a.updates.next_ns = 1
+        update_turns(mut a, mut flow, 9)
+        assert FakeUpdate.look().prepared.is_empty()
+        loaded(1000, true, .None)
+        FakeUpdate.set(FakeUpdateState { verdict: "The download is damaged.", ..FakeUpdate.look() })
+        for _ in 0..5u64 {
+            a.updates.next_ns = 1
+            update_turns(mut a, mut flow, 9)
+        }
+        assert FakeUpdate.look().prepared.len() == 3 && FakeUpdate.look().installed.is_empty() && !a.quit && a.updates.problem.contains("could not be installed")
+        // It remembers that after a restart, too, until the user asks for it.
+        let (b, page) = started(dir.path())?
+        assert !b.after_update()
+        update_turns(mut b, mut page, 9)
+        assert FakeUpdate.look().prepared.len() == 3
+        page.requests.push(.LookForUpdate)
+        b.updates.look = true
+        update_turns(mut b, mut page, 9)
+        assert FakeUpdate.look().prepared.len() == 4
+    }
+}
+
+test "switched off it asks for nothing by itself, and stops what it was doing" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-update")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = started(dir.path())?
+        away()
+        a.settings.check_updates = false
+        update_turns(mut a, mut flow, 9)
+        assert FakeSystem.look().sent.is_empty()
+        a.settings.check_updates = true
+        feed_answers(200, feed("9.0.0"))
+        update_turns(mut a, mut flow, 2)
+        a.settings.check_updates = false
+        update_turns(mut a, mut flow, 2)
+        assert a.updates.step == .Rest && tinydictate.lang.FakeNet.look().cancelled.len() == 1
+        // By hand it works all the same, but it waits for the button.
+        feed_answers(200, feed("9.0.0"))
+        loaded(1000, true, .None)
+        a.updates.look = true
+        update_turns(mut a, mut flow, 9)
+        assert a.updates.step == .Ready && !a.quit && !tinydictate.lang.FakeNet.look().loads[1].spare
+        a.window = true
+        a.current = Current { generation: 1 }
+        a.updates.restart = true
+        update_turns(mut a, mut flow, 2)
+        assert !a.quit && flow.toast.contains("Finish")
+        a.current = Current {}
+        a.updates.restart = true
+        update_turns(mut a, mut flow, 2)
+        assert a.quit && FakeUpdate.look().installed == [(true, true)]
+    }
+}
+
+test "a copy that cannot be replaced says so, and one that will not go in place keeps running" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-update")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = started(dir.path())?
+        for _ in 0..2u64 { feed_answers(200, feed("9.0.0")) }
+        FakeUpdate.set(FakeUpdateState { hindrance: "Move it.", idle_ms: AWAY_MS })
+        update_turns(mut a, mut flow, 9)
+        assert a.updates.problem.contains("9.0.0") && a.updates.problem.contains("Move it.") && tinydictate.lang.FakeNet.look().loads.is_empty()
+        FakeUpdate.set(FakeUpdateState { stuck: true, idle_ms: AWAY_MS })
+        loaded(1000, true, .None)
+        a.updates.next_ns = 1
+        update_turns(mut a, mut flow, 9)
+        assert !a.quit && a.updates.step == .Rest && a.updates.problem.contains("tries again") && a.updates.tries == 1
+    }
+}
+
+test "the new version greets once, and settings from before keep updates on" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-update")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write(std.path.join(dir.path(), "update.json"), std.bytes.of_str("{\"version\":\"${tinydictate.update.VERSION}\",\"tries\":1}"))?
+        std.sys.Fs.write(std.path.join(dir.path(), "settings.json"), std.bytes.of_str("{\"version\":2,\"sounds\":false}"))?
+        let (a, _flow) = started(dir.path())?
+        assert a.settings.check_updates && !a.settings.sounds && a.after_update() && Fake.peek().notes.len() == 1
+        assert !a.after_update() && Fake.peek().notes.len() == 1
+    }
+}

@@ -1,0 +1,97 @@
+/// Which words a transform took out and put in.
+namespace tinydictate.flow
+
+@derive(Copy, Eq, Show)
+pub enum Part { Same, Gone, New }
+
+pub struct Piece { part: Part, text: str }
+
+/// Above this many pairs of words the comparison is not worth its time.
+const MAX_PAIRS: u64 = 250_000
+
+/// The words of both texts in reading order, what is gone before what is new.
+pub fn word_diff(before: str, after: str) -> Vec<Piece> {
+    let a = std.text.split_whitespace(before)
+    let b = std.text.split_whitespace(after)
+    let out: Vec<Piece> = []
+    let (n, m) = (a.len(), b.len())
+    if n * m > MAX_PAIRS {
+        for w in a { out.push(Piece { part: .Gone, text: w.clone() }) }
+        for w in b { out.push(Piece { part: .New, text: w.clone() }) }
+        return out
+    }
+    // longest[i * (m + 1) + j]: the longest common run of words from a[i] and b[j] on.
+    let longest: Vec<u32> = Vec.filled((n + 1) * (m + 1), 0)
+    for up in 0..n {
+        for left in 0..m {
+            let (i, j) = (n - 1 - up, m - 1 - left)
+            let at = i * (m + 1) + j
+            longest[at] = if a[i] == b[j] { longest[at + m + 2] + 1 } else { std.num.max(longest[at + m + 1], longest[at + 1]) }
+        }
+    }
+    let (i, j) = (0u64, 0u64)
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            out.push(Piece { part: .Same, text: a[i].clone() })
+            i += 1
+            j += 1
+        } else if i < n && (j == m || longest[(i + 1) * (m + 1) + j] >= longest[i * (m + 1) + j + 1]) {
+            out.push(Piece { part: .Gone, text: a[i].clone() })
+            i += 1
+        } else {
+            out.push(Piece { part: .New, text: b[j].clone() })
+            j += 1
+        }
+    }
+    out
+}
+
+/// Words side by side, wrapped to `width` by hand because a text has only one colour.
+pub fn draw_diff(mut v: ui.View<Msg>, p: Palette, pieces: [Piece], width: f32) {
+    let f = font(14.0, FACE_TEXT)
+    let from: u64 = 0
+    let line: u64 = 0
+    while from < pieces.len() {
+        let used: f32 = 0.0
+        let to = from
+        while to < pieces.len() {
+            let wide = v.measure_text(pieces[to].text, f) + 6.0
+            if to > from && used + wide > width { break }
+            used += wide
+            to += 1
+        }
+        v.row("line-$line", ui.Box { gap: 2.0, h: .Fixed(23.0), align: .Center }) { mut v =>
+            for k in from..to { word(mut v, p, "w-$k", pieces[k], f) }
+        }
+        from = to
+        line += 1
+    }
+}
+
+/// Never by colour alone: what is gone is struck through, what is new has a box.
+priv fn word(mut v: ui.View<Msg>, p: Palette, key: str, piece: Piece, f: ui.Font) {
+    let ink = match piece.part { .Same => p.text, .Gone => p.danger, .New => p.good }
+    let box = v.style(ui.Style { bg: if piece.part == .New { .Some(p.well) } else { .None }, radius: 4.0, pad: ui.Insets.xy(2.0, 0.0) })
+    v.stack(key, ui.Box { w: .Fixed(v.measure_text(piece.text, f) + 5.0), h: .Fixed(21.0), style: box }) { mut v =>
+        let st = v.style(ui.Style { font: f, color: .Some(ink) })
+        v.text("text", piece.text, st)
+        if piece.part == .Gone {
+            v.col("strike", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+                let line = v.style(ui.Style { bg: .Some(ink) })
+                v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+            }
+        }
+    }
+}
+
+priv fn shown(pieces: [Piece]) -> str {
+    let out = ""
+    for x in pieces { out.push(match x.part { .Same => " ${x.text}", .Gone => " -${x.text}", .New => " +${x.text}" }) }
+    out
+}
+
+test "a change is shown word by word" {
+    assert shown(word_diff("the plan is ready", "The plan is really ready")) == " -the +The plan is +really ready"
+    assert shown(word_diff("", "a b")) == " +a +b" && shown(word_diff("a\nb", "a b")) == " a b"
+    assert shown(word_diff("one two", "")) == " -one -two"
+}

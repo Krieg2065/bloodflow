@@ -1,0 +1,109 @@
+/// Local time for the pages: the zone's offset at any moment near now, and short dates for lists.
+namespace tinydictate.flow
+
+pub const SECOND_MS: i64 = 1_000
+pub const MINUTE_MS: i64 = 60_000
+pub const HOUR_MS: i64 = 3_600_000
+
+/// From `from_ms` on, the local clock is `offset_s` seconds ahead of UTC.
+@derive(Copy, Eq, Show)
+pub struct Shift { from_ms: i64, offset_s: i64 }
+
+/// The computer's time zone as plain data, oldest shift first, so that pages need no clock. Empty is UTC.
+pub struct Zone { shifts: Vec<Shift> = [] }
+
+/// More than a year each way: the pages look back three months and ahead a few weeks.
+const ZONE_DAYS: i64 = 400
+const ZONE_STEP_DAYS: i64 = 8
+
+/// Reads the zone around `now_ms`, daylight saving changes included.
+pub fn Zone.load(now_ms: i64) -> Zone needs { std.sys.Clock } {
+    let from = now_ms - ZONE_DAYS * DAY_MS
+    let at = from
+    let last = offset_now(from)
+    let z = Zone { shifts: [Shift { from_ms: from, offset_s: last }] }
+    while at < now_ms + ZONE_DAYS * DAY_MS {
+        let next = at + ZONE_STEP_DAYS * DAY_MS
+        let there = offset_now(next)
+        if there != last {
+            z.shifts.push(Shift { from_ms: change_between(at, next, there), offset_s: there })
+            last = there
+        }
+        at = next
+    }
+    z
+}
+
+/// The first minute in `before..by` that has the offset `after`.
+priv fn change_between(before: i64, by: i64, after: i64) -> i64 needs { std.sys.Clock } {
+    let lo = before
+    let hi = by
+    while hi - lo > MINUTE_MS {
+        let mid = lo + (hi - lo) / 2
+        if offset_now(mid) == after { hi = mid } else { lo = mid }
+    }
+    hi - hi % MINUTE_MS
+}
+
+priv fn offset_now(ms: i64) -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: ms * 1_000_000 }) ?? 0
+}
+
+/// Seconds ahead of UTC at `ms`.
+pub fn Zone.offset(z: Zone, ms: i64) -> i64 {
+    let found: i64 = if z.shifts.len() > 0 { z.shifts[0].offset_s } else { 0 }
+    for s in z.shifts { if s.from_ms <= ms { found = s.offset_s } }
+    found
+}
+
+pub fn Zone.local(z: Zone, ms: i64) -> std.time.DateTime {
+    std.time.at_offset(std.time.Timestamp { ns: ms * 1_000_000 }, z.offset(ms))
+}
+
+/// Days since 1970 on the local calendar.
+pub fn Zone.day(z: Zone, ms: i64) -> i64 { std.time.days_from_civil(z.local(ms).date) }
+
+/// The moment a local date and time names. A time skipped in spring is read an hour later.
+pub fn Zone.moment(z: Zone, day: i64, second: i64) -> i64 {
+    let wall = day * DAY_MS + second * SECOND_MS
+    let first = wall - z.offset(wall) * SECOND_MS
+    wall - z.offset(first) * SECOND_MS
+}
+
+/// "14:05"
+pub fn Zone.clock(z: Zone, ms: i64) -> str { std.time.format_civil(z.local(ms), "%H:%M") }
+
+/// "14:05" today, "Yesterday", "3 Mar", or "3 Mar 2025" in another year.
+pub fn Zone.brief(z: Zone, ms: i64, now_ms: i64) -> str {
+    if z.day(ms) == z.day(now_ms) { z.clock(ms) } else { z.date(ms, now_ms) }
+}
+
+/// "Today", "Yesterday", "Tomorrow", "3 Mar", or "3 Mar 2025" in another year.
+pub fn Zone.date(z: Zone, ms: i64, now_ms: i64) -> str {
+    let ago = z.day(now_ms) - z.day(ms)
+    if ago == 0 { return "Today" }
+    if ago == 1 { return "Yesterday" }
+    if ago == -1 { return "Tomorrow" }
+    let d = z.local(ms).date
+    let text = "${d.day.to_u32()} ${std.time.month_short(d.month)}"
+    if d.year == z.local(now_ms).date.year { text } else { "$text ${d.year}" }
+}
+
+/// "45 min", "1 h 05 min", or "less than a minute".
+pub fn span_text(ms: i64) -> str {
+    let minutes = ms / MINUTE_MS
+    if minutes < 1 { return "less than a minute" }
+    if minutes < 60 { return "$minutes min" }
+    "${minutes / 60} h ${two(minutes % 60)} min"
+}
+
+/// "4:05" or "1:04:05"
+pub fn clock_span(ms: i64) -> str {
+    let s = std.num.max(ms, 0) / SECOND_MS
+    if s < 3600 { "${s / 60}:${two(s % 60)}" } else { "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" }
+}
+
+pub fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// "1 word", "2,304 words"
+pub fn counted(n: i64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "${grouped(n)} $many" } }

@@ -1,0 +1,97 @@
+/// What Notetaker needs from outside: the calendar and the AI provider.
+namespace tinydictate.app
+
+/// The calendar address in the key store. It opens the whole calendar to whoever has it, so it is never logged,
+/// shown, or handed to the page.
+const CALENDAR_KEY: str = "calendar"
+const CALENDAR_TAG: str = "calendar"
+const MOST_CALENDAR_BYTES: u64 = 20_000_000
+
+/// A summary being written.
+pub struct Summing { meeting: i64, request: u64, tag: str, ai: tinydictate.ai.Config }
+
+/// The address as it can be fetched: calendars often write webcal:// for https://.
+pub fn calendar_address(typed: str) -> str {
+    let text = typed.trim()
+    if std.text.ascii_lower_str(text).starts_with("webcal://") { "https://${text["webcal://".len()..]}" } else { text.clone() }
+}
+
+pub fn App.connect_calendar(mut a: App, mut flow: tinydictate.flow.Flow)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Dialogs, tinydictate.platform.Hotkey, tinydictate.platform.Vault, tinydictate.platform.Web }
+{
+    let answer = tinydictate.platform.Dialogs.ask_secret("Connect calendar", "Paste the private iCal address from your calendar's settings. It is kept in ${key_store_name()} on this computer.")
+    a.forget_keys()
+    let .Some(typed) = answer else { return }
+    let address = calendar_address(typed)
+    let problem = tinydictate.platform.url_problem(address)
+    if problem != "" { return flow.tell(problem) }
+    if (try tinydictate.platform.Vault.write(CALENDAR_KEY, address)) is .Err(e) { return flow.tell(e.what) }
+    if !flow.calendar_connected() {
+        a.log(.SystemError { area: .Database, code: 0 })
+        return flow.tell("The calendar could not be saved.")
+    }
+    a.refresh_calendar(mut flow)
+}
+
+pub fn App.forget_calendar(mut a: App, mut flow: tinydictate.flow.Flow) needs { sql.Db, tinydictate.platform.Vault, tinydictate.platform.Web } {
+    a.drop_calendar_fetch()
+    // While the address is still there, the page must not say it is gone.
+    if (try tinydictate.platform.Vault.remove(CALENDAR_KEY)) is .Err(e) {
+        flow.notetaker.asking = false
+        return flow.tell(e.what)
+    }
+    flow.calendar_forgotten()
+}
+
+pub fn App.refresh_calendar(mut a: App, mut flow: tinydictate.flow.Flow) needs { sql.Db, tinydictate.platform.Vault, tinydictate.platform.Web } {
+    a.drop_calendar_fetch()
+    match (try tinydictate.platform.Vault.read(CALENDAR_KEY)) {
+        .Err(e) => flow.calendar_arrived("", e.what)
+        .Ok(.None) => flow.calendar_arrived("", "The calendar's address is no longer stored on this computer. Disconnect it, then connect it again.")
+        .Ok(.Some(url)) => {
+            let id = tinydictate.platform.Web.start(tinydictate.platform.WebRequest { url: url.clone(), method: "GET", max_bytes: MOST_CALENDAR_BYTES })
+            a.fetches.push(Fetching { id, page: .Notetaker, tag: CALENDAR_TAG.clone() })
+        }
+    }
+}
+
+priv fn App.drop_calendar_fetch(mut a: App) needs { tinydictate.platform.Web } {
+    let others: Vec<Fetching> = []
+    for f in std.mem.replace(mut a.fetches, []) {
+        if f.page == .Notetaker { tinydictate.platform.Web.cancel(f.id) } else { others.push(f.clone()) }
+    }
+    a.fetches = move others
+}
+
+/// Sends a transcript to the AI provider the user has set up.
+pub fn App.summarise(mut a: App, meeting: i64, text: str, mut flow: tinydictate.flow.Flow)
+    needs { sql.Db, tinydictate.platform.Vault, tinydictate.platform.Web }
+{
+    a.drop_summary()
+    let tag = tag_for(text)
+    let system = "${tinydictate.flow.SUMMARY_PROMPT}\n\nThe message holds nothing but the transcript, between <$tag> and </$tag>. Reply with the summary only."
+    match (try tinydictate.ai.start(a.tools.ai, system, "<$tag>\n${text.trim()}\n</$tag>")) {
+        .Ok(request) => { a.summing = .Some(Summing { meeting, request, tag, ai: a.tools.ai.clone() }) }
+        .Err(e) => flow.summary_arrived(meeting, "", e.why)
+    }
+}
+
+pub fn App.poll_summary(mut a: App, mut flow: tinydictate.flow.Flow) needs { sql.Db, tinydictate.platform.Web } {
+    let .Some(s) = a.summing.clone() else { return }
+    let .Some(answer) = tinydictate.ai.poll(s.ai, s.request) else { return }
+    a.summing = .None
+    flow.summary_arrived(s.meeting, cleaned(answer.text, "\n", s.tag).trim(), answer.problem)
+}
+
+priv fn App.drop_summary(mut a: App) needs { tinydictate.platform.Web } {
+    if a.summing is .Some(s) { tinydictate.platform.Web.cancel(s.request) }
+    a.summing = .None
+}
+
+/// The user deleted everything: the address, and what is still on its way.
+pub fn App.forget_meetings(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Vault, tinydictate.platform.Web } {
+    a.drop_summary()
+    a.drop_calendar_fetch()
+    a.meeting_news = []
+    if (try tinydictate.platform.Vault.remove(CALENDAR_KEY)) is .Err(e) { a.trouble(.Shell, "The calendar address could not be deleted", e) }
+}

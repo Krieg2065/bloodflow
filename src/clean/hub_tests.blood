@@ -1,0 +1,63 @@
+namespace tinydictate.clean
+
+const SHA: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+priv fn body(rest: str) -> tinydictate.platform.WebReply {
+    tinydictate.platform.WebReply { status: 200, body: "{\"sha\":\"9217f5db79a29953eb74d5343926648285ec7e67\",$rest}" }
+}
+
+priv fn file(name: str, bytes: u64) -> str { "{\"rfilename\":\"$name\",\"size\":$bytes,\"lfs\":{\"sha256\":\"$SHA\"}}" }
+
+test "links to a model, a branch and a file are read" {
+    for typed in ["me/some-model", " https://huggingface.co/me/some-model ", "huggingface.co/me/some-model/", "https://huggingface.co/me/some-model?library=x", "https://huggingface.co/me/some-model/tree/main"] {
+        let l = read_link(typed)?
+        assert l.repo == "me/some-model" && l.revision == "main" && l.file == ""
+    }
+    for kind in ["blob", "resolve"] {
+        let l = read_link("https://huggingface.co/me/m/$kind/abc/sub/x-Q4.gguf?download=true")?
+        assert l.revision == "abc" && l.file == "sub/x-Q4.gguf"
+    }
+    assert describe_url(read_link("me/m")?) == "https://huggingface.co/api/models/me/m/revision/main?blobs=true"
+}
+
+test "anything else is refused" {
+    let bad = ["", "model", "../x", "me/..", "me/.hidden", "http://huggingface.co/me/m", "https://example.com/me/m", "https://huggingface.co.example.com/me/m", "https://huggingface.co@example.com/me/m",
+        "me/m m", "me/m%2e%2e", "https://huggingface.co/me/m/blob/main/readme.md", "https://huggingface.co/me/m/blob/main/../../x.gguf", "https://huggingface.co/datasets/me/m", "me/m/x", "me\\m/x"]
+    for typed in bad { assert (try read_link(typed)).is_err() }
+}
+
+test "files are listed with size and digest, without parts and helpers" {
+    let l = read_link("me/m")?
+    let all: Vec<str> = [file("m-Q4_K_M.gguf", 400), file("mmproj-m.gguf", 5), file("big-00001-of-00002.gguf", 9), file("../evil.gguf", 5), file("README.md", 5), "{\"rfilename\":\"small.gguf\",\"size\":7}"]
+    let r = read_repo(l, body("\"gated\":false,\"cardData\":{\"license\":\"mit\"},\"siblings\":[${std.text.join(all, ",")}]"))?
+    assert r.files.len() == 1 && r.files[0].name == "m-Q4_K_M.gguf" && r.split == 1 && r.license == "mit"
+    let w = wanted(r, r.files[0])
+    assert w.url == "https://huggingface.co/me/m/resolve/9217f5db79a29953eb74d5343926648285ec7e67/m-Q4_K_M.gguf" && w.name == "m-Q4_K_M" && w.bytes == 400
+}
+
+test "each reason a model cannot be added has its own words" {
+    let l = read_link("me/m")?
+    let cases: [(tinydictate.platform.WebReply, str); 8] = [
+        (tinydictate.platform.WebReply { status: 401, body: "{}" }, "private"),
+        (tinydictate.platform.WebReply { problem: .Offline }, "internet"),
+        (tinydictate.platform.WebReply { status: 200, body: "<html>" }, "understand"),
+        (body("\"gated\":\"auto\",\"siblings\":[]"), "sign in"),
+        (body("\"siblings\":[]"), "no GGUF"),
+        (body("\"siblings\":[${file("a-00001-of-00003.gguf", 5)}]"), "several parts"),
+        (body("\"gguf\":{\"architecture\":\"bert\"},\"siblings\":[${file("a.gguf", 5)}]"), "does not write"),
+        (tinydictate.platform.WebReply { status: 500 }, "error 500"),
+    ]
+    for (reply, word) in cases {
+        match (try read_repo(l, reply)) { .Ok(_) => assert false, .Err(e) => assert e.why.contains(word) }
+    }
+}
+
+test "sizes and memory in plain words" {
+    assert size_text(396_706_368) == "397 MB" && size_text(4_690_000_000) == "4.7 GB"
+    let gb: u64 = 1_073_741_824
+    let (_, small) = memory_hint(400_000_000, 16 * gb)
+    let (slow, large) = memory_hint(7_000_000_000, 16 * gb)
+    let (no, huge) = memory_hint(20_000_000_000, 16 * gb)
+    assert !small && large && slow.contains("slow") && huge && no.contains("16 GB")
+    assert speech_of(builtin().sha256) == .Cleanup1 && speech_of(SHA) == .Chat && builtin().url.contains("/resolve/79936c95")
+}

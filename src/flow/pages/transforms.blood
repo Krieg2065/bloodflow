@@ -1,0 +1,230 @@
+/// The Transforms page: instructions for the AI provider, their shortcuts, and the last change they made.
+namespace tinydictate.flow
+
+pub struct TransformsState {
+    form: Option<ToolForm> = .None
+    asking_reset: bool = false
+}
+
+pub enum TransformsMsg {
+    On(bool)
+    AutoOn(bool)
+    Auto(i64)
+    New
+    Edit(i64)
+    Close
+    Save
+    Delete
+    AskReset(bool)
+    Reset
+    Name(str)
+    Key(str)
+    Mod(u32)
+    Prompt(AreaInput)
+    Undo
+    CopyText(str)
+}
+
+/// Called when the page opens: read what it shows.
+pub fn enter_transforms(mut s: Flow) needs { sql.Db } fails { sql.Error } {
+    s.transforms.asking_reset = false
+    s.reload_tools()?
+}
+
+pub fn on_transforms(mut s: Flow, move msg: TransformsMsg, mut cmds: ui.Cmds<Msg>) needs { sql.Db } fails { sql.Error } {
+    match move msg {
+        .On(on) => s.set_tool("transforms.on", if on { "1" } else { "0" })?
+        .AutoOn(on) => s.set_tool("transforms.auto_on", if on { "1" } else { "0" })?
+        .Auto(id) => s.set_tool("transforms.auto", "$id")?
+        .New => {
+            s.transforms.form = .Some(ToolForm {})
+            cmds.focus(dialog_id(["name", "field"]))
+        }
+        .Edit(id) => {
+            if s.tools.find(id) is .Some(t) { s.transforms.form = .Some(ToolForm.of(t)) }
+            cmds.focus(dialog_id(["name", "field"]))
+        }
+        .Close => { s.transforms.form = .None }
+        .Save => s.save_tool(mut cmds)?
+        .Delete => {
+            if s.transforms.form is .Some(f) { remove_transform(f.id)? }
+            s.transforms.form = .None
+            s.reload_tools()?
+        }
+        .AskReset(on) => { s.transforms.asking_reset = on }
+        .Reset => {
+            reset_transforms()?
+            s.transforms.asking_reset = false
+            s.reload_tools()?
+            s.say("The built-in transforms are as they were", mut cmds)
+        }
+        .Name(text) => s.edit_tool({ mut f => f.name = text.clone() })
+        .Key(text) => s.edit_tool({ mut f => f.key = std.text.ascii_upper_str(std.text.trim(text)) })
+        .Mod(bit) => s.edit_tool({ mut f => f.mods = f.mods ^ bit })
+        .Prompt(input) => {
+            let reply = AreaReply.Nothing
+            s.edit_tool({ mut f => reply = f.prompt.on(input) })
+            match reply {
+                .Copy(text) | .Cut(text) => s.requests.push(.Copy(text.clone()))
+                .Paste => s.wants_paste = true
+                .Nothing | .Changed => {}
+            }
+        }
+        .Undo => {
+            s.requests.push(.UndoChange)
+            s.say("Go back to the text: it is undone there", mut cmds)
+        }
+        .CopyText(text) => {
+            s.requests.push(.Copy(text))
+            s.say("Copied", mut cmds)
+        }
+    }
+}
+
+priv fn Flow.set_tool(mut s: Flow, key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    put_setting(key, value)?
+    s.reload_tools()?
+}
+
+priv fn Flow.edit_tool(mut s: Flow, change: |mut ToolForm| -> ()) {
+    let .Some(f) = std.mem.replace(mut s.transforms.form, .None) else { return }
+    f.problem = ""
+    change(mut f)
+    s.transforms.form = .Some(move f)
+}
+
+priv fn Flow.save_tool(mut s: Flow, mut cmds: ui.Cmds<Msg>) needs { sql.Db } fails { sql.Error } {
+    let .Some(f) = s.transforms.form.clone() else { return }
+    f.problem = f.check(s.tools.others(f.id), s.prefs.talk_key)
+    if f.problem != "" { s.transforms.form = .Some(move f); return }
+    let _ = f.transform().save()?
+    s.transforms.form = .None
+    s.reload_tools()?
+    s.say("Saved", mut cmds)
+}
+
+/// Where the text goes, said plainly.
+pub fn where_it_goes(c: tinydictate.ai.Config) -> str {
+    if c.provider == .Off { return "No AI provider is set up yet, so nothing is sent and nothing is changed." }
+    if c.stays_here() { return "The text goes to ${c.provider.title()} on this computer and nowhere else." }
+    "The text is sent over the internet to ${c.provider.title()} (${c.host()}). BloodFlow sends nothing else and never anything from password fields."
+}
+
+pub fn draw_transforms(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    page(mut v, p, "Transforms", COLUMN, { mut v => reset_button(s, mut v, p) }) { mut v =>
+        banner(mut v, "Select it, press a key, done", "Select text in any program and press a transform's shortcut. An AI model rewrites the text in place.", { mut _v => })
+        card(mut v, p, "switches", 20.0, 16.0) { mut v =>
+            switch_row(mut v, p, "on", "Transforms", "The shortcuts below work in every program.", s.tools.on, .Transforms(.On(!s.tools.on)))
+            v.row("goes", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                v.col("text", ui.Box {}) { mut v => say(mut v, "where", where_it_goes(s.tools.ai), 13.0, FACE_MEDIUM, p.text) }
+                button(mut v, p, "set", if s.tools.ai.provider == .Off { "Set up" } else { "Change" }, .Outline, .Open(.Settings))
+            }
+            if s.tools.on {
+                rule(mut v, p, "rule")
+                switch_row(mut v, p, "auto", "Apply automatically after dictation", "Every dictation is sent too, and changed right after it was typed.", s.tools.auto_on, .Transforms(.AutoOn(!s.tools.auto_on)))
+                if s.tools.auto_on { auto_choice(s, mut v, p) }
+            }
+        }
+        if s.change is .Some(c) { last_change(s, c, mut v, p) }
+        tool_cards(s, mut v, p)
+    }
+}
+
+/// A setting that is on or off, with a line about it.
+pub fn switch_row(mut v: ui.View<Msg>, p: Palette, key: str, name: str, about: str, on: bool, move msg: Msg) {
+    v.row(key, ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+            say(mut v, "name", name, 15.0, FACE_MEDIUM, p.text)
+            if about != "" { say(mut v, "about", about, 13.0, FACE_TEXT, p.soft) }
+        }
+        // The switch brings its label along; the row already has one.
+        v.row("switch", ui.Box { w: .Hug }) { mut v => bare_switch(mut v, p, name, on, move msg) }
+    }
+}
+
+priv fn reset_button(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    if s.transforms.asking_reset {
+        say(mut v, "ask", "Your own ones stay.", 13.0, FACE_TEXT, p.soft)
+        button(mut v, p, "yes", "Reset", .Filled, .Transforms(.Reset))
+        button(mut v, p, "no", "Keep", .Quiet, .Transforms(.AskReset(false)))
+    } else {
+        button(mut v, p, "reset", "Reset to defaults", .Outline, .Transforms(.AskReset(true)))
+    }
+}
+
+priv fn auto_choice(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    v.row("choice", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        for t in s.tools.items { tab(mut v, p, "auto-${t.id}", shorten(t.name, 18), s.tools.auto == t.id, .Transforms(.Auto(t.id))) }
+    }
+    if s.tools.auto_item() is .None { say(mut v, "none", "Choose one, or nothing happens.", 13.0, FACE_MEDIUM, p.danger) }
+}
+
+priv fn tool_cards(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let n = s.tools.items.len() + 1
+    let row: u64 = 0
+    while row * 2 < n {
+        v.row("row-$row", ui.Box { gap: 14.0 }) { mut v =>
+            for i in (row * 2)..(row * 2 + 2) {
+                if i < s.tools.items.len() { tool_card(s, s.tools.items[i], mut v, p) }
+                else if i == s.tools.items.len() { new_card(mut v, p) }
+                else { v.col("none", ui.Box {}) { mut _v => } }
+            }
+        }
+        row += 1
+    }
+}
+
+priv fn tool_card(s: Flow, t: Transform, mut v: ui.View<Msg>, p: Palette) {
+    let st = v.style(ui.Style { bg: .Some(p.card), hover_bg: .Some(p.well), radius: 16.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(18.0) })
+    let chord = hotkey_named(t.hotkey)
+    v.col("tool-${t.id}", ui.Box { gap: 6.0, min_h: 132.0, style: st }) { mut v =>
+        v.on_click(.Transforms(.Edit(t.id)))
+        v.describe_label("Edit ${t.name}")
+        v.row("head", ui.Box { align: .Center, gap: 8.0, h: .Fixed(26.0) }) { mut v =>
+            one_line(mut v, "name", t.name, 19.0, FACE_SERIF, p.text)
+            if chord is .Some(c) { key_badge(mut v, p, hotkey_label(c), s.tools.on) }
+        }
+        say(mut v, "about", shorten(if t.about == "" { t.prompt } else { t.about }, 110), 13.0, FACE_TEXT, p.soft)
+        v.space()
+        if chord is .Some(c) {
+            let clash = hotkey_problem(c, s.tools.others(t.id), s.prefs.talk_key)
+            if clash != "" { say(mut v, "clash", clash, 12.5, FACE_MEDIUM, p.danger) }
+            else if s.is_refused(t.id) { say(mut v, "taken", "Another program has this shortcut, so it does not work here.", 12.5, FACE_MEDIUM, p.danger) }
+        } else { say(mut v, "no-key", "No shortcut", 12.5, FACE_TEXT, p.faint) }
+    }
+}
+
+priv fn Flow.is_refused(s: Flow, id: i64) -> bool {
+    for r in s.status.refused { if r == id { return true } }
+    false
+}
+
+pub fn key_badge(mut v: ui.View<Msg>, p: Palette, text: str, on: bool) {
+    let st = v.style(ui.Style { bg: .Some(if on { p.accent_wash } else { p.well }), radius: 7.0, pad: ui.Insets.xy(8.0, 4.0) })
+    v.row("keys", ui.Box { w: .Hug, style: st }) { mut v => say(mut v, "text", text, 12.5, FACE_MEDIUM, if on { p.accent } else { p.soft }) }
+}
+
+priv fn new_card(mut v: ui.View<Msg>, p: Palette) {
+    let st = v.style(ui.Style { hover_bg: .Some(p.well), radius: 16.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(18.0) })
+    v.col("new", ui.Box { gap: 6.0, min_h: 132.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(.Transforms(.New))
+        icon(mut v, "icon", ICON_PLUS, 18.0, p.soft)
+        say(mut v, "name", "Create your own", 14.0, FACE_MEDIUM, p.text)
+    }
+}
+
+priv fn last_change(s: Flow, c: Change, mut v: ui.View<Msg>, p: Palette) {
+    card(mut v, p, "change", 20.0, 12.0) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            say(mut v, "name", "Last change: ${shorten(c.name, 24)}", 15.0, FACE_STRONG, p.text)
+            v.space()
+            if c.problem == "" && !c.undone { button(mut v, p, "undo", "Undo", .Quiet, .Transforms(.Undo)) }
+            button(mut v, p, "before", "Copy original", .Outline, .Transforms(.CopyText(c.before.clone())))
+            if c.after != "" { button(mut v, p, "after", "Copy new", .Outline, .Transforms(.CopyText(c.after.clone()))) }
+        }
+        let state = if c.undone { "Undone. The original text is back." } else { c.problem.clone() }
+        if state != "" { say(mut v, "state", state, 13.0, FACE_MEDIUM, if c.undone { p.soft } else { p.danger }) }
+        if c.after != "" { draw_diff(mut v, p, word_diff(shorten(c.before, 1500), shorten(c.after, 1500)), s.column_width(mut v, COLUMN) - 42.0) }
+        say(mut v, "memory", "Kept only until the next change or until BloodFlow quits.", 12.0, FACE_TEXT, p.faint)
+    }
+}

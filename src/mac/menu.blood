@@ -1,0 +1,29 @@
+/// Makes any `MenuItem` list safe to build as nested menus.
+namespace tinydictate.mac
+
+@derive(Copy, Eq)
+pub struct MenuRow { depth: u32, enabled: bool }
+
+/// One row per item. An item is at most one level below the one before it, and nothing can sit inside a
+/// separator. An item without an id is a parent when something is inside it, and otherwise a header,
+/// which cannot be chosen.
+pub fn plan_menu(items: [tinydictate.platform.MenuItem]) -> Vec<MenuRow> {
+    let depths = menu_depths(items)
+    let rows: Vec<MenuRow> = []
+    for i in 0..items.len() {
+        let parent = i + 1 < items.len() && depths[i + 1] > depths[i]
+        rows.push(MenuRow { depth: depths[i], enabled: items[i].enabled && (items[i].id != 0 || parent) })
+    }
+    rows
+}
+
+priv fn menu_depths(items: [tinydictate.platform.MenuItem]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let limit: u32 = 0
+    for item in items {
+        let depth = std.num.min(item.depth, limit)
+        out.push(depth)
+        limit = if item.separator { depth } else { depth + 1 }
+    }
+    out
+}

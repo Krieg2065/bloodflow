@@ -1,0 +1,89 @@
+namespace tinydictate.mac
+
+/// Marks our own events, so the listener skips them. Same value as in native/hotkey.m.
+priv const MARKER: i64 = 0x5444424C44
+priv const SOURCE_USER_DATA: u32 = 42
+priv const HID_STATE: i32 = 1
+priv const HID_TAP: u32 = 0
+priv const DELETE_KEY: u16 = 51
+priv const TITLE_BYTES: u64 = 4096
+
+/// Presses and releases one key, or types `units` when there are any. The flags are cleared because the
+/// talk key is often still down: with Option in them, letters would become shortcuts or symbols.
+priv fn stroke(source: Option<EventSource>, code: u16, units: [u16]) needs { EventSys } fails { tinydictate.platform.PlatformError } {
+    if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+    for down in [true, false] {
+        let .Some(event) = EventSys.keyboard(source, code, down) else {
+            fail status_error(FAILED, "type text", 0)
+        }
+        if units.len() > 0 { EventSys.set_text(event, std.ffi.CSize.from_u64(units.len()), units) }
+        EventSys.set_flags(event, 0)
+        EventSys.set_field(event, SOURCE_USER_DATA, MARKER)
+        EventSys.post(HID_TAP, event)
+        EventSys.release_event(event)
+    }
+}
+
+/// Typing through CoreGraphics events; focus and clipboard through native/focus.m.
+///
+/// `FocusId` numbers mean something only in this run of the app. `is_secure` is also true when this app
+/// itself is in front, or when the focused field does not answer.
+pub layer TyperLive: tinydictate.platform.Typer needs { MacSys, EventSys } {
+    fn focus() -> tinydictate.platform.FocusId {
+        let window: u64 = 0
+        let control: u64 = 0
+        let process: u64 = 0
+        if std.os.target() is .MacOs { MacSys.focus(mut window, mut control, mut process) }
+        tinydictate.platform.FocusId { window, control, process }
+    }
+
+    fn is_secure() -> bool {
+        if !(std.os.target() is .MacOs) { return true }
+        MacSys.is_secure()
+    }
+
+    fn window_title() -> str {
+        if !(std.os.target() is .MacOs) { return "" }
+        let title: Vec<u8> = Vec.filled(TITLE_BYTES, 0)
+        let len = MacSys.window_title(mut title)
+        text_of(title, len)
+    }
+
+    fn front_app() -> tinydictate.platform.FrontApp {
+        if !(std.os.target() is .MacOs) { return tinydictate.platform.FrontApp {} }
+        let id: Vec<u8> = Vec.filled(NAME_BYTES, 0)
+        let id_len: u64 = 0
+        let name: Vec<u8> = Vec.filled(NAME_BYTES, 0)
+        let name_len: u64 = 0
+        MacSys.front_app(mut id, mut id_len, mut name, mut name_len)
+        tinydictate.platform.FrontApp { name: text_of(name, name_len), id: text_of(id, id_len) }
+    }
+
+    fn backspace(count: u64) fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        if count == 0 { return }
+        if !MacSys.can_control() { fail status_error(NEEDS_PERMISSION, "", 0) }
+        let source = EventSys.source(HID_STATE)
+        defer release_source(source)
+        for _ in 0..count { stroke(source, DELETE_KEY, [])? }
+    }
+
+    fn text(s: str) fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        if s.is_empty() { return }
+        if !MacSys.can_control() { fail status_error(NEEDS_PERMISSION, "", 0) }
+        let source = EventSys.source(HID_STATE)
+        defer release_source(source)
+        for chunk in typing_chunks(s) { stroke(source, 0, chunk)? }
+    }
+
+    fn copy(s: str) fails { tinydictate.platform.PlatformError } {
+        if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
+        if !MacSys.copy(s) { fail status_error(FAILED, "copy to the clipboard", 0) }
+    }
+}
+
+priv fn release_source(source: Option<EventSource>) needs { EventSys } {
+    if !(std.os.target() is .MacOs) { return }
+    if source is .Some(s) { EventSys.release_source(s) }
+}

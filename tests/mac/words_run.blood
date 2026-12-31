@@ -1,0 +1,135 @@
+/// Made-up speech through everything a dictation goes through: the recogniser with the user's words, the rules, the
+/// clean-up model with its guard, and each style. tests/mac/run.sh words builds it and makes the speech.
+///     words CASES FOLDER HELPER MODEL VOICE...
+/// FOLDER holds VOICE-N.wav for the N-th case. One line each: ok or BAD, the kind, the voice, what was heard and typed.
+namespace tinydictate.mac.words
+
+priv struct Case { kind: str, must: Vec<str>, never: Vec<str> }
+
+priv fn parts(cell: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in cell.split("||") { if !p.is_empty() { out.push(p.clone()) } }
+    out
+}
+
+priv fn cases_in(file: str) -> Vec<Case> {
+    let out: Vec<Case> = []
+    for line in file.split("\n") {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let cells: Vec<str> = []
+        for c in line.split("\t") { cells.push(c.clone()) }
+        out.push(Case { kind: cells[0].clone(), must: parts(cells[2]), never: parts(cells.get(3) ?? "") })
+    }
+    out
+}
+
+priv fn rules(style: tinydictate.flow.WritingStyle) -> tinydictate.flow.Rules {
+    let terms: Vec<tinydictate.flow.Term> = []
+    for t in ["BloodFlow", "Elkermini", "Mustiz", "Caliper", "iPhone", "Node.js", "Supabase", "T3 Code"] {
+        terms.push(tinydictate.flow.Term { text: t.clone(), added_s: 0 })
+    }
+    tinydictate.flow.Rules {
+        cleanup: true, other: style, terms,
+        replacements: [tinydictate.flow.Pair { from: "my office address", to: "12 Harbour Street, Leeds" }, tinydictate.flow.Pair { from: "the office address", to: "12 Harbour Street, Leeds" }],
+        snippets: [tinydictate.flow.Pair { from: "my sign off", to: "Best regards, Sam" }, tinydictate.flow.Pair { from: "insert meeting link", to: "https://example.com/Meet" }],
+    }
+}
+
+priv fn wrong_with(c: Case, text: str) -> str {
+    for m in c.must { if !text.contains(m) { return "no $m" } }
+    for n in c.never { if text.contains(n) { return "has $n" } }
+    ""
+}
+
+priv fn heard_in(mut r: tinydictate.core.Recognizer, audio: [f32], words: [str]) -> str
+    needs { std.sys.Threads, std.sys.Clock } fails { tinydictate.asr.AsrError }
+{
+    let run = r.start(tinydictate.core.Dictation { lang: "en", hints: tinydictate.asr.Hints { vocabulary: words.to_vec() } })
+    r.push(audio)
+    r.finish()
+    loop {
+        let .Some(event) = r.wait(1_000) else { continue }
+        match event.update {
+            .Final { text, .. } => { if event.generation == run { return text.clone() } }
+            .Failed(what) | .Unavailable(what) => fail tinydictate.asr.AsrError { what: what.clone() },
+            _ => {}
+        }
+    }
+}
+
+/// What the model makes of it, and how many of its answers were refused.
+priv fn cleaned(helper: u64, mut job: u64, r: tinydictate.flow.Rules, heard: str) -> (str, u64) needs { std.sys.Clock, tinydictate.platform.Helper } {
+    let terms: Vec<str> = []
+    for t in r.terms { terms.push(t.text.clone()) }
+    let round = tinydictate.clean.Round.keeping(r.tidied(heard, "en"), "en", terms, r.phrases())
+    for i in 0..round.pieces.len() {
+        if !round.pieces[i].waiting { continue }
+        job += 1
+        let _ = tinydictate.platform.Helper.send(helper, tinydictate.clean.job_order(job, .Cleanup1, round.pieces[i].said))
+        round.take(i, if answer(helper) is .Answer { text, ended: true, .. } { text } else { "" })
+    }
+    (round.text(), round.refused)
+}
+
+priv fn answer(helper: u64) -> tinydictate.clean.News needs { std.sys.Clock, tinydictate.platform.Helper } {
+    for _ in 0..20_000 {
+        if tinydictate.platform.Helper.read(helper) is .Some(line) { return tinydictate.clean.read_news(line) }
+        if !tinydictate.platform.Helper.is_running(helper) { return .Other }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .Other
+}
+
+priv fn run(args: [str]) -> u64
+    needs { std.sys.Threads, std.sys.Stdio, std.sys.Clock, std.sys.Fs, tinydictate.asr.Engine, tinydictate.platform.Helper }
+    fails { tinydictate.asr.AsrError, tinydictate.core.WavError, tinydictate.platform.PlatformError, std.sys.IoError, std.Malformed }
+{
+    let cases = cases_in(std.sys.Fs.read_text(args[0])?)
+    let helper = tinydictate.platform.Helper.start(args[2])?
+    defer tinydictate.platform.Helper.stop(helper)
+    let _ = tinydictate.platform.Helper.send(helper, tinydictate.clean.serve_order(args[3], .Cleanup1, 60))
+    if !(answer(helper) is .Ready { .. }) { fail tinydictate.asr.AsrError { what: "the clean-up model did not start" } }
+    let models = "assets/models"
+    let config = tinydictate.asr.ModelConfig {
+        asr_path: "$models/en-ru-uk.tzf", vad_path: "$models/silero_vad.onnx", para_path: "$models/tinypar.tpar", lid_path: "$models/tinylid.bin",
+        threads: tinydictate.asr.DEFAULT_THREADS, beam: tinydictate.asr.DEFAULT_BEAM,
+    }
+    let r = tinydictate.core.Recognizer.open_with(config, "")?
+    defer tinydictate.core.Recognizer.close(move r)
+    let plain = rules(.Off)
+    let words: Vec<str> = []
+    for t in plain.terms { words.push(t.text.clone()) }
+    for p in plain.phrases() { words.push(p.clone()) }
+    let bad: u64 = 0
+    let job: u64 = 0
+    for v in 4..args.len() {
+        for n in 0..cases.len() {
+            let audio = tinydictate.core.parse_wav(std.sys.Fs.read("${args[1]}/${args[v]}-$n.wav")?)?
+            let heard = heard_in(mut r, audio, words)?
+            let (text, refused) = cleaned(helper, mut job, plain, heard)
+            let out = "as said: ${plain.apply_in(text, .Other, "en")}"
+            let why = wrong_with(cases[n], plain.apply_in(text, .Other, "en"))
+            // Without the model it must be right as well.
+            let alone = wrong_with(cases[n], plain.apply_in(plain.tidied(heard, "en"), .Other, "en"))
+            if why == "" && alone != "" { why = "rules alone: $alone" }
+            for name in ["formal", "casual", "very_casual"] {
+                let styled = rules(tinydictate.flow.style_from_name(name)).apply_in(text, .Other, "en")
+                if why == "" && wrong_with(cases[n], styled) != "" { why = "$name: ${wrong_with(cases[n], styled)}" }
+                out.push("\n        $name: $styled")
+            }
+            if why != "" { bad += 1 }
+            let sign = if why == "" { "ok " } else { "BAD" }
+            std.sys.Stdio.write_out("$sign ${cases[n].kind} ${args[v]} $n${if why == "" { "" } else { "  <$why>" }}${if refused > 0 { "  (model refused)" } else { "" }}\n        heard: $heard\n        $out\n")?
+        }
+    }
+    bad
+}
+
+pub fn main() -> u8 needs { std.sys.Threads } {
+    provide { std.sys.Host, tinydictate.asr.Engine, tinydictate.mac.HelperSys, tinydictate.mac.HelperLive } {
+        let bad = run(std.os.args()) catch { _ => { std.sys.Stdio.eprintln("could not run"); return 2 } }
+        if bad == 0 { return 0 }
+        std.sys.Stdio.eprintln("$bad bad")
+        1
+    }
+}

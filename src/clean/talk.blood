@@ -1,0 +1,106 @@
+/// The lines that go to and come from the helper program; `helper/main.cpp` is the other side.
+namespace tinydictate.clean
+
+/// How a model wants to be asked.
+@derive(Copy, Eq, Show)
+pub enum Speech {
+    /// Spokenly Cleanup 1 and its own form.
+    Cleanup1
+    /// Any other model: a conversation, with the model's own template.
+    Chat
+}
+
+pub fn serve_order(model: str, speech: Speech, idle_s: u64) -> str {
+    let system = if speech == .Chat { ",\"system\":${std.json.encode(SYSTEM)}" } else { "" }
+    "{\"do\":\"serve\",\"model\":${std.json.encode(model)},\"idle_s\":$idle_s$system}"
+}
+
+pub fn job_order(id: u64, speech: Speech, text: str) -> str {
+    let prompt = if speech == .Chat { message(text) } else { cleanup1_prompt(text) }
+    "{\"id\":$id,\"prompt\":${std.json.encode(prompt)},\"max_tokens\":${answer_limit(text)}}"
+}
+
+/// This job and every one before it.
+pub fn cancel_order(id: u64) -> str { "{\"cancel\":$id}" }
+
+/// Checks a model file, and with `to` also writes the smaller version of it there.
+pub fn prepare_order(from: str, sha256: str, to: str) -> str {
+    "{\"do\":\"prepare\",\"from\":${std.json.encode(from)},\"sha256\":${std.json.encode(sha256)},\"to\":${std.json.encode(to)}}"
+}
+
+pub enum News {
+    Ready { ms: u64 }
+    /// A reason as in `helper/main.cpp`; `trouble_text` explains it.
+    Failed(str)
+    /// `ended` is false when the model ran into its limit.
+    Answer { id: u64, text: str, ended: bool }
+    /// This one could not be answered; the next may.
+    NoAnswer { id: u64 }
+    Checking { bytes: u64 }
+    Converting
+    Prepared { sha256: str, bytes: u64 }
+    Other
+}
+
+pub fn read_news(line: str) -> News {
+    let .Ok(v) = (try std.json.Value.parse(line)) else { return .Other }
+    if text_of(v, "failed") != "" { return .Failed(text_of(v, "failed")) }
+    if is_true(v, "ready") { return .Ready { ms: number_at(v, "ms") } }
+    if is_true(v, "done") { return .Prepared { sha256: text_of(v, "sha256"), bytes: number_at(v, "bytes") } }
+    match text_of(v, "step") {
+        "checking" => return .Checking { bytes: number_at(v, "bytes") }
+        "converting" => return .Converting
+        _ => {}
+    }
+    let id = number_at(v, "id")
+    if id == 0 { return .Other }
+    if v.get_view("text") is .Some(_) { return .Answer { id, text: text_of(v, "text"), ended: is_true(v, "ended") } }
+    .NoAnswer { id }
+}
+
+/// Why a model cannot be used, for people.
+pub fn trouble_text(why: str) -> str {
+    match why {
+        "load" => "This file is damaged, or it is not a model BloodFlow can read."
+        "kind" => "BloodFlow does not know this kind of model yet."
+        "template" => "This model has no chat template, so it cannot be asked anything."
+        "read" => "The model file could not be read."
+        "digest" => "The downloaded file is damaged. Please try again."
+        "convert" => "The model could not be made smaller. Is there enough free space?"
+        "processor" => "This computer's processor is too old for models."
+        _ => "The model could not be started."
+    }
+}
+
+pub fn text_of(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(field) { field.as_str() ?? "" } else { "" }
+}
+
+pub fn is_true(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(field) { field.as_bool() ?? false } else { false }
+}
+
+/// 0 for anything but a whole number that is not negative.
+pub fn number_at(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(field) { field.as_u64() ?? 0 } else { 0 }
+}
+
+test "orders are one line of JSON, whatever the text holds" {
+    let order = job_order(7, .Cleanup1, "say \"hi\"\n\\ and go")
+    assert !order.contains("\n")
+    let v = std.json.Value.parse(order)?
+    assert number_at(v, "id") == 7 && text_of(v, "prompt") == "text: say \"hi\" \\ and go\nout:"
+    let chat = serve_order("/a b/m.gguf", .Chat, 300)
+    assert !chat.contains("\n") && text_of(std.json.Value.parse(chat)?, "system") == SYSTEM
+    assert !serve_order("/m", .Cleanup1, 60).contains("system")
+}
+
+test "the helper's lines are understood, and junk is nothing" {
+    assert read_news("{\"ready\":true,\"ms\":210}") is .Ready { ms: 210 }
+    assert read_news("{\"failed\":\"kind\"}") is .Failed(why) && trouble_text(why).contains("does not know")
+    assert read_news("{\"id\":3,\"text\":\"Hi.\",\"ended\":true,\"ms\":60}") is .Answer { id: 3, text, ended: true } && text == "Hi."
+    assert read_news("{\"id\":3,\"error\":\"long\"}") is .NoAnswer { id: 3 }
+    assert read_news("{\"step\":\"checking\",\"bytes\":5}") is .Checking { bytes: 5 }
+    assert read_news("{\"done\":true,\"sha256\":\"ab\",\"bytes\":9}") is .Prepared { bytes: 9, .. }
+    for junk in ["", "{", "[1]", "{\"id\":-1}", "null"] { assert read_news(junk) is .Other }
+}

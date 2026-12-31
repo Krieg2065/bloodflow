@@ -1,0 +1,222 @@
+/// `Web` on Windows, through WinHTTP: the system's TLS, certificates and proxy settings. Each request runs on a
+/// thread of its own with blocking calls; closing its handle from the main thread ends it early.
+namespace tinydictate.win.shell
+
+pub shareable extern service HttpSys {
+    fn open(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn connect(session: u64, @ptr host: [u16], port: u32, reserved: u32) -> u64 = "WinHttpConnect"
+    fn request(connection: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referrer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
+    fn timeouts(handle: u64, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts"
+    fn set_option(handle: u64, option: u32, @ptr value: [u32], bytes: u32) -> i32 = "WinHttpSetOption"
+    fn send(request: u64, @ptr headers: [u16], headers_len: u32, @ptr body: [u8], body_len: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest"
+    fn receive(request: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    fn query(request: u64, what: u32, name: u64, mut value: u32, mut bytes: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    fn read(request: u64, @ptr mut into: [u8], cap: u32, mut got: u32) -> i32 = "WinHttpReadData"
+    fn close(handle: u64) -> i32 = "WinHttpCloseHandle"
+}
+
+/// The proxy the user set in Windows.
+priv const AUTOMATIC_PROXY: u32 = 4
+priv const FLAG_SECURE: u32 = 0x0080_0000
+priv const OPTION_DISABLE: u32 = 63
+priv const DISABLE_COOKIES: u32 = 1
+priv const OPTION_REDIRECTS: u32 = 88
+priv const REDIRECT_NEVER: u32 = 0
+priv const REDIRECT_NOT_TO_HTTP: u32 = 1
+/// STATUS_CODE as a number.
+priv const QUERY_STATUS: u32 = 0x2000_0013
+priv const NUL_TERMINATED: u32 = 0xFFFF_FFFF
+priv const PIECE_BYTES: u64 = 16_384
+
+priv struct WebJob {
+    id: u64
+    /// The WinHTTP request while it runs. Whoever takes it out of here closes it.
+    handle: u64 = 0
+    cancelled: bool = false
+    reply: Option<tinydictate.platform.WebReply> = .None
+}
+
+priv struct WebState {
+    next: u64 = 1
+    jobs: Vec<WebJob> = []
+}
+
+priv linear struct WebTask {
+    state: std.sync.Shared<std.sync.Mutex<WebState>>
+    id: u64
+    request: tinydictate.platform.WebRequest
+}
+
+priv fn job_at(s: WebState, id: u64) -> Option<u64> {
+    for i in 0..s.jobs.len() { if s.jobs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Codes from winhttp.h.
+pub fn web_problem(code: u32) -> tinydictate.platform.WebProblem {
+    match code {
+        12002 => .Timeout
+        12007 | 12029 => .NoAnswer
+        12030 => .Offline
+        12037 | 12038 | 12044 | 12045 | 12169 | 12170 | 12175 | 12179 => .Certificate
+        12005 | 12006 => .BadAddress
+        _ => .Failed
+    }
+}
+
+priv fn failed(code: u32) -> tinydictate.platform.WebReply { tinydictate.platform.WebReply { problem: web_problem(code) } }
+
+priv fn run_web(move task: WebTask) needs { Kernel, HttpSys } {
+    let WebTask { state, id, request } = move task
+    let reply = exchange(state, id, request)
+    std.sync.Shared.with_mutex<WebState, ()>(state, { mut s =>
+        if job_at(s, id) is .Some(i) {
+            if s.jobs[i].cancelled { let _ = (try s.jobs.remove(i)).ok() } else { s.jobs[i].reply = .Some(reply.clone()) }
+        }
+    })
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn exchange(state: view std.sync.Shared<std.sync.Mutex<WebState>>, id: u64, r: tinydictate.platform.WebRequest) -> tinydictate.platform.WebReply
+    needs { Kernel, HttpSys }
+{
+    let .Some(url) = tinydictate.platform.split_url(r.url) else { return failed(12005) }
+    let session = HttpSys.open(wide("BloodFlow"), AUTOMATIC_PROXY, 0, 0, 0)
+    if session == 0 { return failed(Kernel.last_error()) }
+    defer { let _ = HttpSys.close(session) }
+    let ms = r.timeout_ms.to_i32()
+    let _ = HttpSys.timeouts(session, ms, ms, ms, ms)
+    let connection = HttpSys.connect(session, wide(url.host), url.port, 0)
+    if connection == 0 { return failed(Kernel.last_error()) }
+    defer { let _ = HttpSys.close(connection) }
+    let handle = HttpSys.request(connection, wide(r.method), wide(url.path), 0, 0, 0, if url.secure { FLAG_SECURE } else { 0 })
+    if handle == 0 { return failed(Kernel.last_error()) }
+    let started = std.sync.Shared.with_mutex<WebState, bool>(state, { mut s =>
+        if job_at(s, id) is .Some(i) && !s.jobs[i].cancelled {
+            s.jobs[i].handle = handle
+            true
+        } else { false }
+    })
+    if !started {
+        let _ = HttpSys.close(handle)
+        return failed(0)
+    }
+    let reply = talk(handle, r, url.secure)
+    if take_handle(state, id) != 0 { let _ = HttpSys.close(handle) }
+    reply
+}
+
+priv fn take_handle(state: view std.sync.Shared<std.sync.Mutex<WebState>>, id: u64) -> u64 {
+    std.sync.Shared.with_mutex<WebState, u64>(state, { mut s =>
+        if job_at(s, id) is .Some(i) { std.mem.replace(mut s.jobs[i].handle, 0) } else { 0 }
+    })
+}
+
+priv fn talk(handle: u64, r: tinydictate.platform.WebRequest, secure: bool) -> tinydictate.platform.WebReply needs { Kernel, HttpSys } {
+    let until = std.perf.now_ns() + r.timeout_ms.to_u64() * 1_000_000
+    let _ = HttpSys.set_option(handle, OPTION_DISABLE, [DISABLE_COOKIES], 4)
+    // A plain address is on this computer, and must not lead to a plain one elsewhere.
+    let redirects = if r.method == "POST" || !secure { REDIRECT_NEVER } else { REDIRECT_NOT_TO_HTTP }
+    // Following one could hand the key to another address, so no request without this.
+    if HttpSys.set_option(handle, OPTION_REDIRECTS, [redirects], 4) == 0 { return failed(Kernel.last_error()) }
+    let body = std.bytes.of_str(r.body)
+    let size = body.len().to_u32()
+    let headers = wide(tinydictate.platform.header_lines(r.headers, "\r\n"))
+    let header_len = if r.headers.len() == 0 { 0 } else { NUL_TERMINATED }
+    if HttpSys.send(handle, headers, header_len, body, size, size, 0) == 0 { return failed(Kernel.last_error()) }
+    if HttpSys.receive(handle, 0) == 0 { return failed(Kernel.last_error()) }
+    let status: u32 = 0
+    let bytes: u32 = 4
+    if HttpSys.query(handle, QUERY_STATUS, 0, mut status, mut bytes, 0) == 0 { return failed(Kernel.last_error()) }
+    let answer: Vec<u8> = []
+    let piece: Vec<u8> = Vec.filled(PIECE_BYTES, 0)
+    loop {
+        let got: u32 = 0
+        if HttpSys.read(handle, mut piece, PIECE_BYTES.to_u32(), mut got) == 0 { return failed(Kernel.last_error()) }
+        if got == 0 { break }
+        if answer.len() + got.to_u64() > r.max_bytes { return tinydictate.platform.WebReply { status, problem: .TooLarge } }
+        for b in piece[0..got.to_u64()] { answer.push(b) }
+        if std.perf.now_ns() > until { return tinydictate.platform.WebReply { status, problem: .Timeout } }
+    }
+    match (try std.text.from_utf8(answer)) {
+        .Ok(text) => tinydictate.platform.WebReply { status, body: text }
+        .Err(_) => tinydictate.platform.WebReply { status, problem: .Failed }
+    }
+}
+
+/// Ends every request, and with them the threads, which each hold a share of the state.
+priv fn end_web(move state: std.sync.Shared<std.sync.Mutex<WebState>>) needs { HttpSys } {
+    let handles = std.sync.Shared.with_mutex<WebState, Vec<u64>>(state, { mut s =>
+        let open: Vec<u64> = []
+        for i in 0..s.jobs.len() {
+            s.jobs[i].cancelled = true
+            open.push(std.mem.replace(mut s.jobs[i].handle, 0))
+        }
+        open
+    })
+    for h in handles { if h != 0 { let _ = HttpSys.close(h) } }
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub layer WinWeb: tinydictate.platform.Web needs { Kernel, HttpSys, std.sys.Threads } {
+    let state: std.sync.Shared<std.sync.Mutex<WebState>> = std.sync.Shared.new_mutex<WebState>(WebState {})
+    defer end_web(move state)
+
+    fn start(request: tinydictate.platform.WebRequest) -> u64 {
+        let refused = tinydictate.platform.url_problem(request.url) != ""
+        let id = std.sync.Shared.with_mutex<WebState, u64>(state, { mut s =>
+            let id = s.next
+            s.next += 1
+            let reply: Option<tinydictate.platform.WebReply> = if refused { .Some(tinydictate.platform.WebReply { problem: .BadAddress }) } else { .None }
+            s.jobs.push(WebJob { id, reply })
+            id
+        })
+        if refused { return id }
+        let task = WebTask { state: std.sync.Shared.share(state), id, request: request.clone() }
+        let options = std.sys.Thread.Options { name: .Some("web") }
+        match move std.sys.Thread.spawn(move task, options, { move t =>
+            run_web(move t)
+            0u64
+        }) {
+            .Ok(t) => forget_thread(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let WebTask { state: share, .. } = move arg
+                std.sync.Shared.with_mutex<WebState, ()>(share, { mut s =>
+                    if job_at(s, id) is .Some(i) { s.jobs[i].reply = .Some(tinydictate.platform.WebReply { problem: .Failed }) }
+                })
+                std.sync.Shared.release_mutex(move share)
+            }
+        }
+        id
+    }
+    fn poll(id: u64) -> Option<tinydictate.platform.WebReply> {
+        std.sync.Shared.with_mutex<WebState, Option<tinydictate.platform.WebReply>>(state, { mut s =>
+            let .Some(i) = job_at(s, id) else { return .None }
+            if s.jobs[i].reply is .None || s.jobs[i].cancelled { return .None }
+            let reply = std.mem.replace(mut s.jobs[i].reply, .None)
+            let _ = (try s.jobs.remove(i)).ok()
+            reply
+        })
+    }
+    fn cancel(id: u64) {
+        let handle = std.sync.Shared.with_mutex<WebState, u64>(state, { mut s =>
+            let .Some(i) = job_at(s, id) else { return 0 }
+            if s.jobs[i].reply is .Some(_) {
+                let _ = (try s.jobs.remove(i)).ok()
+                return 0
+            }
+            s.jobs[i].cancelled = true
+            std.mem.replace(mut s.jobs[i].handle, 0)
+        })
+        if handle != 0 { let _ = HttpSys.close(handle) }
+    }
+}
+
+/// A finished thread keeps only its small handle; a running one must not hold up the main loop, so nobody joins it.
+priv fn forget_thread(move t: std.sys.Thread<u64>) {
+    match move std.hot.try_box_new<std.sys.Thread<u64>>(move t) {
+        .Ok(_) => {}
+        .Err(back) => { let _ = std.sys.Thread.join(move back) }
+    }
+}

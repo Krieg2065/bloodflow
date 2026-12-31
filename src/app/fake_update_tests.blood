@@ -1,0 +1,49 @@
+/// The part of the desktop in memory that replaces the program.
+namespace tinydictate.app
+
+pub struct FakeUpdateState {
+    /// The only signature that counts, over any text.
+    seal: u8 = 7
+    hindrance: str = ""
+    prepared: Vec<tinydictate.platform.NewProgram> = []
+    /// What the check says about the file.
+    verdict: str = ""
+    /// Each time: started again, with its window.
+    installed: Vec<(bool, bool)> = []
+    stuck: bool = false
+    idle_ms: u64 = 0
+}
+
+pub service FakeUpdate {
+    fn look() -> FakeUpdateState
+    fn set(state: FakeUpdateState)
+}
+
+pub layer FakeUpdateLive: FakeUpdate {
+    let state: std.sync.Shared<std.sync.Mutex<FakeUpdateState>> = std.sync.Shared.new_mutex<FakeUpdateState>(FakeUpdateState {})
+    fn look() -> FakeUpdateState { std.sync.Shared.with_mutex<FakeUpdateState, FakeUpdateState>(state, { mut s => s.clone() }) }
+    fn set(next: FakeUpdateState) { std.sync.Shared.with_mutex<FakeUpdateState, ()>(state, { mut s => { s = next.clone() } }) }
+}
+
+pub layer FakeUpdater: tinydictate.platform.Updater needs { FakeUpdate } {
+    fn platform() -> str { "macos-arm64" }
+    fn system() -> str { "15.4.0" }
+    fn hindrance() -> str { FakeUpdate.look().hindrance.clone() }
+    fn signed(_text: str, signature: [u8], _key: [u8]) -> bool { signature.len() == 64 && signature[0] == FakeUpdate.look().seal }
+    fn prepare(new: tinydictate.platform.NewProgram) {
+        let s = FakeUpdate.look()
+        s.prepared.push(new.clone())
+        FakeUpdate.set(s)
+    }
+    fn prepared() -> Option<str> { .Some(FakeUpdate.look().verdict.clone()) }
+    fn install(start: bool, window: bool) -> bool {
+        let s = FakeUpdate.look()
+        if s.stuck { return false }
+        s.installed.push((start, window))
+        FakeUpdate.set(s)
+        true
+    }
+    fn idle_ms() -> u64 { FakeUpdate.look().idle_ms }
+}
+
+pub layer DesktopUpdate = { FakeUpdateLive, FakeUpdater }

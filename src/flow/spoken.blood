@@ -1,0 +1,116 @@
+/// Auto cleanup, second part: words and sentences said twice, and corrections that leave no doubt. What is not certain
+/// stays as it was said; a model may know better.
+namespace tinydictate.flow
+
+/// Longest stretch that is looked for a second time.
+const MOST_DOUBLED: u64 = 24
+
+priv fn clean_words(kept: [Word]) -> Vec<tinydictate.clean.Tok> {
+    let out: Vec<tinydictate.clean.Tok> = []
+    let gap = tinydictate.clean.NO_PAUSE
+    for w in kept {
+        out.push(tinydictate.clean.Tok { w: phrase_key(w.core), gap })
+        gap = if ends_a_sentence(w.tail) && !is_shortened(w.core) { tinydictate.clean.STOP }
+            else if w.tail.is_empty() { tinydictate.clean.NO_PAUSE } else { tinydictate.clean.PAUSE }
+    }
+    out
+}
+
+/// Quotes and brackets have a partner that would stay behind.
+priv fn is_plain(kept: [Word]) -> bool {
+    for w in kept { if !w.lead.is_empty() || !is_light(w.tail) || w.core.is_empty() { return false } }
+    true
+}
+
+priv fn without_words(kept: [Word], from: u64, to: u64) -> Vec<Word> {
+    let out: Vec<Word> = []
+    for i in 0..kept.len() { if i < from || i >= to { out.push(kept[i].clone()) } }
+    // The next word takes the place of the first one, and its capital or small letter.
+    if from < out.len() && !out[from].core.is_empty() && !is_slot(std.text.scalar_at(kept[from].core, 0)) && !is_slot(std.text.scalar_at(out[from].core, 0)) {
+        let c = std.text.scalar_at(kept[from].core, 0)
+        if lower_of(c) != c && !is_all_capitals(kept[from].core) { out[from].core = with_first_letter(out[from].core, 0, true, "en") }
+    }
+    out
+}
+
+priv fn is_all_capitals(core: str) -> bool { core.len() > 1 && std.text.upper(core) == core }
+
+/// "Send it. Send it today." and "we should we should": the first one goes.
+priv fn drop_doubled(move kept: Vec<Word>) -> Vec<Word> {
+    let words = move kept
+    let i: u64 = 0
+    while i + 4 <= words.len() {
+        let t = clean_words(words)
+        let n = std.num.min(MOST_DOUBLED, (words.len() - i) / 2)
+        while n >= 2 && !is_doubled(words, t, i, n) { n -= 1 }
+        if n >= 2 { words = without_words(words, i, i + n) } else { i += 1 }
+    }
+    words
+}
+
+priv fn is_doubled(kept: [Word], t: [tinydictate.clean.Tok], i: u64, n: u64) -> bool {
+    let wanted = true
+    for k in 0..n {
+        if t[i + k].w != t[i + n + k].w { return false }
+        if !tinydictate.clean.may_repeat(t[i + k].w) && !may_repeat(kept[i + k].core) { wanted = false }
+    }
+    if wanted || !is_plain(kept[i..(i + n)]) { return false }
+    // "again and again and again", "step by step by step"
+    if n <= 3 && t[i + 1].gap == tinydictate.clean.NO_PAUSE && (links(t[i].w) || links(t[i + n - 1].w)) { return false }
+    // Two sentences: the first must be a whole one, not the end of another.
+    for k in (i + 1)..(i + n + 1) { if t[k].gap == tinydictate.clean.STOP { return i == 0 || t[i].gap == tinydictate.clean.STOP } }
+    true
+}
+
+priv fn links(w: str) -> bool {
+    match w { "and" | "or" | "by" | "и" | "und" | "oder" | "y" | "et" | "та" | "і" => true, _ => false }
+}
+
+/// "my dog. No, I mean my cat." and "The train. Scratch that. The bus."
+priv fn apply_corrections(move kept: Vec<Word>, lang: str) -> Vec<Word> {
+    let words = move kept
+    let cues = tinydictate.clean.Cues.of(lang)
+    let i: u64 = 1
+    while i < words.len() {
+        let t = clean_words(words)
+        let .Some(cue) = cues.at(t, i) else { i += 1; continue }
+        let from = taken_back(words, t, i, cue)
+        if from == i { i += cue.len; continue }
+        words = without_words(words, from, i + cue.len)
+        i = std.num.max(from, 1)
+    }
+    words
+}
+
+/// Where the words begin that the cue at `at` takes back; `at` itself when that is not certain.
+priv fn taken_back(kept: [Word], t: [tinydictate.clean.Tok], at: u64, cue: tinydictate.clean.Cue) -> u64 {
+    let after = at + cue.len
+    if after >= t.len() || cue.force == .Weak { return at }
+    if cue.force == .Whole {
+        // A sentence of its own between two others.
+        if t[at].gap != tinydictate.clean.STOP || t[after].gap != tinydictate.clean.STOP { return at }
+        let from = at - 1
+        while from > 0 && t[from].gap != tinydictate.clean.STOP { from -= 1 }
+        return if is_plain(kept[from..after]) { from } else { at }
+    }
+    // Up to three words to the end of the clause, and as many before the cue that begin or end alike.
+    let n: u64 = 1
+    while after + n < t.len() && t[after + n].gap == tinydictate.clean.NO_PAUSE { n += 1 }
+    if n > 3 || at < n || !is_plain(kept[(at - n)..after]) { return at }
+    let from = at - n
+    for k in (from + 1)..at { if t[k].gap != tinydictate.clean.NO_PAUSE { return at } }
+    let alike = t[from].w == t[after].w || n > 1 && t[at - 1].w == t[after + n - 1].w
+    let kind = tinydictate.clean.kind_of_word(t[at - 1].w)
+    if alike && n > 1 || n == 1 && kind != 0 && kind == tinydictate.clean.kind_of_word(t[after].w) { from } else { at }
+}
+
+/// "Oh," in front of a sentence that takes something back was only thinking aloud.
+priv fn drop_oh(move kept: Vec<Word>, lang: str) -> Vec<Word> {
+    let words = move kept
+    if words.len() < 4 || words[0].tail != "," || !words[0].lead.is_empty() { return words }
+    match phrase_key(words[0].core) { "oh" | "ah" | "ach" | "ой" | "ах" => {}, _ => return words }
+    let cues = tinydictate.clean.Cues.of(lang)
+    let t = clean_words(words)
+    for i in 2..t.len() { if cues.at(t, i) is .Some(q) && q.force != .Weak { return without_words(words, 0, 1) } }
+    words
+}

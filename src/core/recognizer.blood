@@ -1,0 +1,191 @@
+/// The app's handle on speech recognition. A dedicated thread loads the models and does all the
+/// decoding; every call here returns at once and is made from one thread, the main one.
+///
+/// Each dictation has a generation number. `poll` hands out only events of the current one, so
+/// text from a cancelled or replaced dictation can never reach the next.
+namespace tinydictate.core
+
+/// The settings of one dictation or meeting.
+pub struct Dictation {
+    /// What it starts with. With `among` it is the language used last.
+    lang: str
+    /// The file of its pack, "" for the built-in one.
+    pack: str = ""
+    /// The languages to choose from while listening, `lang` among them; empty to stay with `lang`.
+    among: Vec<Tongue> = []
+    /// True streams text while audio arrives; false transcribes everything after `finish`.
+    live: bool = true
+    hints: tinydictate.asr.Hints = tinydictate.asr.Hints {}
+}
+
+pub enum Update {
+    /// The models are loaded. Dictations started earlier were waiting for this.
+    Ready { languages: Vec<str>, load_ms: u64, para_error: str }
+    /// The models could not be loaded; every dictation will fail with the same reason.
+    Unavailable(str)
+    /// A downloaded pack that the engine can't open.
+    Refused { pack: str, why: str }
+    /// Another language than before is spoken. What was shown is replaced by the texts that follow.
+    Speaks(str)
+    /// All the text so far, replacing the previous `Text`.
+    Text(str)
+    /// The dictation is over. `""` means nothing was said: remove whatever was typed.
+    Final { text: str, decode_ms: u64 }
+    /// The dictation or meeting is over without text.
+    Failed(str)
+    /// What was said in a meeting, stretch by stretch as each ends in a silence.
+    Heard(Vec<HeardLine>)
+    /// How much of one voice's sound a meeting has worked through.
+    Taken { voice: Voice, ms: i64 }
+    /// The meeting is over: every line was reported.
+    MeetingOver
+}
+
+pub struct Event {
+    /// What `Recognizer.start` returned; 0 for `Ready`, `Unavailable` and `Refused`.
+    generation: u64
+    update: Update
+}
+
+pub linear struct Recognizer {
+    priv commands: std.sync.Sink<Command>
+    priv events: std.sync.Channel<Event>
+    /// The generation still wanted, 0 for none; the worker drops all other work.
+    priv wanted: std.sync.Shared<std.sync.Atomic<u64>>
+    priv thread: std.sys.Thread<()>
+    priv last: u64
+    priv current: u64
+}
+
+/// Starts the worker, which begins loading the models. `poll` reports `Ready` or `Unavailable`. `pack` is a downloaded
+/// one to load first, or "" for the built-in one, which also takes over from a bad one.
+pub fn Recognizer.open_with(config: tinydictate.asr.ModelConfig, pack: str) -> Recognizer
+    needs { tinydictate.asr.Engine, std.sys.Threads, std.sys.Fs } fails { std.sys.IoError }
+{
+    let requests = std.sync.Channel.unbounded<Command>()
+    let events = std.sync.Channel.unbounded<Event>()
+    let wanted = std.sync.Shared.new_atomic<u64>(0)
+    let commands = requests.sink()
+    let job = Worker { config: config.clone(), first: pack.clone(), commands: move requests, events: events.sink(), wanted: wanted.share() }
+    let options = std.sys.Thread.Options { name: .Some("recognizer") }
+    match move std.sys.Thread.spawn(move job, options, { move w => run_worker(move w) }) {
+        .Ok(thread) => Recognizer { commands: move commands, events: move events, wanted: move wanted, thread: move thread, last: 0, current: 0 },
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            release_worker(move arg)
+            std.sync.Sink.release(move commands)
+            std.sync.Channel.release(move events)
+            std.sync.Shared.release_atomic(move wanted)
+            fail error
+        }
+    }
+}
+
+/// Begins a dictation and returns its generation. One still running is cancelled first.
+pub fn Recognizer.start(mut r: Recognizer, dictation: Dictation) -> u64 {
+    r.last += 1
+    r.current = r.last
+    r.want(r.current)
+    r.send(.Start { generation: r.current, dictation: dictation.clone() })
+    r.current
+}
+
+/// Begins a meeting: two voices, no text while they speak, lines in `Heard`. It holds the worker like a dictation.
+/// With `among` the language may change from one speaker's turn to the next.
+pub fn Recognizer.start_meeting(mut r: Recognizer, dictation: Dictation) -> u64 {
+    r.last += 1
+    r.current = r.last
+    r.want(r.current)
+    r.send(.Meet { generation: r.current, dictation: dictation.clone() })
+    r.current
+}
+
+/// Adds 16 kHz mono samples of one voice to the current meeting.
+pub fn Recognizer.push_voice(r: Recognizer, voice: Voice, samples: [f32]) {
+    if r.current == 0 || samples.len() == 0 { return }
+    r.send(.Sound { generation: r.current, voice, samples: samples.to_vec() })
+}
+
+/// Adds 16 kHz mono samples to the current dictation. Ignored when there is none.
+pub fn Recognizer.push(r: Recognizer, samples: [f32]) {
+    if r.current == 0 || samples.len() == 0 { return }
+    r.send(.Audio { generation: r.current, samples: samples.to_vec() })
+}
+
+/// Ends the audio. `poll` will report one `Final`, `MeetingOver` or `Failed`.
+pub fn Recognizer.finish(r: Recognizer) {
+    if r.current != 0 { r.send(.Finish { generation: r.current }) }
+}
+
+/// Says which packs the next dictation may need, likeliest first, so that they are in memory before the key is
+/// pressed; others are freed. Only between dictations: ignored during one.
+pub fn Recognizer.prepare(r: Recognizer, packs: [str], detect: bool) {
+    if r.current == 0 { r.send(.Prepare { packs: packs.to_vec(), detect }) }
+}
+
+/// Drops the current dictation. Nothing more is reported about it.
+pub fn Recognizer.cancel(mut r: Recognizer) {
+    if r.current == 0 { return }
+    r.current = 0
+    r.want(0)
+    r.send(.Cancel)
+}
+
+/// The dictation in progress, up to its `Final` or `Failed`; 0 for none.
+pub fn Recognizer.generation(r: Recognizer) -> u64 { r.current }
+
+/// The next event, or `.None`. Never blocks. Several waiting `Text`s collapse into the newest.
+pub fn Recognizer.poll(mut r: Recognizer) -> Option<Event> { r.newest(.None) }
+
+/// Like `poll`, but waits up to `timeout_ms` for an event. Not for the main loop.
+pub fn Recognizer.wait(mut r: Recognizer, timeout_ms: u64) -> Option<Event> {
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000
+    loop {
+        let now = std.perf.now_ns()
+        let left: u64 = if deadline > now { deadline - now } else { 0 }
+        match move r.events.recv_timeout(left) {
+            .Ok(event) => {
+                // An event of an old dictation ends up as `.None`: keep waiting.
+                let found = r.newest(.Some(move event))
+                if found is .Some(_) { return found }
+            }
+            .Err(_) => return .None,
+        }
+    }
+}
+
+/// Stops the worker and waits for it: at most the decode or model load it is in the middle of.
+pub fn Recognizer.close(move r: Recognizer) {
+    r.want(0)
+    let Recognizer { commands, events, wanted, thread, .. } = move r
+    std.sync.Sink.release(move commands)
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move events)
+    std.sync.Shared.release_atomic(move wanted)
+}
+
+/// Starts from `first`, already taken off the queue, and reads on until something other than text.
+priv fn Recognizer.newest(mut r: Recognizer, move first: Option<Event>) -> Option<Event> {
+    let next = move first
+    let text: Option<Event> = .None
+    loop {
+        if next is .None { next = r.events.try_recv().ok() }
+        let .Some(event) = std.mem.replace(mut next, .None) else { return text }
+        if event.generation != 0 && event.generation != r.current { continue }
+        match event.update {
+            .Text(_) => { text = .Some(move event) }
+            .Final { .. } | .Failed(_) | .MeetingOver => {
+                r.current = 0
+                return .Some(move event)
+            }
+            _ => return .Some(move event),
+        }
+    }
+}
+
+priv fn Recognizer.want(r: Recognizer, generation: u64) {
+    r.wanted.with { w => w.store(generation, .Release) }
+}
+
+/// The queue is unbounded and the worker outlives the handle, so sending can't fail.
+priv fn Recognizer.send(r: Recognizer, move command: Command) { let _ = r.commands.try_send(move command) }

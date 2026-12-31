@@ -1,0 +1,61 @@
+/// A box in the middle of the window, over everything else. Escape and a click outside close it.
+namespace tinydictate.flow
+
+/// Draw it from `view.blood`, outside the page. A field inside under `key` is at `dialog_id(key)`.
+pub fn dialog(mut v: ui.View<Msg>, p: Palette, title: str, close: fn() -> Msg, body: |mut ui.View<Msg>| -> ()) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x140C0A, if p.dark { 0.62 } else { 0.38 })) })
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.stack("dialog", ui.Box { h: .Fill, style: scrim }) { mut v =>
+        v.rect("behind", ui.Box { h: .Fill, style: clear })
+        v.on_click(close())
+        v.decorative()
+        v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+            let st = v.style(ui.Style {
+                overlay: true, bg: .Some(p.card), radius: 16.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(24.0),
+                shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.22,
+            })
+            v.col("panel", ui.Box { max_w: 520.0, gap: 14.0, style: st }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, close())
+                v.row("head", ui.Box { align: .Center }) { mut v =>
+                    say(mut v, "title", title, 19.0, FACE_STRONG, p.text)
+                    v.space()
+                    icon_button(mut v, p, "close", ICON_CLOSE, "Close", close())
+                }
+                body(mut v)
+            }
+        }
+    }
+}
+
+pub fn dialog_id(path: [str]) -> ui.Id {
+    let id = ui.key("window").child("dialog").child("middle").child("panel")
+    for key in path { id = id.child(key) }
+    id
+}
+
+/// A single line to type in, with a hairline around it. Enter in it sends `enter`.
+pub fn input(mut v: ui.View<Msg>, p: Palette, key: str, hint: str, value: str, enter: Msg, send: |move str| -> Msg) {
+    v.row(key, ui.Box { align: .Center, style: input_box(mut v, p) }) { mut v =>
+        bare_input(mut v, p, hint, value, send)
+        v.on_key(.Enter, ui.Mods {}, enter.clone())
+    }
+}
+
+pub fn input_box(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(p.sheet), radius: 9.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(12.0, 3.0) })
+}
+
+/// The field alone, under the key "field".
+pub fn bare_input(mut v: ui.View<Msg>, p: Palette, hint: str, value: str, send: |move str| -> Msg) {
+    let st = field_style(mut v, p, value.is_empty())
+    v.field("field", hint, value, ui.FieldSpec { h: .Fixed(32.0), style: st }) { move text => send(move text) }
+}
+
+/// Fields bring a fill of the light theme unless told otherwise.
+pub fn field_style(mut v: ui.View<Msg>, p: Palette, hint: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        font: font(14.0, FACE_TEXT), color: .Some(if hint { p.faint } else { p.text }), caret_ink: .Some(p.accent),
+        bg: .Some(p.sheet), hover_bg: .Some(p.sheet), pressed_bg: .Some(p.sheet),
+    })
+}

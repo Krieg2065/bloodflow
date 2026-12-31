@@ -1,0 +1,73 @@
+namespace tinydictate.win.input.probe
+
+/// Shows one window for a few seconds in a process of its own. `hung` stops answering messages.
+fn host_window(kind: str)
+    needs { std.sys.Stdio, WindowSys, tinydictate.win.input.Kernel, tinydictate.win.input.HookSys, tinydictate.win.input.FocusSys }
+    fails { Wrong } {
+    let sheet = Sheet.open(kind != "plain")?
+    say("$kind window of process ${tinydictate.win.input.Kernel.process_id()} has the focus")
+    if kind == "hung" { tinydictate.win.input.Kernel.sleep(9000) } else { let _ = pump(3000) }
+    sheet.close()
+}
+
+/// Asks about whatever has the focus, five times. Reads only; meant for a `host` window.
+fn ask()
+    needs {
+        std.sys.Stdio, tinydictate.win.input.Kernel, tinydictate.win.input.FocusSys, tinydictate.win.input.SecureSys,
+        tinydictate.platform.Typer,
+    } {
+    let worker = tinydictate.win.input.secure_start()
+    for _ in 0..5 {
+        tinydictate.win.input.Kernel.sleep(300)
+        let process = tinydictate.platform.Typer.focus().process
+        let begin = tinydictate.win.input.Kernel.tick_ms()
+        let secure = tinydictate.platform.Typer.is_secure()
+        let middle = tinydictate.win.input.Kernel.tick_ms()
+        let automation = tinydictate.win.input.automation_says_password(worker)
+        let end = tinydictate.win.input.Kernel.tick_ms()
+        say("process $process: is_secure = $secure in ${middle - begin} ms, UI Automation = $automation in ${end - middle} ms")
+    }
+    tinydictate.win.input.secure_stop(worker)
+}
+
+fn secure_check()
+    needs {
+        std.sys.Stdio, WindowSys, tinydictate.win.input.Kernel, tinydictate.win.input.HookSys,
+        tinydictate.win.input.FocusSys, tinydictate.win.input.SecureSys, tinydictate.platform.Typer,
+    }
+    fails { Wrong } {
+    let plain = Sheet.open(false)?
+    say("own plain field: is_secure = ${tinydictate.platform.Typer.is_secure()}")
+    plain.close()
+    let secret = Sheet.open(true)?
+    say("own password field: is_secure = ${tinydictate.platform.Typer.is_secure()}")
+    secret.close()
+}
+
+/// Copies in a window station of its own, so the user's clipboard is never touched.
+fn clipboard_check()
+    needs { std.sys.Stdio, WindowSys, tinydictate.win.input.Kernel, tinydictate.win.input.ClipSys, tinydictate.platform.Typer }
+    fails { tinydictate.platform.PlatformError, Wrong } {
+    let station = WindowSys.create_station(0, 0, 0x37F, 0)
+    if station == 0 || WindowSys.use_station(station) == 0 { fail tinydictate.win.input.win_error("make a private window station") }
+    let desktop = WindowSys.create_desktop(tinydictate.win.input.wide("probe"), 0, 0, 0, 0x1FF, 0)
+    if desktop == 0 || WindowSys.use_desktop(desktop) == 0 { fail tinydictate.win.input.win_error("make a private desktop") }
+    let want = "Clipboard ünïcode 😀\nsecond line"
+    tinydictate.platform.Typer.copy(want)?
+    let got = clipboard_text()?
+    say("copied and read back: ${got == want}")
+    if got != want { fail Wrong { why: "clipboard text differs" } }
+}
+
+priv fn clipboard_text() -> str needs { WindowSys, tinydictate.win.input.ClipSys } fails { Wrong } {
+    if tinydictate.win.input.ClipSys.open(0) == 0 { fail Wrong { why: "could not open the clipboard" } }
+    defer { let _ = tinydictate.win.input.ClipSys.close() }
+    let mem = WindowSys.clipboard_data(13)
+    if mem == 0 { fail Wrong { why: "the clipboard holds no text" } }
+    let bytes = WindowSys.mem_size(mem)
+    let units: Vec<u16> = Vec.filled(bytes / 2, 0)
+    let at = tinydictate.win.input.ClipSys.lock(mem)
+    WindowSys.read_text(mut units, tinydictate.win.input.addr(at), bytes / 2 * 2)
+    let _ = tinydictate.win.input.ClipSys.unlock(mem)
+    tinydictate.win.input.from_wide(units)
+}

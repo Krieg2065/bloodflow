@@ -1,0 +1,65 @@
+/// These run the real engine on the bundled models, from the package root.
+namespace tinydictate.asr
+
+priv fn bundled() -> ModelConfig {
+    ModelConfig {
+        asr_path: "assets/models/en-ru-uk.tzf",
+        vad_path: "assets/models/silero_vad.onnx",
+        para_path: "assets/models/tinypar.tpar",
+    }
+}
+
+test "bad model files give the engine's reason" {
+    provide { Engine } {
+        let missing = ModelConfig { asr_path: "assets/models/none.tzf", ..bundled() }
+        match (try Model.load(missing)) {
+            .Ok(m) => { m.close(); assert false }
+            .Err(e) => { assert !e.what.is_empty() && e.what != "speech model could not be loaded" }
+        }
+    }
+}
+
+test "a missing paragraph model is reported and not fatal" {
+    provide { Engine } {
+        let m = Model.load(ModelConfig { para_path: "assets/models/none.tpar", ..bundled() })?
+        assert !m.para_error().is_empty()
+        m.close()
+    }
+}
+
+test "sessions reject unknown languages and survive empty audio" {
+    provide { Engine } {
+        let m = Model.load(bundled())?
+        defer Model.close(move m)
+        assert m.para_error() == ""
+        assert m.languages().contains("en")
+        match (try m.start_live("xx", Hints {})) {
+            .Ok(live) => { live.close(m); assert false }
+            .Err(e) => { assert e.what.contains("does not have the language") }
+        }
+        assert (m.transcribe([], "en", Hints {})?).is_empty()
+        let live = m.start_live("EN", Hints { vocabulary: ["Blood", "BloodFlow"], title: "a\0b" })?
+        defer Live.close(move live, m)
+        assert live.push([]) == ""
+        let events = live.finish()
+        assert events.is_empty() || events.starts_with("[")
+    }
+}
+
+test "the spoken language is found among the wanted ones" {
+    provide { Engine, std.sys.Host } {
+        let vad = std.sys.Fs.read("assets/models/silero_vad.onnx")?
+        match move (try Detector.load([1, 2, 3], vad, 1)) {
+            .Ok(bad) => { bad.close(); assert false }
+            .Err(e) => { assert !e.what.is_empty() }
+        }
+        let d = Detector.load(std.sys.Fs.read("assets/models/tinylid.bin")?, vad, 2)?
+        defer Detector.close(move d)
+        assert d.speech(silence(32_000)).len() == 0 && d.weigh([], ["en"]).len() == 0
+        let speech = d.speech(tinydictate.core.parse_wav(std.sys.Fs.read("tests/audio/hello.wav")?)?)
+        assert speech.len() > 16_000
+        let p = d.weigh(speech, ["de", "en", "xx", "no-Bokmål", "zh-Hant"])
+        assert p.len() == 5 && p[1] > 5.0 * p[0] && p[1] > 0.3 && p[2] == 0.0
+        assert d.weigh(speech, ["xx"]).len() == 0
+    }
+}

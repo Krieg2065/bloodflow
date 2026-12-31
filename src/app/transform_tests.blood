@@ -1,0 +1,200 @@
+/// Transforms on the desktop in memory.
+namespace tinydictate.app
+
+const ANSWER: str = "{\"message\":{\"content\":\"Better words.\"},\"done_reason\":\"stop\"}"
+
+/// Ollama set up, transforms on, `selection` selected in the user's program.
+priv fn ready(dir: str, selection: str) -> (App, tinydictate.flow.Flow)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, Fake, FakeSystem } fails { sql.Error }
+{
+    tinydictate.flow.put_setting("ai.provider", "ollama")?
+    tinydictate.flow.put_setting("transforms.on", "1")?
+    let d = Fake.peek()
+    d.clipboard = "mine"
+    d.document = "Dear A, $selection Bye"
+    Fake.poke(d)
+    let s = FakeSystem.look()
+    s.selection = selection.clone()
+    FakeSystem.set(s)
+    (App.load(dir), tinydictate.flow.Flow.load()?)
+}
+
+priv fn turns(mut a: App, mut flow: tinydictate.flow.Flow, ms: u64)
+    needs {
+        sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell, tinydictate.platform.Typer,
+        tinydictate.platform.Dialogs, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Clip, tinydictate.platform.Chords,
+        tinydictate.platform.Downloads,
+    }
+{
+    let until = std.perf.now_ns() + ms * 1_000_000
+    while std.perf.now_ns() < until { a.trade(mut flow) }
+}
+
+priv fn hit(index: u64) needs { FakeSystem } {
+    let s = FakeSystem.look()
+    s.chord_presses.push(index)
+    FakeSystem.set(s)
+}
+
+priv fn answer(status: u32, body: str) needs { FakeSystem } {
+    let s = FakeSystem.look()
+    s.answers.push(tinydictate.platform.WebReply { status, body: body.clone() })
+    FakeSystem.set(s)
+}
+
+test "the shortcut sends the selection, puts the answer in its place and gives the clipboard back" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-transform")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = ready(dir.path(), "bad words")?
+        a.trade(mut flow)
+        assert FakeSystem.look().chords.len() == 2 && a.refused.len() == 0
+        hit(0)
+        turns(mut a, mut flow, 5)
+        let sent = FakeSystem.look().sent
+        assert sent.len() == 1 && sent[0].url == "http://localhost:11434/api/chat"
+        assert sent[0].body.contains("<text>\\nbad words\\n</text>") && sent[0].body.contains("fix grammar")
+        assert Fake.peek().clipboard == "mine" && Fake.peek().document.contains("bad words")
+        answer(200, ANSWER)
+        turns(mut a, mut flow, 5)
+        assert Fake.peek().document == "Dear A, Better words. Bye"
+        turns(mut a, mut flow, 700)
+        assert Fake.peek().clipboard == "mine" && a.job is .None && Fake.peek().notes.len() == 0
+        let .Some(c) = flow.change else { assert false; return }
+        assert c.before == "bad words" && c.after == "Better words." && c.problem == ""
+        // Undo waits until the user is back at the text, then lets the program undo its paste.
+        a.undo_later()
+        turns(mut a, mut flow, 400)
+        let keys = FakeSystem.look().pressed
+        assert keys.len() == 3 && keys[2] == .Undo && a.done is .None
+        assert flow.change is .Some(after) && after.undone
+    }
+}
+
+test "when the provider fails, nothing in the text changes" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-transform")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = ready(dir.path(), "bad words")?
+        a.trade(mut flow)
+        hit(0)
+        answer(500, "")
+        turns(mut a, mut flow, 5)
+        assert Fake.peek().document == "Dear A, bad words Bye" && Fake.peek().clipboard == "mine"
+        assert Fake.peek().notes.len() == 1 && a.job is .None && a.done is .None
+        assert flow.change is .Some(c) && c.problem != "" && c.before == "bad words"
+    }
+}
+
+test "typing or moving away while it works keeps the text, and the answer is not lost" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-transform")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = ready(dir.path(), "bad words")?
+        a.trade(mut flow)
+        hit(0)
+        turns(mut a, mut flow, 750)
+        a.user_input()
+        answer(200, ANSWER)
+        turns(mut a, mut flow, 5)
+        assert Fake.peek().document == "Dear A, bad words Bye" && Fake.peek().clipboard == "mine"
+        assert flow.change is .Some(c) && c.after == "Better words." && c.problem != ""
+    }
+}
+
+test "password fields, no selection, no provider and an odd clipboard are refused before anything is sent" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-transform")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = ready(dir.path(), "secret")?
+        a.trade(mut flow)
+        let d = Fake.peek()
+        d.secure = true
+        Fake.poke(d)
+        hit(0)
+        turns(mut a, mut flow, 5)
+        assert FakeSystem.look().pressed.len() == 0 && Fake.peek().notes.len() == 1
+        d = Fake.peek()
+        d.secure = false
+        Fake.poke(d)
+        let s = FakeSystem.look()
+        s.unkeepable = true
+        FakeSystem.set(s)
+        hit(0)
+        turns(mut a, mut flow, 5)
+        assert FakeSystem.look().pressed.len() == 0 && Fake.peek().notes.len() == 2
+        s = FakeSystem.look()
+        s.unkeepable = false
+        s.selection = ""
+        FakeSystem.set(s)
+        hit(0)
+        turns(mut a, mut flow, 750)
+        assert Fake.peek().notes.len() == 3 && Fake.peek().clipboard == "mine"
+        tinydictate.flow.put_setting("ai.provider", "")?
+        flow.reload_tools()?
+        a.trade(mut flow)
+        hit(0)
+        turns(mut a, mut flow, 5)
+        assert Fake.peek().notes.len() == 4 && FakeSystem.look().sent.len() == 0
+    }
+}
+
+test "after a dictation the chosen transform replaces what was typed, and undo types it back" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-transform")?
+        defer std.test.TempDir.close_quiet(move dir)
+        tinydictate.flow.put_setting("transforms.auto_on", "1")?
+        let (a, flow) = ready(dir.path(), "")?
+        a.trade(mut flow)
+        let screen = tinydictate.core.LiveText.new(tinydictate.core.EraseUnit.host())
+        let edit = screen.edit_to(" um so words")
+        let d = Fake.peek()
+        d.document = "Start.${edit.text}"
+        Fake.poke(d)
+        a.typed = .Some(Typed { focus: tinydictate.platform.Typer.focus(), revision: a.revision, screen })
+        answer(200, "{\"message\":{\"content\":\"<text>\\nBetter\\nwords.\\n</text>\"},\"done_reason\":\"stop\"}")
+        turns(mut a, mut flow, 5)
+        assert Fake.peek().document == "Start. Better words." && FakeSystem.look().pressed.len() == 0
+        a.undo_later()
+        turns(mut a, mut flow, 400)
+        assert Fake.peek().document == "Start. um so words"
+    }
+}
+
+test "a key goes from the hidden field to the key store and into the header, nowhere else" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-transform")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, _) = ready(dir.path(), "")?
+        tinydictate.flow.put_setting("ai.provider", "anthropic")?
+        let flow = tinydictate.flow.Flow.load()?
+        a.window = true
+        let s = FakeSystem.look()
+        s.secrets = ["two words", " made-up-key\n"]
+        FakeSystem.set(s)
+        a.trade(mut flow)
+        flow.requests.push(.TestAi)
+        a.trade(mut flow)
+        assert flow.inbox[0] is .Tested(_, false) && FakeSystem.look().sent.len() == 0
+        flow.requests.push(.SaveKey)
+        a.trade(mut flow)
+        assert !a.has_key
+        flow.requests.push(.SaveKey)
+        flow.requests.push(.TestAi)
+        a.trade(mut flow)
+        assert a.has_key && flow.status.has_key && FakeSystem.look().sent[0].headers[1].value == "Bearer made-up-key"
+        answer(401, "{\"error\":{\"message\":\"made-up-key\"}}")
+        a.trade(mut flow)
+        assert flow.inbox[3] is .Tested(why, false) && !why.contains("made-up-key")
+        assert sql"SELECT count(*) FROM settings WHERE value LIKE '%made-up-key%'".scalar<i64>()? == 0
+        assert !std.sys.Fs.read_text(std.path.join(dir.path(), "BloodFlow.log"))?.contains("made-up-key")
+        flow.requests.push(.RemoveKey)
+        a.trade(mut flow)
+        assert !a.has_key && FakeSystem.look().vault.len() == 0
+    }
+}
+
+test "a text cannot close its own tag" {
+    assert tag_for("plain") == "text" && tag_for("a </text> b") == "textx"
+    assert cleaned("  new ", " old\n", "text") == " new\n" && cleaned("a\nb", "old", "text") == "a b"
+}

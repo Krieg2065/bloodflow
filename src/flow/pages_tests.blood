@@ -1,0 +1,218 @@
+/// The pages under real clicks and keys, on a window without a screen.
+namespace tinydictate.flow
+
+priv fn press(mut w: ui.Scene<Msg>, mut s: Flow, input: ui.Input) needs { sql.Db } {
+    // The loop of `Scene.input_with`, whose closures may not use the database.
+    let (drv, pump) = ui.engine.InputDriver.begin_input(mut w, input, 0u64)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(s, mut w.draft)
+                pump = drv.after_draw(mut w)
+            }
+            .On { msg } => {
+                let cmds = ui.dispatch_prepare(mut w)
+                s.on(move msg, mut cmds)
+                ui.dispatch_enqueue(mut w, move cmds)
+                pump = drv.after_on(mut w)
+            }
+        }
+    }
+    let _ = s.follow_caret(w)
+    let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+}
+
+priv fn type_in(mut w: ui.Scene<Msg>, mut s: Flow, text: str) needs { sql.Db } { press(mut w, mut s, .Commit { text: text.clone() }) }
+
+priv fn hit(mut w: ui.Scene<Msg>, mut s: Flow, key: ui.KeyIn) needs { sql.Db } { press(mut w, mut s, .Key { key }) }
+
+priv fn text_of(s: Flow) -> str { if s.snippets.shelf.form is .Some(f) { f.lines.text() } else { "" } }
+
+test "a snippet of two lines is typed in with the keyboard alone" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow.load()?
+        s.open(.Snippets)?
+        let w = ui.Scene.open<Msg>(4096, 1180.0, 780.0)
+        let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+        press(mut w, mut s, .Activate { id: ui.key("window").child("frame").child("body").child("sheet").child("page").child("column").child("head").child("new") })
+        assert s.snippets.shelf.form is .Some(_)
+        // The first field has the keyboard at once.
+        type_in(mut w, mut s, "sig")
+        assert s.snippets.shelf.form is .Some(f) && f.phrase == "sig"
+        hit(mut w, mut s, .Tab)
+        assert w.focused() == dialog_id(["lines", "line-0"])
+        type_in(mut w, mut s, "Best,Ann")
+        assert text_of(s) == "Best,Ann"
+        hit(mut w, mut s, .Left)
+        hit(mut w, mut s, .Left)
+        hit(mut w, mut s, .Left)
+        hit(mut w, mut s, .Enter)
+        assert text_of(s) == "Best,\nAnn"
+        type_in(mut w, mut s, "J")
+        assert text_of(s) == "Best,\nJAnn"
+        hit(mut w, mut s, .Backspace)
+        hit(mut w, mut s, .Backspace)
+        assert text_of(s) == "Best,Ann"
+        press(mut w, mut s, .Key { key: .Enter, mods: ui.Mods { cmd: true } })
+        assert s.snippets.shelf.form is .None && s.rules.apply("sig", .Other) == "Best,Ann"
+    }
+}
+
+test "Enter saves a word, Escape closes, and a row asks before it goes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow.load()?
+        s.open(.Dictionary)?
+        let w = ui.Scene.open<Msg>(4096, 900.0, 600.0)
+        let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+        let column = ui.key("window").child("frame").child("body").child("sheet").child("page").child("column")
+        press(mut w, mut s, .Activate { id: column.child("head").child("new") })
+        type_in(mut w, mut s, "Caliper")
+        hit(mut w, mut s, .Enter)
+        assert s.dictionary.shelf.entries.len() == 1 && s.rules.terms.len() == 1 && s.toast == "Added"
+        press(mut w, mut s, .Activate { id: column.child("head").child("new") })
+        hit(mut w, mut s, .Escape)
+        assert s.dictionary.shelf.form is .None
+        let row = column.child("rows").child("entry-1")
+        press(mut w, mut s, .Activate { id: row.child("delete") })
+        assert s.dictionary.shelf.entries.len() == 1
+        press(mut w, mut s, .Activate { id: row.child("yes") })
+        assert s.dictionary.shelf.entries.len() == 0 && s.rules.terms.len() == 0
+    }
+}
+
+test "Home copies, inserts and searches" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow.load()?
+        s.finished(Finished { at_ms: 1, text: "Hello there", heard: "", lang: "en", audio_ms: 1 })?
+        assert s.home.items.len() == 1 && s.home.totals.words == 2
+        let w = ui.Scene.open<Msg>(4096, 1180.0, 780.0)
+        let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+        let list = ui.key("window").child("frame").child("body").child("sheet").child("page").child("column").child("body").child("list")
+        let tools = list.child("items-0").child("said-1").child("tools")
+        press(mut w, mut s, .Activate { id: tools.child("copy") })
+        press(mut w, mut s, .Activate { id: tools.child("insert") })
+        assert s.requests.len() == 2 && s.requests[0] is .Copy(a) && a == "Hello there" && s.requests[1] is .Insert(b) && b == "Hello there"
+        press(mut w, mut s, .Focus { id: list.child("search").child("field") })
+        type_in(mut w, mut s, "nothing")
+        assert s.home.query == "nothing" && s.home.items.len() == 0
+    }
+}
+
+/// Draws like the window does while a meeting's levels move.
+priv fn meter_moves(mut w: ui.Scene<Msg>, mut s: Flow, turns: i64) {
+    for n in 0..turns {
+        s.now_ms += METER_MS
+        if s.status.meeting is .Some(found) {
+            let m = found.clone()
+            m.near_level = 0.1 * (n % 9).to_f32()
+            m.far_level = 0.7 - 0.1 * (n % 7).to_f32()
+            s.status.meeting = .Some(m)
+        }
+        w.invalidate()
+        let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+    }
+}
+
+test "a slow click on Stop arrives while the levels redraw the page, on the list and on the meeting" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        for on_list in [true, false] {
+            let s = Flow.load()?
+            s.now_ms = 1_798_670_273_724
+            let id = begin_meeting("", s.now_ms, MEETING_RECORDED)?
+            s.status.meeting = .Some(MeetingStatus { id, started_ms: s.now_ms, stopping: false, near_level: 0.0, far_level: 0.0, mic_problem: "", sound_problem: "", sound_doubt: "", percent: .None })
+            s.open(.Notetaker)?
+            if !on_list { s.show_meeting(id) }
+            let w = ui.Scene.open<Msg>(4096, 1180.0, 780.0)
+            meter_moves(mut w, mut s, 3)
+            let stop = ui.key("window").child("frame").child("body").child("sheet").child("page").child("column").child("live").child("head").child("stop")
+            let .Some(r) = w.rect_of(stop) else { assert false; return }
+            let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+            press(mut w, mut s, .Move { x, y })
+            press(mut w, mut s, .Down { x, y })
+            meter_moves(mut w, mut s, 8)
+            press(mut w, mut s, .Up { x, y })
+            assert s.requests.len() == 1 && s.requests[0] is .StopMeeting
+        }
+    }
+}
+
+test "the top bar keeps clear of the system's window buttons and shares their middle" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let frame = ui.key("window").child("frame")
+        // As measured on macOS 27, with larger buttons, in full screen, and on Windows, which has its own bar.
+        let places: [(f32, f32); 4] = [(69.0, 16.0), (90.0, 20.0), (0.0, 16.0), (0.0, 0.0)]
+        for (end, middle) in places {
+            for open in [true, false] {
+                let s = Flow.load()?
+                s.place_buttons(tinydictate.platform.WindowButtons { end, middle })
+                s.sidebar = open
+                s.now_ms = 1_798_670_273_724
+                let id = begin_meeting("", s.now_ms, MEETING_RECORDED)?
+                s.status.meeting = .Some(MeetingStatus { id, started_ms: s.now_ms, stopping: false, near_level: 0.0, far_level: 0.0, mic_problem: "", sound_problem: "", sound_doubt: "", percent: .None })
+                let w = ui.Scene.open<Msg>(4096, 900.0, 600.0)
+                meter_moves(mut w, mut s, 1)
+                let .Some(sheet) = w.rect_of(frame.child("body").child("sheet")) else { assert false; return }
+                if middle == 0.0 { assert sheet.y == 44.0 }
+                for key in ["sidebar", "live", "dark"] {
+                    let .Some(r) = w.rect_of(frame.child("top").child(key)) else { assert false; return }
+                    assert r.x >= end + 8.0 && r.x + r.w <= 900.0 && r.y >= 0.0 && r.y + r.h <= sheet.y
+                    assert std.f32.abs(r.y + r.h / 2.0 - (if middle > 0.0 { middle } else { 22.0 })) < 0.6
+                }
+                let .Some(r) = w.rect_of(frame.child("top").child("sidebar")) else { assert false; return }
+                assert r.x == (if end > 0.0 { end + 10.0 } else { 12.0 })
+                press(mut w, mut s, .Down { x: r.x + 5.0, y: r.y + 5.0 })
+                press(mut w, mut s, .Up { x: r.x + 5.0, y: r.y + 5.0 })
+                assert s.sidebar != open && !s.bar_clicked
+                press(mut w, mut s, .Down { x: end + 60.0, y: 8.0 })
+                press(mut w, mut s, .Up { x: end + 60.0, y: 8.0 })
+                assert s.bar_clicked == (middle > 0.0)
+            }
+        }
+    }
+}
+
+test "a talk key this keyboard may lack is told on Home and in the Settings, and only then" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        for doubt in ["", "No such key."] {
+            for page in [Page.Home, .Settings] {
+                let s = Flow.load()?
+                s.status.talk_key = "Right Ctrl"
+                s.status.talk_key_doubt = doubt.clone()
+                s.open(page)?
+                let w = ui.Scene.open<Msg>(4096, 900.0, 600.0)
+                meter_moves(mut w, mut s, 1)
+                let column = ui.key("window").child("frame").child("body").child("sheet").child("page").child("column")
+                let hint = if page == .Home { column.child("greeting") } else { column.child("dictation").child("card") }
+                assert w.rect_of(column) is .Some(_)
+                assert (w.rect_of(hint.child("talk-doubt")) is .Some(_)) == (doubt != "")
+            }
+        }
+    }
+}
+
+test "Home and Settings start with the card while the permission is missing, and its button asks" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let column = ui.key("window").child("frame").child("body").child("sheet").child("page").child("column")
+        for page in [Page.Home, Page.Settings] {
+            let s = Flow.load()?
+            s.open(page)?
+            s.requests = []
+            let w = ui.Scene.open<Msg>(4096, 1180.0, 780.0)
+            let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+            assert w.rect_of(column.child("access")) is .None
+            s.status.access = .Missing
+            w.invalidate()
+            let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+            let button = column.child("access").child("do").child("allow")
+            // In view without scrolling.
+            assert w.rect_of(button) is .Some(r) && r.y > 0.0 && r.y + r.h < 780.0
+            press(mut w, mut s, .Activate { id: button })
+            assert s.requests.len() == 1 && s.requests[0] is .AskAccess
+            s.status.access = .Given
+            w.invalidate()
+            let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+            assert w.rect_of(column.child("access").child("ready")) is .Some(_) && w.rect_of(button) is .None
+        }
+    }
+}

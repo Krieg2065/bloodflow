@@ -1,0 +1,165 @@
+namespace tinydictate.win.input.probe
+
+fn type_check(text: str)
+    needs {
+        std.sys.Stdio, WindowSys, tinydictate.win.input.Kernel, tinydictate.win.input.HookSys,
+        tinydictate.win.input.FocusSys, tinydictate.platform.Typer,
+    }
+    fails { tinydictate.platform.PlatformError, Wrong } {
+    let sheet = Sheet.open(false)?
+    defer sheet.close()
+    sheet.guard()?
+    tinydictate.platform.Typer.text(text)?
+    let _ = pump(200)
+    expect(sheet, "typed", tinydictate.win.input.typeable(text))?
+    sheet.guard()?
+    tinydictate.platform.Typer.backspace(3)?
+    let _ = pump(200)
+    // An edit window's title is its text.
+    say("window title: ${tinydictate.platform.Typer.window_title()}")
+    say("after 3 backspaces: \"${sheet.content()}\"")
+}
+
+/// Key events as the user's keyboard would send them: without our marker.
+priv fn press(vk: u32, scan: u16, flags: u32) needs { tinydictate.win.input.HookSys } {
+    let k = tinydictate.win.input.KeyInput { extra: 0, ..tinydictate.win.input.key_input(vk, scan, flags) }
+    let _ = tinydictate.win.input.send_keys([k])
+}
+
+const EXTENDED: u32 = 1
+const UP: u32 = 2
+
+priv fn ctrl(down: bool) needs { tinydictate.win.input.HookSys } {
+    press(tinydictate.win.input.VK_RCONTROL, 0x1D, if down { EXTENDED } else { EXTENDED | UP })
+}
+
+const FIRST: str = "Hello wörld 😀 one\ntwo"
+const SECOND: str = " and thréé 🎉"
+
+fn held_check()
+    needs {
+        std.sys.Stdio, WindowSys, tinydictate.win.input.Kernel, tinydictate.win.input.HookSys,
+        tinydictate.win.input.FocusSys, tinydictate.platform.Typer, tinydictate.platform.Hotkey,
+    }
+    fails { tinydictate.platform.PlatformError, Wrong } {
+    let sheet = Sheet.open(false)?
+    defer sheet.close()
+    without_lifting(sheet)?
+    tinydictate.platform.Hotkey.start(.RightCtrl)?
+    defer tinydictate.platform.Hotkey.stop()
+    sheet.guard()?
+    defer ctrl(false)
+    ctrl(true)
+    let _ = pump(100)
+    expect_events("Right Ctrl goes down", ["Pressed"])?
+    let seen = stream(sheet)?
+    expect(sheet, "typed while Right Ctrl was held", tinydictate.win.input.typeable("$FIRST three"))?
+    say("characters that arrived with Ctrl down: ${seen.chars_with_ctrl} of ${seen.chars}")
+    if seen.chars_with_ctrl != 0 { fail Wrong { why: "Ctrl leaked into the typed text" } }
+    expect_events("while streaming", [])?
+    ctrl(false)
+    let _ = pump(100)
+    expect_events("Right Ctrl goes up", ["Released"])?
+    if tinydictate.win.input.held_modifiers().len() != 0 { fail Wrong { why: "a modifier is stuck down" } }
+    say("no modifier left down")
+}
+
+/// The same keys sent plainly, to show that the problem is real.
+priv fn without_lifting(sheet: Sheet)
+    needs { std.sys.Stdio, WindowSys, tinydictate.win.input.Kernel, tinydictate.win.input.HookSys, tinydictate.win.input.FocusSys }
+    fails { Wrong } {
+    sheet.guard()?
+    defer ctrl(false)
+    ctrl(true)
+    let _ = tinydictate.win.input.send_keys(tinydictate.win.input.text_keys("plain text"))
+    let seen = pump(200)
+    say("control run without lifting: ${seen.chars_with_ctrl} of ${seen.chars} characters arrived with Ctrl down")
+    sheet.guard()?
+    let _ = tinydictate.win.input.send_keys(tinydictate.win.input.backspace_keys(1))
+    let _ = pump(200)
+    say("  one plain Backspace left ${sheet.content().len()} of 10 characters")
+    ctrl(false)
+    let _ = pump(100)
+    // Empty the window for the real run.
+    sheet.guard()?
+    let _ = tinydictate.win.input.send_keys(tinydictate.win.input.backspace_keys(20))
+    let _ = pump(200)
+}
+
+/// Types, rewrites the end and types again, with keyboard auto-repeat in between.
+priv fn stream(sheet: Sheet) -> Seen
+    needs {
+        WindowSys, tinydictate.win.input.Kernel, tinydictate.win.input.HookSys,
+        tinydictate.win.input.FocusSys, tinydictate.platform.Typer,
+    }
+    fails { tinydictate.platform.PlatformError, Wrong } {
+    let total = Seen {}
+    for part in 0..3 {
+        for _ in 0..5 { ctrl(true) }
+        sheet.guard()?
+        if part == 0 { tinydictate.platform.Typer.text(FIRST)? }
+        if part == 1 { tinydictate.platform.Typer.text(SECOND)? }
+        if part == 2 {
+            // " and thréé 🎉" is 12 key presses to delete.
+            tinydictate.platform.Typer.backspace(12)?
+            ctrl(true)
+            tinydictate.platform.Typer.text(" three")?
+        }
+        let seen = pump(200)
+        total = Seen { chars: total.chars + seen.chars, chars_with_ctrl: total.chars_with_ctrl + seen.chars_with_ctrl }
+    }
+    total
+}
+
+fn lone_check()
+    needs {
+        std.sys.Stdio, WindowSys, tinydictate.win.input.Kernel, tinydictate.win.input.HookSys,
+        tinydictate.win.input.FocusSys, tinydictate.platform.Hotkey,
+    }
+    fails { tinydictate.platform.PlatformError, Wrong } {
+    let sheet = Sheet.open(false)?
+    defer sheet.close()
+    let caps = WindowSys.key_state(tinydictate.win.input.VK_CAPITAL.to_i32()) & 1
+    lone_key(sheet, .CapsLock, tinydictate.win.input.VK_CAPITAL, 0x3A)?
+    if WindowSys.key_state(tinydictate.win.input.VK_CAPITAL.to_i32()) & 1 != caps { fail Wrong { why: "CapsLock toggled" } }
+    say("CapsLock state unchanged")
+    lone_key(sheet, .LeftAlt, tinydictate.win.input.VK_LMENU, 0x38)?
+    if menu_open(sheet) { fail Wrong { why: "Alt opened the menu" } }
+    say("no menu opened")
+}
+
+priv fn lone_key(sheet: Sheet, key: tinydictate.platform.TalkKey, vk: u32, scan: u16)
+    needs {
+        std.sys.Stdio, WindowSys, tinydictate.win.input.Kernel, tinydictate.win.input.HookSys,
+        tinydictate.win.input.FocusSys, tinydictate.platform.Hotkey,
+    }
+    fails { tinydictate.platform.PlatformError, Wrong } {
+    tinydictate.platform.Hotkey.start(key)?
+    defer tinydictate.platform.Hotkey.stop()
+    sheet.guard()?
+    press(vk, scan, 0)
+    let _ = pump(300)
+    press(vk, scan, UP)
+    let _ = pump(200)
+    expect_events("lone key ${vk}", ["Pressed", "Released"])?
+}
+
+/// GUI_INMENUMODE, GUI_SYSTEMMENUMODE or GUI_POPUPMENUMODE.
+priv fn menu_open(sheet: Sheet) -> bool needs { tinydictate.win.input.FocusSys } {
+    let pid: u32 = 0
+    let thread = tinydictate.win.input.FocusSys.window_thread(sheet.hwnd, mut pid)
+    (tinydictate.win.input.gui_thread_info(thread)[0] >> 32) & 0x1C != 0
+}
+
+priv fn expect(sheet: Sheet, label: str, want: str) needs { std.sys.Stdio, tinydictate.win.input.FocusSys } fails { Wrong } {
+    let got = sheet.content()
+    say("$label: \"$got\"")
+    if got != want { fail Wrong { why: "expected \"$want\"" } }
+}
+
+priv fn expect_events(label: str, want: [str]) needs { std.sys.Stdio, tinydictate.platform.Hotkey } fails { Wrong } {
+    let got: Vec<str> = []
+    while tinydictate.platform.Hotkey.poll() is .Some(e) { got.push(event_name(e)) }
+    say("events, $label: [${std.text.join(got, ", ")}]")
+    if got.view_of() != want { fail Wrong { why: "expected [${std.text.join(want.to_vec(), ", ")}]" } }
+}

@@ -1,0 +1,20 @@
+namespace tinydictate.win.input
+
+test "hooks install, stop, restart and stop twice" {
+    provide { Kernel, HookSys, HookProcs, FocusSys, WinHotkey } {
+        for key in [tinydictate.platform.TalkKey.RightCtrl, tinydictate.platform.TalkKey.F9, tinydictate.platform.TalkKey.CtrlWin] {
+            tinydictate.platform.Hotkey.start(key)?
+            // Starting again replaces the running hook thread.
+            tinydictate.platform.Hotkey.start(key)?
+            tinydictate.platform.Hotkey.stop()
+            tinydictate.platform.Hotkey.stop()
+            assert tinydictate.platform.Hotkey.poll() is .None
+        }
+    }
+}
+
+test "the Mac pair is refused, not silently dead" {
+    provide { Kernel, HookSys, HookProcs, FocusSys, WinHotkey } {
+        assert (try tinydictate.platform.Hotkey.start(.CtrlOpt)).is_err()
+    }
+}

@@ -1,0 +1,116 @@
+/// A small program over the four Mac layers alone, for checking a build or a permission problem without
+/// the speech engine: `blood build tinydictate.mac.probe.main -o build/probe`.
+/// It prints talk-key events and sample counts, never text or titles. Quit from its menu.
+namespace tinydictate.mac.probe
+
+priv const QUIT: u32 = 1
+priv const TYPE_SAMPLE: u32 = 2
+priv const ASK: u32 = 3
+priv const LOGIN_ON: u32 = 4
+priv const LOGIN_OFF: u32 = 5
+priv const WAIT_MS: u32 = 15
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { tinydictate.mac.Live } {
+        if !tinydictate.platform.Shell.claim_single_instance() {
+            std.sys.Stdio.write_out("already running\n")?
+            return
+        }
+        say("resources in ${tinydictate.mac.resource_dir()}")
+        let problem = try { run()?; "" } catch { tinydictate.platform.PlatformError { what, code } => "$what ($code)" }
+        tinydictate.platform.Hotkey.stop()
+        tinydictate.platform.Shell.stop()
+        if !problem.is_empty() { std.sys.Stdio.write_out("$problem\n")? }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+priv fn menu() -> Vec<tinydictate.platform.MenuItem> {
+    [
+        tinydictate.platform.MenuItem { id: 0, label: "Layer probe" }
+        tinydictate.platform.MenuItem { id: TYPE_SAMPLE, label: "Type a Sample" }
+        tinydictate.platform.MenuItem { id: ASK, label: "Ask a Question" }
+        tinydictate.platform.MenuItem { id: 0, label: "Launch at Login" }
+        tinydictate.platform.MenuItem { id: LOGIN_ON, label: "On", depth: 1 }
+        tinydictate.platform.MenuItem { id: LOGIN_OFF, label: "Off", depth: 1 }
+        tinydictate.platform.MenuItem { id: 0, label: "", separator: true }
+        tinydictate.platform.MenuItem { id: QUIT, label: "Quit" }
+    ]
+}
+
+priv fn run() needs { std.sys.Stdio, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.Typer, tinydictate.platform.Shell } fails { tinydictate.platform.PlatformError } {
+    tinydictate.platform.Shell.start()?
+    say("${tinydictate.platform.Mic.devices()?.len()} microphones")
+    try { tinydictate.platform.Hotkey.start(.LeftAlt)? } catch { tinydictate.platform.PlatformError { what, .. } => say(what) }
+    let recording = false
+    let samples: Vec<f32> = []
+    while true {
+        match tinydictate.platform.Shell.poll(WAIT_MS) {
+            .Some(.Quit) | .Some(.Menu(QUIT)) => return
+            .Some(.MenuOpening) => tinydictate.platform.Shell.set_menu(menu())
+            .Some(.Menu(TYPE_SAMPLE)) => type_sample()
+            .Some(.Menu(ASK)) => ask()
+            .Some(.Menu(id)) => set_login(id == LOGIN_ON)
+            .Some(.Reopen) | .None => {}
+        }
+        if tinydictate.platform.Hotkey.poll() is .Some(event) { recording = on_key(event, recording) }
+        if recording {
+            try { let _ = tinydictate.platform.Mic.read(mut samples)? } catch { tinydictate.platform.PlatformError { what, .. } => say(what) }
+            tinydictate.platform.Shell.hud(.Recording, 0.6)
+        } else if samples.len() > 0 {
+            say("${samples.len()} samples")
+            samples = []
+        }
+    }
+}
+
+/// Whether a recording is running after `event`.
+priv fn on_key(event: tinydictate.platform.KeyEvent, recording: bool) -> bool needs { std.sys.Stdio, tinydictate.platform.Mic, tinydictate.platform.Shell } {
+    if event is .Pressed {
+        try {
+            tinydictate.platform.Mic.open("")?
+            tinydictate.platform.Shell.cue(.Start)
+            true
+        } catch {
+            tinydictate.platform.PlatformError { what, .. } => {
+                tinydictate.platform.Shell.notify("Tiny Dictate", what)
+                false
+            }
+        }
+    } else {
+        if recording {
+            tinydictate.platform.Mic.close()
+            tinydictate.platform.Shell.cue(if event is .Released { .Stop } else { .Cancel })
+            tinydictate.platform.Shell.hud(.Hidden, 0.0)
+            say(if event is .Released { "released" } else { "interrupted" })
+        }
+        false
+    }
+}
+
+priv fn type_sample() needs { std.sys.Stdio, tinydictate.platform.Typer } {
+    let at = tinydictate.platform.Typer.focus()
+    say("process ${at.process}, title ${tinydictate.platform.Typer.window_title().len()} bytes")
+    if tinydictate.platform.Typer.is_secure() {
+        say("secure field: not typing")
+        return
+    }
+    try {
+        tinydictate.platform.Typer.text("Hello, привет, 👋x")?
+        tinydictate.platform.Typer.backspace(1)?
+        tinydictate.platform.Typer.copy("Tiny Dictate probe")?
+    } catch {
+        tinydictate.platform.PlatformError { what, .. } => say(what)
+    }
+}
+
+priv fn ask() needs { std.sys.Stdio, tinydictate.platform.Shell } {
+    let answer = tinydictate.platform.Shell.prompt("Add a Term", "It is not saved.", "Caliper")
+    say(if answer is .Some(a) { "answer of ${a.len()} bytes" } else { "cancelled" })
+    say(if tinydictate.platform.Shell.confirm("Delete it?", "Nothing is deleted.") { "yes" } else { "no" })
+}
+
+priv fn set_login(on: bool) needs { std.sys.Stdio, tinydictate.platform.Shell } {
+    try { tinydictate.platform.Shell.set_launch_at_login(on)? } catch { tinydictate.platform.PlatformError { what, code } => say("$what ($code)") }
+}

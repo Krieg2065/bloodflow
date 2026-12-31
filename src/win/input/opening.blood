@@ -1,0 +1,68 @@
+/// Starts a microphone on a thread of its own, since drivers can take most of a second and the
+/// main thread must keep the tray and the recording indicator alive.
+namespace tinydictate.win.input
+
+@derive(Copy)
+pub struct Opening { priv port: u64, priv thread: u64 }
+
+/// Packets: a failure is one packet of `STAGE_*` and code; success is `PACKET_HANDLE` with the
+/// device handle, then the format with the buffer block.
+const PACKET_HANDLE: u32 = 0
+const SECOND_PACKET_MS: u32 = 1000
+
+shareable extern service OpeningProcs {
+    @c_symbol("td_mic_thread")
+    fn thread() -> std.ffi.CFn<fn(u64) -> u32>
+}
+
+pub fn Opening.begin(index: u32) -> Opening needs { Kernel, OpeningProcs } fails { tinydictate.platform.PlatformError } {
+    let port = Kernel.create_port(std.u64.MAX, 0, 0, 1)
+    if port == 0 { fail win_error("start the microphone thread") }
+    let id: u32 = 0
+    // A handle fits in 32 bits, so the port and the index share the one argument.
+    let thread = Kernel.create_thread(.None, 0, OpeningProcs.thread(), addr(port << 32 | index.to_u64()), 0, mut id)
+    if thread == 0 {
+        let e = win_error("start the microphone thread")
+        let _ = Kernel.close_handle(port)
+        fail e
+    }
+    Opening { port, thread }
+}
+
+/// `.None` while the driver is still busy after `wait_ms`. Any other outcome ends the thread.
+pub fn Opening.poll(o: Opening, wait_ms: u32) -> Option<Capture> needs { Kernel } fails { tinydictate.platform.PlatformError } {
+    let .Some((kind, value)) = o.packet(wait_ms) else { return .None }
+    let second: Option<(u32, u64)> = if kind == PACKET_HANDLE { o.packet(SECOND_PACKET_MS) } else { .None }
+    let _ = Kernel.wait(o.thread, SECOND_PACKET_MS)
+    let _ = Kernel.close_handle(o.thread)
+    let _ = Kernel.close_handle(o.port)
+    if second is .Some((format, block)) {
+        let c = Capture.of(value, block, format.to_u64())
+        c.listen()
+        return .Some(c)
+    }
+    fail tinydictate.platform.PlatformError { what: stage_text(kind), code: value.to_i64() }
+}
+
+priv fn Opening.packet(o: Opening, wait_ms: u32) -> Option<(u32, u64)> needs { Kernel } {
+    let kind: u32 = 0
+    let value: u64 = 0
+    let ov: u64 = 0
+    if Kernel.port_take(o.port, mut kind, mut value, mut ov, wait_ms) == 0 { return .None }
+    .Some((kind, value))
+}
+
+@c_fn("td_mic_thread")
+pub fn mic_thread(arg: u64) -> u32 {
+    provide { Kernel, WaveSys } {
+        let port = arg >> 32
+        try {
+            let c = Capture.start(arg.to_u32())?
+            let _ = Kernel.port_post(port, PACKET_HANDLE, c.handle, .None)
+            let _ = Kernel.port_post(port, c.format.to_u32(), c.block, .None)
+        } catch { StartError { stage, code } => {
+            let _ = Kernel.port_post(port, stage, code.to_u64(), .None)
+        } }
+        0
+    }
+}

@@ -1,0 +1,281 @@
+/// Meetings through the whole app: real engine, database in memory, a desktop in memory.
+namespace tinydictate.app
+
+/// One turn of the loop as in `run`, without a window.
+priv fn meet(mut a: App, mut r: tinydictate.core.Recognizer, mut flow: tinydictate.flow.Flow)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Dialogs, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Clip, tinydictate.platform.Chords, tinydictate.platform.Downloads }
+{
+    flow.now_ms = std.sys.Clock.wall().ns / 1_000_000
+    turn(mut a, mut r)
+    a.attend(mut r)
+    a.trade(mut flow)
+}
+
+priv fn meet_until(mut a: App, mut r: tinydictate.core.Recognizer, mut flow: tinydictate.flow.Flow, phase: Phase) -> bool
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Dialogs, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Clip, tinydictate.platform.Chords, tinydictate.platform.Downloads }
+{
+    for _ in 0..TURNS {
+        meet(mut a, mut r, mut flow)
+        if a.phase == phase { return true }
+    }
+    false
+}
+
+priv fn hear_both(near: [f32], far: [f32]) needs { Fake } {
+    let s = Fake.peek()
+    s.audio = near.to_vec()
+    s.sound = far.to_vec()
+    Fake.poke(s)
+}
+
+priv fn others_said(lines: [tinydictate.flow.Line], speaker: str) -> str {
+    let out = ""
+    for l in lines { if l.speaker == speaker { out.push(std.text.ascii_lower_str(l.text)); out.push(" ") } }
+    out
+}
+
+test "a meeting: the others are written down, dictation waits, and stopping closes everything" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        let flow = tinydictate.flow.Flow.load()?
+        assert meet_until(mut a, mut r, mut flow, Phase.Idle)
+        hear_both([], speech()?)
+        flow.requests.push(.StartMeeting { title: "Planning" })
+        for _ in 0..4u64 { meet(mut a, mut r, mut flow) }
+        assert a.phase == Phase.Meeting && Fake.peek().mic_open && Fake.peek().sound_open
+        assert flow.page == tinydictate.flow.Page.Notetaker && flow.status.meeting is .Some(_)
+        assert Fake.peek().hud == tinydictate.platform.HudState.Meeting
+        press(.Pressed)
+        press(.Released)
+        for _ in 0..4u64 { meet(mut a, mut r, mut flow) }
+        assert a.phase == Phase.Meeting && Fake.peek().notes[0] == "Dictation is paused" && Fake.peek().document.is_empty()
+        while Fake.peek().sound.len() > 0 { meet(mut a, mut r, mut flow) }
+        flow.requests.push(.StopMeeting)
+        assert meet_until(mut a, mut r, mut flow, Phase.Idle)
+        meet(mut a, mut r, mut flow)
+        let s = Fake.peek()
+        assert !s.mic_open && !s.sound_open && s.hud == tinydictate.platform.HudState.Hidden
+        assert flow.status.meeting is .None
+        let found = tinydictate.flow.list_meetings("", 0)?
+        assert found.len() == 1 && found[0].title == "Planning" && found[0].ended_ms > 0
+        assert others_said(tinydictate.flow.load_lines(found[0].id)?, tinydictate.flow.SPEAKER_OTHERS).contains("dictation engine")
+        // And dictation works again.
+        say(speech()?)
+        press(.Pressed)
+        press(.Released)
+        for _ in 0..3u64 { meet(mut a, mut r, mut flow) }
+        assert meet_until(mut a, mut r, mut flow, Phase.Idle)
+        assert std.text.ascii_lower_str(Fake.peek().document) == SAID
+    }
+}
+
+test "without the computer's sound the microphone alone is recorded, and the page says why" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        let flow = tinydictate.flow.Flow.load()?
+        assert meet_until(mut a, mut r, mut flow, Phase.Idle)
+        let s = Fake.peek()
+        s.sound_problem = "not allowed"
+        s.audio = speech()?
+        Fake.poke(s)
+        flow.requests.push(.StartMeeting { title: "" })
+        for _ in 0..4u64 { meet(mut a, mut r, mut flow) }
+        assert flow.status.meeting is .Some(m) && m.sound_problem == "not allowed" && m.mic_problem.is_empty()
+        while Fake.peek().audio.len() > 0 { meet(mut a, mut r, mut flow) }
+        // Quitting in the middle keeps the last words.
+        a.leave_meeting(mut r, mut flow)
+        let found = tinydictate.flow.list_meetings("dictation engine", 0)?
+        assert found.len() == 1 && found[0].ended_ms > 0
+        assert others_said(tinydictate.flow.load_lines(found[0].id)?, tinydictate.flow.SPEAKER_ME).contains("dictation engine")
+    }
+}
+
+test "a WAV file is transcribed, a transcript is read, and a broken file is refused" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        let flow = tinydictate.flow.Flow.load()?
+        assert meet_until(mut a, mut r, mut flow, Phase.Idle)
+        a.import_file("tests/audio/hello.wav", mut flow)
+        meet(mut a, mut r, mut flow)
+        assert a.phase == Phase.Meeting && !Fake.peek().mic_open
+        assert flow.status.meeting is .Some(m) && m.percent is .Some(_)
+        assert meet_until(mut a, mut r, mut flow, Phase.Idle)
+        meet(mut a, mut r, mut flow)
+        let found = tinydictate.flow.list_meetings("", 0)?
+        assert found.len() == 1 && found[0].source == tinydictate.flow.MEETING_IMPORTED && found[0].title == "hello"
+        assert others_said(tinydictate.flow.load_lines(found[0].id)?, "").contains("dictation engine")
+        let path = std.path.join(dir.path(), "talk.txt")
+        std.sys.Fs.write(path, std.bytes.of_str("Ana: Good morning\nBen: Hello"))?
+        a.import_file(path, mut flow)
+        assert flow.notetaker.open is .Some(o) && o.lines.len() == 2 && o.lines[0].text == "Ana: Good morning"
+        let bad = std.path.join(dir.path(), "bad.wav")
+        std.sys.Fs.write(bad, std.bytes.of_str("no sound here"))?
+        // With the window closed nobody would read the message.
+        a.window = true
+        a.import_file(bad, mut flow)
+        meet(mut a, mut r, mut flow)
+        assert a.phase == Phase.Idle && flow.toast.contains("not a WAV file")
+    }
+}
+
+test "a source that falls behind is filled up with silence" {
+    assert missing_samples(16_000, 1_000) == 0
+    assert missing_samples(16_000, 2_400) == 0
+    assert missing_samples(16_000, 4_000) == 2_500 * 16
+    assert missing_samples(0, 60_000) == 10_000 * 16
+}
+
+test "Stop frees the microphone and the sound at once, and last words that never come cannot hold the meeting" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        let flow = tinydictate.flow.Flow.load()?
+        assert meet_until(mut a, mut r, mut flow, Phase.Idle)
+        flow.requests.push(.StartMeeting { title: "Stuck" })
+        for _ in 0..4u64 { meet(mut a, mut r, mut flow) }
+        assert Fake.peek().mic_open && Fake.peek().sound_open
+        a.meeting_news.push(.Line { id: tinydictate.flow.list_meetings("", 0)?[0].id, line: tinydictate.core.HeardLine { voice: .Me, at_ms: 10, end_ms: 20, text: "Kept" } })
+        flow.requests.push(.StopMeeting)
+        a.trade(mut flow)
+        a.attend(mut r)
+        a.trade(mut flow)
+        assert !Fake.peek().mic_open && !Fake.peek().sound_open
+        assert flow.status.meeting is .Some(m) && m.stopping
+        // From here on the recogniser is not listened to, as if it hung.
+        a.attend(mut r)
+        assert a.phase == Phase.Meeting
+        a.long_after_stop()
+        a.attend(mut r)
+        a.trade(mut flow)
+        assert a.phase == Phase.Idle && flow.status.meeting is .None && r.generation() == 0
+        assert Fake.peek().hud == tinydictate.platform.HudState.Hidden
+        let found = tinydictate.flow.list_meetings("", 0)?
+        assert found.len() == 1 && found[0].ended_ms > 0 && tinydictate.flow.load_lines(found[0].id)?.len() == 1
+    }
+}
+
+test "asking for the window during a recording brings it to the front and shows the recording" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        let flow = tinydictate.flow.Flow.load()?
+        assert meet_until(mut a, mut r, mut flow, Phase.Idle)
+        flow.requests.push(.StartMeeting { title: "Hidden" })
+        for _ in 0..4u64 { meet(mut a, mut r, mut flow) }
+        let .Some(m) = a.meeting else { assert false; return }
+        let id = m.id
+        for from_menu in [false, true] {
+            flow.page = tinydictate.flow.Page.Home
+            let before = Fake.peek().raised
+            let s = Fake.peek()
+            s.shell.push(if from_menu { .Menu { id: OPEN } } else { .Reopen })
+            Fake.poke(s)
+            meet(mut a, mut r, mut flow)
+            assert a.window && Fake.peek().raised == before + 1 && flow.shows_meeting(id)
+        }
+        flow.requests.push(.StopMeeting)
+        assert meet_until(mut a, mut r, mut flow, Phase.Idle)
+        // Without a recording the user stays on their page.
+        flow.page = tinydictate.flow.Page.Home
+        let s = Fake.peek()
+        s.shell.push(.Reopen)
+        Fake.poke(s)
+        meet(mut a, mut r, mut flow)
+        assert flow.page == tinydictate.flow.Page.Home
+    }
+}
+
+test "a microphone or sound that is refused or silent is told within seconds, with the way to the settings" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        let flow = tinydictate.flow.Flow.load()?
+        assert meet_until(mut a, mut r, mut flow, Phase.Idle)
+        // Refused by the system: told at once.
+        let s = Fake.peek()
+        s.mic_broken = true
+        s.sound_refused = true
+        Fake.poke(s)
+        flow.requests.push(.StartMeeting { title: "" })
+        for _ in 0..3u64 { meet(mut a, mut r, mut flow) }
+        assert flow.status.meeting is .Some(m) && m.mic_problem.contains("privacy") && m.mic_settings && m.sound_settings && m.sound_doubt == REFUSED
+        flow.requests.push(.StopMeeting)
+        assert meet_until(mut a, mut r, mut flow, Phase.Idle)
+        // Open, but only zeros: told after four seconds of them, and taken back when something is heard.
+        s = Fake.peek()
+        s.mic_broken = false
+        s.sound_refused = false
+        s.audio = tinydictate.asr.silence(64_000 - 1_600)
+        Fake.poke(s)
+        flow.requests.push(.StartMeeting { title: "" })
+        for _ in 0..3u64 { meet(mut a, mut r, mut flow) }
+        while Fake.peek().audio.len() > 0 { meet(mut a, mut r, mut flow) }
+        meet(mut a, mut r, mut flow)
+        assert flow.status.meeting is .Some(m) && m.mic_doubt.is_empty() && !m.mic_settings
+        hear_both(tinydictate.asr.silence(1_600), [])
+        for _ in 0..2u64 { meet(mut a, mut r, mut flow) }
+        assert flow.status.meeting is .Some(m) && m.mic_doubt == SILENT_MIC && m.mic_settings && m.mic_problem.is_empty()
+        hear_both([0.001], [])
+        for _ in 0..2u64 { meet(mut a, mut r, mut flow) }
+        assert flow.status.meeting is .Some(m) && m.mic_doubt.is_empty() && !m.mic_settings
+        flow.requests.push(.StopMeeting)
+        assert meet_until(mut a, mut r, mut flow, Phase.Idle)
+        let logged = std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(dir.path(), "BloodFlow.log"))?.view_of())
+        assert logged.contains("meeting recorded audioMs=") && logged.contains(" lines=0")
+    }
+}
+
+test "sound without words is told after a while, naming the languages" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        a.settings.languages = ["en", "uk"]
+        a.settings.detect = true
+        let flow = tinydictate.flow.Flow.load()?
+        assert meet_until(mut a, mut r, mut flow, Phase.Idle)
+        // A loud hum is no language at all.
+        let hum: Vec<f32> = []
+        for i in 0..21 * 16_000 { hum.push(if i / 80 % 2 == 0 { 0.1 } else { -0.1 }) }
+        hear_both(hum, [])
+        flow.requests.push(.StartMeeting { title: "" })
+        for _ in 0..3u64 { meet(mut a, mut r, mut flow) }
+        assert flow.status.meeting is .Some(m) && m.words_doubt.is_empty()
+        while Fake.peek().audio.len() > 0 { meet(mut a, mut r, mut flow) }
+        meet(mut a, mut r, mut flow)
+        assert flow.status.meeting is .Some(m) && m.words_doubt.contains("English and Ukrainian")
+        a.heard_in_meeting([tinydictate.core.HeardLine { voice: .Me, at_ms: 0, end_ms: 10, text: "Words" }])
+        meet(mut a, mut r, mut flow)
+        assert flow.status.meeting is .Some(m) && m.words_doubt.is_empty()
+    }
+}
+
+/// As if the last sign of life after Stop was longer ago than the app waits.
+priv fn App.long_after_stop(mut a: App) {
+    let .Some(m) = std.mem.replace(mut a.meeting, .None) else { return }
+    m.alive_ns -= LAST_WORDS_NS + 1
+    a.meeting = .Some(move m)
+}

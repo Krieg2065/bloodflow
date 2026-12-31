@@ -1,0 +1,190 @@
+/// Text of many lines, edited in the window. `ui` draws such an editor but does not feed it keys on the
+/// desktop, so this is our own: the text and its edits here, wrapping and drawing in `text_area_view.blood`.
+/// Offsets are UTF-8 bytes on character boundaries.
+namespace tinydictate.flow
+
+pub struct Area {
+    text: str = ""
+    /// The selection runs from `anchor` to `caret`; both are the same when nothing is selected.
+    anchor: u64 = 0
+    caret: u64 = 0
+    /// What an input method is composing at the caret; not in `text` yet.
+    composing: str = ""
+    focused: bool = false
+    /// How far the text has moved up, in points.
+    scroll: f32 = 0.0
+    /// Keep the caret in sight. Off while the user scrolls by hand.
+    follow: bool = false
+    priv dragging: bool = false
+    priv typing: bool = false
+    priv undo: Vec<Snap> = []
+    priv redo: Vec<Snap> = []
+}
+
+/// The text before or after an edit.
+pub struct Snap { text: str, anchor: u64, caret: u64 }
+
+pub enum AreaEvent {
+    /// Everything but moves up, down and to the ends of a line, which need the wrapped lines.
+    Key(ui.EditKey)
+    Type(str)
+    Place { at: u64, extend: bool }
+    Select { from: u64, to: u64 }
+    Press { at: u64, extend: bool }
+    Let
+    Compose(str)
+    Scroll
+    Focus(bool)
+}
+
+/// An event, and where the text was scrolled to on the screen when it came.
+pub struct AreaInput { event: AreaEvent, scroll: f32 }
+
+/// What the owner still has to do.
+@derive(Eq, Show)
+pub enum AreaReply { Nothing, Changed, Copy(str), Cut(str), Paste }
+
+const UNDO_STEPS: u64 = 200
+/// All undo steps together, so that a long note does not fill the memory.
+const UNDO_BYTES: u64 = 2_000_000
+
+pub fn Area.of(text: str) -> Area { Area { text: text.clone(), anchor: text.len(), caret: text.len() } }
+
+pub fn Area.start(a: Area) -> u64 { std.num.min(a.anchor, a.caret) }
+pub fn Area.end(a: Area) -> u64 { std.num.max(a.anchor, a.caret) }
+pub fn Area.selected(a: Area) -> str { a.text[a.start()..a.end()].clone() }
+pub fn Area.is_dragging(a: Area) -> bool { a.dragging }
+
+pub fn Area.on(mut a: Area, input: AreaInput) -> AreaReply {
+    a.scroll = input.scroll
+    if !(input.event is .Scroll | .Focus(_)) { a.follow = true }
+    match input.event {
+        .Key(key) => return a.key(key),
+        .Type(text) => {
+            a.composing = ""
+            return a.insert(text, true)
+        }
+        .Place { at, extend } => a.place(at, extend),
+        .Press { at, extend } => {
+            a.place(at, extend)
+            a.dragging = true
+        }
+        .Select { from, to } => {
+            a.place(from, false)
+            a.place(to, true)
+        }
+        .Let => { a.dragging = false }
+        .Compose(text) => { a.composing = text.clone() }
+        .Scroll => { a.follow = false }
+        .Focus(on) => {
+            a.focused = on
+            a.dragging = false
+            a.typing = false
+            if !on { a.composing = "" }
+        }
+    }
+    .Nothing
+}
+
+priv fn Area.place(mut a: Area, at: u64, extend: bool) {
+    a.caret = ui.edit_snap(a.text, 0, a.text.len(), at)
+    if !extend { a.anchor = a.caret }
+    a.typing = false
+}
+
+priv fn Area.key(mut a: Area, key: ui.EditKey) -> AreaReply {
+    match key {
+        .Pass => .Nothing,
+        .SelectAll => {
+            a.place(0, false)
+            a.place(a.text.len(), true)
+            .Nothing
+        }
+        .Copy => if a.anchor == a.caret { .Nothing } else { .Copy(a.selected()) },
+        .Cut => {
+            if a.anchor == a.caret { return .Nothing }
+            let cut = a.selected()
+            let _ = a.insert("", false)
+            .Cut(cut)
+        }
+        .Paste => .Paste,
+        .Undo => a.step_back(true),
+        .Redo => a.step_back(false),
+        .Move { unit, right, extend } => {
+            let leaving = !extend && unit is .Grapheme && a.anchor != a.caret
+            let to = if leaving { if right { a.end() } else { a.start() } } else { a.target(unit, right) }
+            a.place(to, extend)
+            .Nothing
+        }
+        .Delete { unit, right } => {
+            if a.anchor == a.caret { a.anchor = a.target(unit, right) }
+            if a.anchor == a.caret { .Nothing } else { a.insert("", unit is .Grapheme) }
+        }
+    }
+}
+
+/// One step from the caret. `Line` ends at the line break.
+priv fn Area.target(a: Area, unit: ui.CaretUnit, right: bool) -> u64 {
+    if !(unit is .Line) { return ui.edit_step(a.text, 0, a.text.len(), a.caret, right, unit) }
+    let (from, to) = paragraph_at(a.text, a.caret)
+    if right { to } else { from }
+}
+
+/// The paragraph around `at`, without its line break.
+pub fn paragraph_at(text: str, at: u64) -> (u64, u64) {
+    let from = at
+    while from > 0 && text.byte(from - 1) != '\n' { from -= 1 }
+    let to = at
+    while to < text.len() && text.byte(to) != '\n' { to += 1 }
+    (from, to)
+}
+
+/// Puts `text` in place of the selection. Typing without a pause for other edits is one undo step a word.
+pub fn Area.insert(mut a: Area, text: str, typed: bool) -> AreaReply {
+    let clean = text.replace("\r\n", "\n").replace("\r", "\n").replace("\0", "")
+    if clean.is_empty() && a.anchor == a.caret { return .Nothing }
+    let joins = typed && a.typing && !(clean == " " || clean == "\n")
+    if !joins { a.remember() }
+    a.redo = []
+    let from = a.start()
+    let next = a.text[..from].clone()
+    next.push(clean)
+    next.push(a.text[a.end()..])
+    a.text = move next
+    a.caret = from + clean.len()
+    a.anchor = a.caret
+    a.typing = typed
+    .Changed
+}
+
+priv fn Area.snap(a: Area) -> Snap { Snap { text: a.text.clone(), anchor: a.anchor, caret: a.caret } }
+
+priv fn Snap.duplicate(s: Snap) -> Snap { Snap { text: s.text.clone(), anchor: s.anchor, caret: s.caret } }
+
+priv fn Area.remember(mut a: Area) {
+    a.undo.push(a.snap())
+    // The newest steps stay, as many as the two limits allow.
+    let bytes: u64 = 0
+    let first = a.undo.len()
+    while first > 0 && a.undo.len() - first < UNDO_STEPS {
+        bytes += a.undo[first - 1].text.len()
+        if bytes > UNDO_BYTES && first < a.undo.len() { break }
+        first -= 1
+    }
+    if first > 0 {
+        let kept: Vec<Snap> = [a.undo[i].duplicate() for i in first..a.undo.len()]
+        a.undo = kept
+    }
+}
+
+priv fn Area.step_back(mut a: Area, back: bool) -> AreaReply {
+    let now = a.snap()
+    let found = if back { (try a.undo.pop()).ok() } else { (try a.redo.pop()).ok() }
+    let .Some(s) = move found else { return .Nothing }
+    if back { a.redo.push(move now) } else { a.undo.push(move now) }
+    a.text = s.text.clone()
+    a.anchor = s.anchor
+    a.caret = s.caret
+    a.typing = false
+    .Changed
+}

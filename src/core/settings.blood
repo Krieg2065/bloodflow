@@ -1,0 +1,167 @@
+/// The user's choices, kept in `settings.json`.
+namespace tinydictate.core
+
+const SETTINGS_FILE: str = "settings.json"
+/// Files from before this field existed have none; see `stored_talk_key`.
+const SETTINGS_VERSION: u32 = 2
+
+pub struct Settings {
+    talk_key: tinydictate.platform.TalkKey = default_talk_key()
+    /// A `MicDevice.id`; `""` is the system default.
+    microphone: str = ""
+    /// The one in use; while `detect` is on, the one heard last.
+    language: str = "en"
+    /// Those the user speaks, `language` among them. Empty in a file from before there was a choice.
+    languages: Vec<str> = []
+    /// Find out by listening which of `languages` is spoken.
+    detect: bool = false
+    stream_while_speaking: bool = true
+    sounds: bool = true
+    launch_at_login: bool = false
+    setup_done: bool = false
+    /// The system's own request for Accessibility was shown. It is never shown a second time.
+    access_asked: bool = false
+    /// The window has opened by itself once to explain that request.
+    access_shown: bool = false
+    /// Look for new versions, and install them.
+    check_updates: bool = true
+}
+
+pub struct LoadedSettings { settings: Settings, status: LoadStatus }
+
+/// Never fails: a missing or damaged file, or a damaged field in a good one, means defaults.
+pub fn Settings.load(dir: str) -> LoadedSettings needs { std.sys.Fs } {
+    let stored = read_object(dir, SETTINGS_FILE)
+    LoadedSettings { settings: settings_from(stored.value), status: stored.status }
+}
+
+pub fn Settings.save(s: Settings, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = SettingsFile {
+        version: SETTINGS_VERSION,
+        talk_key: talk_key_name(s.talk_key),
+        microphone: s.microphone.clone(),
+        language: s.language.clone(),
+        languages: s.languages.clone(),
+        detect: s.detect,
+        stream_while_speaking: s.stream_while_speaking,
+        sounds: s.sounds,
+        launch_at_login: s.launch_at_login,
+        setup_done: s.setup_done,
+        access_asked: s.access_asked,
+        access_shown: s.access_shown,
+        check_updates: s.check_updates,
+    }
+    write_json(dir, SETTINGS_FILE, std.json.encode(file))?
+}
+
+/// The wanted language if the model has it, else English, else the model's first.
+pub fn pick_language(wanted: str, available: [str]) -> str {
+    for code in available { if code == wanted { return wanted.clone() } }
+    for code in available { if code == "en" { return "en" } }
+    if available.len() > 0 { available[0].clone() } else { "" }
+}
+
+pub fn default_talk_key() -> tinydictate.platform.TalkKey {
+    let os = std.os.target()
+    if os is .Windows { .CtrlWin } else if os is .MacOs { .CtrlOpt } else { .RightCtrl }
+}
+
+/// Why the key may not be there to be held; "" when it is on every usual keyboard.
+pub fn talk_key_doubt(key: tinydictate.platform.TalkKey) -> str {
+    if key == .RightCtrl && std.os.target() is .MacOs { "MacBooks and small Apple keyboards have no right Ctrl key. If yours has none, choose another, such as Ctrl + Option." } else { "" }
+}
+
+/// Whether this system can listen for the key.
+pub fn talk_key_works(key: tinydictate.platform.TalkKey) -> bool {
+    match key {
+        .CtrlWin => std.os.target() is .Windows,
+        .CtrlOpt => std.os.target() is .MacOs,
+        _ => true,
+    }
+}
+
+pub fn talk_key_name(key: tinydictate.platform.TalkKey) -> str {
+    match key {
+        .RightCtrl => "right_ctrl",
+        .RightAlt => "right_alt",
+        .LeftAlt => "left_alt",
+        .F9 => "f9",
+        .CapsLock => "caps_lock",
+        .CtrlWin => "ctrl_win",
+        .CtrlOpt => "ctrl_opt",
+    }
+}
+
+pub fn talk_key_from_name(name: str) -> Option<tinydictate.platform.TalkKey> {
+    match name {
+        "right_ctrl" => .Some(.RightCtrl),
+        "right_alt" => .Some(.RightAlt),
+        "left_alt" => .Some(.LeftAlt),
+        "f9" => .Some(.F9),
+        "caps_lock" => .Some(.CapsLock),
+        "ctrl_win" => .Some(.CtrlWin),
+        "ctrl_opt" => .Some(.CtrlOpt),
+        _ => .None,
+    }
+}
+
+@derive(std.Json)
+priv struct SettingsFile {
+    version: u32
+    talk_key: str
+    microphone: str
+    language: str
+    languages: Vec<str>
+    detect: bool
+    stream_while_speaking: bool
+    sounds: bool
+    launch_at_login: bool
+    setup_done: bool
+    access_asked: bool
+    access_shown: bool
+    check_updates: bool
+}
+
+/// Field by field, so one bad value doesn't cost the others.
+priv fn settings_from(v: std.json.Value) -> Settings {
+    let d = Settings {}
+    Settings {
+        talk_key: stored_talk_key(v),
+        microphone: text_or(v, "microphone", d.microphone),
+        language: text_or(v, "language", d.language),
+        languages: texts_of(v, "languages"),
+        detect: bool_or(v, "detect", d.detect),
+        stream_while_speaking: bool_or(v, "stream_while_speaking", d.stream_while_speaking),
+        sounds: bool_or(v, "sounds", d.sounds),
+        launch_at_login: bool_or(v, "launch_at_login", d.launch_at_login),
+        setup_done: bool_or(v, "setup_done", d.setup_done),
+        // Versions before this field asked at every start.
+        access_asked: bool_or(v, "access_asked", bool_or(v, "setup_done", false)),
+        access_shown: bool_or(v, "access_shown", d.access_shown),
+        check_updates: bool_or(v, "check_updates", d.check_updates),
+    }
+}
+
+/// Right Ctrl was the default before files had a version, and was written without being chosen. So
+/// there it means "the default". The next save adds the version, and from then on it means itself.
+priv fn stored_talk_key(v: std.json.Value) -> tinydictate.platform.TalkKey {
+    let key = talk_key_from_name(text_field(v, "talk_key")) ?? default_talk_key()
+    let untouched = key == .RightCtrl && v.get_view("version") is .None
+    if untouched || !talk_key_works(key) { default_talk_key() } else { key }
+}
+
+priv fn text_or(v: std.json.Value, key: str, fallback: str) -> str {
+    let found = text_field(v, key)
+    if found.is_empty() { fallback.clone() } else { found }
+}
+
+priv fn texts_of(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = v.get_view(key) else { return out }
+    for i in 0..list.len() { if list.at_view(i) is .Some(item) && item.as_str() is .Some(text) { out.push(text) } }
+    out
+}
+
+priv fn bool_or(v: std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(field) { field.as_bool() ?? fallback } else { fallback }
+}

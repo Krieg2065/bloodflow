@@ -1,0 +1,46 @@
+/// The permission to listen for the talk key and to type into other programs; on the Mac, Accessibility.
+/// Nothing asks for it by itself. The window explains it, and the user presses the button there.
+namespace tinydictate.app
+
+/// After the start: greets a new user, or opens the window once to explain the missing permission.
+/// `back` when the app has started itself again and its window was open before.
+pub fn App.welcome(mut a: App, back: bool) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Shell } {
+    let missing = tinydictate.platform.Hotkey.access() != .Fine
+    a.access = if missing { .Missing } else if back { .Given } else { .Fine }
+    if back || (missing && !a.settings.access_shown) { a.open_window() }
+    if !missing && !a.settings.setup_done {
+        tinydictate.platform.Shell.notify("Hold ${talk_key_label(a.settings.talk_key)} to dictate", HELP)
+    }
+    if a.settings.setup_done && (a.settings.access_shown || !missing) { return }
+    a.settings.setup_done = true
+    if missing { a.settings.access_shown = true }
+    a.save_settings()
+}
+
+/// Every turn: notices when the user has given the permission, or taken it away.
+pub fn App.watch_access(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey } {
+    match tinydictate.platform.Hotkey.access() {
+        .Fine => if a.access == .Missing {
+            a.access = .Given
+            a.log(.TalkKeyReady)
+        }
+        .Missing => a.access = .Missing
+        .Restart => {
+            a.access = .Missing
+            // Never under a dictation or a meeting.
+            if a.quit || a.busy() || a.phase == Phase.Meeting || a.meeting is .Some(_) { return }
+            if tinydictate.platform.Hotkey.reopen(a.window) { a.quit = true }
+        }
+    }
+}
+
+/// The button in the window. The system's own request comes with the first press only; it also puts BloodFlow on
+/// the list there. After that the button just opens the list.
+pub fn App.ask_access(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Shell } {
+    let first = !a.settings.access_asked
+    if first {
+        a.settings.access_asked = true
+        a.save_settings()
+    }
+    tinydictate.platform.Hotkey.ask_access(first)
+}

@@ -1,0 +1,276 @@
+namespace tinydictate.win.input
+
+const LC: u32 = 1
+const RC: u32 = 2
+const LW: u32 = 4
+const RW: u32 = 8
+
+/// A keyboard with fingers on it: tracks what Windows believes is down, as the hook's answers
+/// shape it, so that a test can see a stuck key.
+struct Rig {
+    state: HookState = HookState { key: .CtrlWin }
+    logical: u32 = 0
+    log: str = ""
+    now: u32 = 1000
+}
+
+priv fn Rig.feed(mut r: Rig, input: HookInput) -> Step {
+    assert unpack(pack(r.state)) == r.state
+    let s = step(r.state, input)
+    r.state = s.next
+    if s.event is .Some(e) {
+        r.log.push(match e { .Pressed => "P", .Released => "R", .Interrupted => "I", .UserInput => "U" })
+    }
+    s
+}
+
+priv fn Rig.member(mut r: Rig, bit: u32, down: bool, chorded: bool) -> bool {
+    let s = r.feed(.Member { bit, down, logical: r.logical, chorded, now: r.now })
+    if !s.swallow { r.logical = if down { r.logical | bit } else { r.logical & ~bit } }
+    s.swallow
+}
+
+priv fn Rig.down(mut r: Rig, bit: u32) -> bool { r.member(bit, true, false) }
+priv fn Rig.up(mut r: Rig, bit: u32) -> bool { r.member(bit, false, false) }
+
+/// An ordinary key. Says whether it was replayed with the hidden modifiers.
+priv fn Rig.other(mut r: Rig) -> bool {
+    let s = r.feed(.Key { class: .Other, down: true, chorded: false, now: r.now })
+    assert s.swallow == (s.replay != 0)
+    r.logical = r.logical | s.replay
+    s.replay != 0
+}
+
+/// What `Typer` does before text: lifts every modifier that Windows believes is down.
+priv fn Rig.typed(mut r: Rig) {
+    if r.logical == 0 { return }
+    r.logical = 0
+    let _ = r.feed(.TalkLifted)
+}
+
+priv fn Rig.tick(mut r: Rig, away: bool) {
+    r.now += 100
+    let _ = r.feed(.Tick { talk_down: false, away, now: r.now, logical: r.logical })
+}
+
+priv fn Rig.is_clean(r: Rig) -> bool { r.logical == 0 && r.state.phase == .Idle && !r.state.lifted }
+
+test "either Ctrl with either Win, in either order and released in either order" {
+    for ctrl in [LC, RC] { for win in [LW, RW] {
+        for first in [ctrl, win] { for gone in [ctrl, win] {
+            let r = Rig {}
+            assert !r.down(first) && r.log == ""
+            assert !r.down((ctrl | win) & ~first) && r.log == "P"
+            assert !r.up(gone) && r.log == "PR"
+            assert !r.up((ctrl | win) & ~gone) && r.log == "PR"
+            assert r.is_clean()
+        } }
+    } }
+}
+
+test "one of the two keys alone is none of our business" {
+    let r = Rig {}
+    for bit in [LC, LW] {
+        assert !r.down(bit) && !r.down(bit) && !r.up(bit)
+    }
+    // Two keys of the same kind are not the pair either.
+    assert !r.down(LC) && !r.down(RC) && !r.up(LC) && !r.up(RC)
+    assert r.log == "" && r.is_clean()
+}
+
+test "typing during the hold: repeats and releases stay hidden, nothing sticks" {
+    for gone in [LC, LW] {
+        let r = Rig {}
+        r.down(LC)
+        r.down(LW)
+        for _ in 0..3 {
+            r.typed()
+            assert r.down(LW) && r.down(LC) && r.logical == 0
+        }
+        assert r.up(gone) && r.log == "PR"
+        // The last words are typed while one key is still down.
+        let rest = (LC | LW) & ~gone
+        assert r.down(rest) && r.logical == 0
+        assert r.up(rest)
+        assert r.log == "PR" && r.is_clean()
+    }
+}
+
+test "a shortcut before anything was typed passes untouched" {
+    let r = Rig {}
+    r.down(LC)
+    r.down(LW)
+    assert !r.other() && r.log == "PI" && r.logical == LC | LW
+    // Ctrl+Win+Right, Right.
+    assert !r.other() && r.log == "PI"
+    assert !r.up(LW) && !r.up(LC) && r.is_clean()
+}
+
+test "a shortcut after typing is replayed with the hidden keys" {
+    let r = Rig {}
+    r.down(RC)
+    r.down(LW)
+    r.typed()
+    assert r.other() && r.log == "PI" && r.logical == RC | LW
+    // Only once: from here Windows sees the truth again.
+    assert !r.other()
+    assert !r.up(RC) && !r.up(LW)
+    assert r.log == "PI" && r.is_clean()
+}
+
+test "Ctrl still held after a hold works for the next shortcut" {
+    let r = Rig {}
+    r.down(LC)
+    r.down(LW)
+    r.typed()
+    r.up(LW)
+    assert r.other() && r.logical == LC && r.log == "PRU"
+    assert !r.up(LC) && r.is_clean()
+}
+
+test "pressing Win again with Ctrl still held starts the next hold" {
+    let r = Rig {}
+    r.down(LC)
+    r.down(LW)
+    r.typed()
+    r.up(LW)
+    // Hidden, or Windows would see Win alone and open the Start menu.
+    assert r.down(LW) && r.log == "PRP"
+    assert r.up(LW) && r.up(LC)
+    assert r.log == "PRPR" && r.is_clean()
+}
+
+test "another modifier or button down first makes it a shortcut" {
+    let r = Rig {}
+    r.member(LC, true, true)
+    r.member(LW, true, true)
+    assert r.log == "" && r.state.phase == .Chord
+    r.other()
+    r.up(LW)
+    r.up(LC)
+    assert r.log == "U" && r.is_clean()
+}
+
+test "Shift during the hold cancels and is replayed too" {
+    let r = Rig {}
+    r.down(LC)
+    r.down(LW)
+    r.typed()
+    let s = r.feed(.Key { class: .Modifier, down: true, chorded: false, now: 0 })
+    assert s.swallow && s.replay == LC | LW && r.log == "PI"
+}
+
+test "a click cancels, and later releases leave nothing down" {
+    let r = Rig {}
+    r.down(LC)
+    r.down(LW)
+    r.typed()
+    let s = r.feed(.Click)
+    assert !s.swallow && s.replay == 0 && r.log == "PI"
+    assert r.up(LC) && r.up(LW) && r.is_clean()
+}
+
+test "the second Ctrl keeps the hold alive" {
+    let r = Rig {}
+    r.down(LC)
+    r.down(LW)
+    r.typed()
+    assert r.down(RC) && r.logical == 0
+    r.up(LC)
+    assert r.log == "P"
+    r.up(RC)
+    assert r.log == "PR"
+    r.up(LW)
+    assert r.is_clean()
+}
+
+test "lock, UAC and sleep cancel, typed or not" {
+    for typed in [false, true] {
+        let r = Rig {}
+        r.down(LC)
+        r.down(LW)
+        if typed { r.typed() }
+        r.tick(false)
+        assert r.log == "P"
+        r.tick(true)
+        assert r.log == "PI" && r.state.phase == .Idle
+        // Releases that do arrive later still reach Windows if it thinks the key is down.
+        r.up(LC)
+        r.up(LW)
+        assert r.is_clean()
+    }
+}
+
+test "a release we never saw ends the hold" {
+    let r = Rig {}
+    r.down(LC)
+    r.down(LW)
+    r.logical = LC
+    r.tick(false)
+    assert r.log == "P"
+    r.tick(false)
+    assert r.log == "PR"
+}
+
+test "hidden keys that come back mean Windows dropped the hook" {
+    let r = Rig {}
+    r.down(LC)
+    r.down(LW)
+    r.typed()
+    for _ in 0..5 { r.tick(false) }
+    assert r.log == "P"
+    r.logical = LW
+    r.tick(false)
+    r.tick(false)
+    assert r.log == "PI" && r.state.phase == .Idle
+}
+
+test "a cancelled hold whose releases were missed resets by itself" {
+    let r = Rig {}
+    r.down(LC)
+    r.down(LW)
+    r.other()
+    r.logical = 0
+    r.tick(false)
+    r.tick(false)
+    assert r.is_clean()
+    r.down(LW)
+    r.down(LC)
+    assert r.log == "PIP"
+}
+
+test "random play never sticks a key and always pairs its events" (seed: u64) {
+    let x = seed * 7919 + 17
+    let r = Rig {}
+    let fingers: u32 = 0
+    for _ in 0..4000 {
+        x = (x * 1_103_515_245 + 12_345) % 2_147_483_648
+        let bit = 1u32 << ((x >> 8) % 4).to_u32()
+        match (x >> 16) % 6 {
+            0 | 1 => { r.down(bit); fingers = fingers | bit }
+            2 | 3 => if fingers & bit != 0 { r.up(bit); fingers = fingers & ~bit }
+            4 => r.typed(),
+            _ => { let _ = r.other() }
+        }
+        // Windows may know less than the fingers do, but never more.
+        assert r.logical & ~fingers == 0
+        if fingers == 0 { assert r.is_clean() }
+    }
+    assert !r.log.contains("PP") && !r.log.contains("RR") && !r.log.contains("IR") && !r.log.contains("UR")
+}
+
+test "the pair is told from AltGr's fake Ctrl and other keys" {
+    assert classify(.CtrlWin, VK_LCONTROL, 0x1D) == .Talk
+    assert classify(.CtrlWin, VK_RWIN, 0x5C) == .Talk
+    assert classify(.CtrlWin, VK_LCONTROL, 0x21D) == .FakeCtrl
+    assert classify(.CtrlWin, VK_LMENU, 0x38) == .Modifier
+    assert classify(.CtrlWin, 0x44, 0x20) == .Other
+    assert [combo_bit(vk) for vk in [VK_LCONTROL, VK_RCONTROL, VK_LWIN, VK_RWIN, VK_LSHIFT]] == [LC, RC, LW, RW, 0]
+}
+
+test "a replay presses the modifiers, then the key, all marked" {
+    let keys = replay_keys(RC | LW, 0x27, 0x4D, true)
+    assert [k.vk for k in keys] == [0xA3, 0x5B, 0x27]
+    assert [k.flags for k in keys] == [1, 1, 1] && keys[2].scan == 0x4D
+    for k in keys { assert k.extra == MARKER }
+}

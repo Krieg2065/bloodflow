@@ -1,0 +1,44 @@
+/// The MCP server's tools, called as the protocol calls them.
+namespace tinydictate.assistant
+
+/// What a client sees of one call, as JSON.
+priv fn ask(name: str, args: str) -> str needs { sql.Db, std.sys.Clock } fails { mcp.Error } {
+    let session = mcp.Session.new(mcp.Session.Config.new("t", "1"), mcp.Catalog.new(tools: tools(true)?)?)?
+    let hello = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#
+    let _ = session.feed(std.bytes.of_str(hello))
+    let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#))
+    let _ = session.take_outbound()
+    let event = session.feed(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}"))
+    if move event is .Some(.CallTool(call)) {
+        let out = as_result(respond(call.name, call.arguments_raw))
+        let word = if out.is_error() { "refused " } else { "" }
+        for c in out.content { if c is .Text(t) { return "$word$t" } }
+    }
+    "no call"
+}
+
+test "an assistant reads, and adds notes only when that is allowed" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        tinydictate.flow.save_dictation(tinydictate.flow.Finished { at_ms: 5, text: "Buy red apples", heard: "", lang: "en", audio_ms: 1 })?
+        let _ = tinydictate.flow.save_note(0, "Список", "Молоко и хлеб", 5)?
+        let _ = sql"INSERT INTO meetings(id, title, started_ms, source) VALUES(7, 'Planning', 9, 'recorded')".exec()?
+        let _ = sql"INSERT INTO meeting_lines(meeting_id, at_ms, speaker, text) VALUES(7, 1, 'Me', 'We ship on Friday')".exec()?
+        assert ask("search_dictations", "{}")?.starts_with("refused BloodFlow does not allow")
+        tinydictate.flow.put_setting("mcp.on", "1")?
+        assert ask("search_dictations", "{\"query\":\"APPLES\"}")?.contains("Buy red apples")
+        assert ask("search_dictations", "{\"query\":\"pears\"}")? == "{\"dictations\":[]}"
+        assert ask("search_notes", "{\"query\":\"молоко\"}")?.contains("Список")
+        assert ask("read_note", "{\"id\":1}")?.contains("Молоко и хлеб") && ask("read_note", "{\"id\":2}")?.starts_with("refused")
+        assert ask("search_meetings", "{\"query\":\"friday\"}")?.contains("Planning")
+        assert ask("read_meeting", "{\"id\":7}")?.contains("We ship on Friday")
+        assert ask("read_meeting", "{\"id\":\"seven\"}")?.starts_with("refused The arguments")
+        assert ask("add_note", "{\"text\":\"Hi\"}")?.starts_with("refused")
+        tinydictate.flow.put_setting("mcp.write", "1")?
+        assert ask("add_note", "{\"text\":\"  \"}")?.starts_with("refused") && ask("add_note", "{\"text\":\"Hi\"}")? == "{\"id\":2}"
+        assert tinydictate.flow.load_note(2)? is .Some(n) && n.body == "Hi"
+    }
+}
+
+test "without permission the note tool is not even listed" {
+    assert tools(false)?.len() == 5 && tools(true)?.len() == 6
+}

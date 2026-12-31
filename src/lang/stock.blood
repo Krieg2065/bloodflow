@@ -1,0 +1,69 @@
+/// Which packs are here, on their way or refused: what the window and the menu show.
+namespace tinydictate.lang
+
+@derive(Eq, Show)
+pub enum PackState {
+    BuiltIn
+    Installed
+    Absent
+    Waiting
+    Loading { percent: u64 }
+    /// All bytes are here; checking and unpacking take a second.
+    Unpacking
+    Failed(str)
+}
+
+/// The pack being fetched.
+@derive(Eq, Show)
+pub struct Arriving { pack: str, percent: u64 = 0, unpacking: bool = false }
+
+@derive(Eq, Show)
+pub struct Trouble { pack: str, text: str }
+
+@derive(Eq, Show)
+pub struct Stock {
+    /// Names of downloaded packs, without the built-in one.
+    installed: Vec<str> = []
+    queue: Vec<str> = []
+    arriving: Option<Arriving> = .None
+    trouble: Vec<Trouble> = []
+}
+
+pub fn Stock.has(s: Stock, name: str) -> bool { name == BUILT_IN || has(s.installed, name) }
+
+pub fn Stock.state(s: Stock, name: str) -> PackState {
+    if name == BUILT_IN { return .BuiltIn }
+    if s.arriving is .Some(a) && a.pack == name { return if a.unpacking { .Unpacking } else { .Loading { percent: a.percent } } }
+    if has(s.installed, name) { return .Installed }
+    if has(s.queue, name) { return .Waiting }
+    for t in s.trouble { if t.pack == name { return .Failed(t.text.clone()) } }
+    .Absent
+}
+
+/// The installed pack that knows `code`.
+pub fn Stock.pack_of(s: Stock, code: str) -> Option<str> {
+    let .Some(l) = language(code) else { return .None }
+    if s.has(l.pack) { return .Some(l.pack.clone()) }
+    if l.other != "" && s.has(l.other) { return .Some(l.other.clone()) }
+    .None
+}
+
+/// The languages that can be used now, by English name.
+pub fn Stock.codes(s: Stock) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in LANGUAGES { if s.has(l.pack) || (l.other != "" && s.has(l.other)) { out.push(l.code.clone()) } }
+    out
+}
+
+/// What "Download all" still has to fetch, in bytes; 0 when every language is here or on its way.
+pub fn Stock.missing_bytes(s: Stock) -> u64 {
+    let sum: u64 = 0
+    for p in wanted_packs() {
+        let state = s.state(p.name)
+        if state is .Absent || state is .Failed(_) { sum += p.gz_bytes }
+    }
+    sum
+}
+
+/// Whether anything is being fetched or waits for it.
+pub fn Stock.is_busy(s: Stock) -> bool { s.arriving is .Some(_) || s.queue.len() > 0 }

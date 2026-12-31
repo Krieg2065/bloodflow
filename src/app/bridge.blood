@@ -1,0 +1,138 @@
+/// Trades news between the dictation loop and the window, once a turn.
+namespace tinydictate.app
+
+pub fn App.trade(mut a: App, mut flow: tinydictate.flow.Flow)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Dialogs, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Clip, tinydictate.platform.Chords, tinydictate.platform.Downloads }
+{
+    a.read_mail()
+    a.watch_access()
+    if flow.status.access != a.access { flow.stale = true }
+    for d in std.mem.replace(mut a.finished, []) {
+        if (try flow.finished(d)).is_err() { a.log(.SystemError { area: .Database, code: 0 }) }
+    }
+    for edit in std.mem.replace(mut a.term_edits, []) {
+        if (try flow.edit_term(edit.from, edit.to, edit.at_s)).is_err() {
+            a.log(.SystemError { area: .Vocabulary, code: 0 })
+            tinydictate.platform.Shell.notify("Vocabulary not saved", "BloodFlow could not write its database.")
+        }
+    }
+    for request in std.mem.replace(mut flow.requests, []) { a.grant(request, mut flow) }
+    a.file_meeting(mut flow)
+    a.poll_fetches(mut flow)
+    a.poll_summary(mut flow)
+    a.poll_test(mut flow)
+    a.follow_tools(flow)
+    a.transforms_turn(mut flow)
+    if !a.window { flow.take_inbox() }
+    if std.mem.replace(mut a.show_languages, false) { flow.show_languages() }
+    a.follow(flow)
+    if tinydictate.platform.Shell.window_buttons() is .Some(b) { flow.place_buttons(b) }
+    if flow.bar_clicked {
+        flow.bar_clicked = false
+        tinydictate.platform.Shell.title_bar_clicked()
+    }
+    flow.prefs = a.settings.clone()
+    flow.status = tinydictate.flow.Status {
+        ready: a.phase != Phase.Loading && a.phase != Phase.Unavailable,
+        recording: a.phase == Phase.Recording,
+        problem: a.problem.clone(),
+        languages: a.languages.clone(),
+        stock: a.library.stock.clone(),
+        access: a.access,
+        talk_key: talk_key_label(a.settings.talk_key),
+        talk_key_doubt: tinydictate.core.talk_key_doubt(a.settings.talk_key),
+        meeting: a.meeting_status(),
+        has_key: a.has_key,
+        refused: a.refused.clone(),
+        mics: a.mics.clone(),
+        talk_keys: talk_keys(),
+        program: a.program.clone(),
+        clean: flow.status.clean.clone(),
+        update: a.update_status(),
+    }
+}
+
+/// Takes over the rules and terms when they have changed.
+pub fn App.follow(mut a: App, flow: tinydictate.flow.Flow) {
+    if a.rules.rev == flow.rules.rev { return }
+    a.rules = flow.rules.clone()
+    a.words = tinydictate.core.Vocabulary.new()
+    for t in a.rules.terms {
+        a.words.add(t.text, t.added_s) catch {
+            // The recogniser takes no more than so many hints; the rest still work as rules.
+            tinydictate.core.VocabularyError.Full => break,
+            // Longer than a hint may be: likewise.
+            tinydictate.core.VocabularyError.Invalid | tinydictate.core.VocabularyError.Duplicate | tinydictate.core.VocabularyError.Unknown => continue,
+        }
+    }
+}
+
+priv fn App.grant(mut a: App, request: tinydictate.flow.Request, mut flow: tinydictate.flow.Flow)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Dialogs, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Downloads }
+{
+    match request {
+        .Settings(next) => {
+            a.change_settings(next)
+        }
+        .FetchLanguage(code) => a.fetch_language(code),
+        .FetchAll => a.library.want_all(),
+        .StopFetching(pack) => a.stop_fetching(pack),
+        .RemovePack(pack) => {
+            let said = a.remove_pack(pack)
+            if said != "" { flow.inbox.push(.Toast(said)) }
+        }
+        .Copy(text) => { try { tinydictate.platform.Typer.copy(text)? } catch { e => a.trouble(.Typing, "Could not copy", e) } }
+        .SaveText { name, text } => {
+            let said = a.save_text(name, text)
+            if !said.is_empty() { flow.inbox.push(.Toast(said)) }
+        }
+        .OpenText { page, title, endings } => {
+            if a.pick_text(title, endings) is .Some(file) { flow.inbox.push(.Picked(page, file)) }
+        }
+        .OpenUrl(url) => a.open_url(url),
+        .AskAccess => a.ask_access(),
+        .OpenLogs => a.open_logs(),
+        .Fetch { page, tag, request: wanted } => a.fetches.push(Fetching { id: tinydictate.platform.Web.start(wanted), page, tag: tag.clone() }),
+        .Insert(text) => a.insert_later(text),
+        .SaveKey => {
+            let said = a.save_key()
+            if said != "" { flow.inbox.push(.Toast(said)) }
+        }
+        .RemoveKey => flow.inbox.push(.Toast(a.remove_key())),
+        .ListMics => { a.mics = tinydictate.platform.Mic.devices() ?? [] }
+        .TestAi => a.test_ai(mut flow),
+        .UndoChange => a.undo_later(),
+        .ImportFile(book) => {
+            if a.pick_path("Choose a list", ["csv"]) is .Some(path) { flow.inbox.push(.Toast(flow.import_file(book, path))) }
+        }
+        .ExportFile(book) => {
+            if a.pick_place(if book == .Dictionary { "BloodFlow dictionary.csv" } else { "BloodFlow snippets.csv" }) is .Some(path) {
+                flow.inbox.push(.Toast(flow.export_file(book, path)))
+            }
+        }
+        .StartMeeting { title } => { a.meeting_wish = .Some(.Record { title: title.clone() }) }
+        .StopMeeting => { a.meeting_wish = .Some(.Stop) }
+        .PickMeetingFile => {
+            if a.pick_path("Import a meeting", ["wav", "vtt", "srt", "txt"]) is .Some(path) { a.import_file(path, mut flow) }
+        }
+        .ConnectCalendar => a.connect_calendar(mut flow),
+        .ForgetCalendar => a.forget_calendar(mut flow),
+        .RefreshCalendar => a.refresh_calendar(mut flow),
+        .Summarise { meeting, text } => a.summarise(meeting, text, mut flow),
+        .Forget { everything } => a.forget(everything),
+        .Clean(wish) => a.clean_wishes.push(wish.clone())
+        .LookForUpdate => { a.updates.look = true }
+        .RestartToUpdate => { a.updates.restart = true }
+        .Quit => { a.quit = true }
+    }
+}
+
+const MAIL_EVERY_NS: u64 = 200_000_000
+
+/// Questions of an AI assistant. Never while dictating.
+priv fn App.read_mail(mut a: App) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    let now = std.perf.now_ns()
+    if a.busy() || now < a.mail_ns { return }
+    a.mail_ns = now + MAIL_EVERY_NS
+    tinydictate.assistant.answer_mail(a.dir)
+}

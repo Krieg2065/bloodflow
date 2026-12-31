@@ -1,0 +1,49 @@
+namespace tinydictate.flow
+
+priv fn spelled(text: str, terms: [str]) -> str { spelled_in(text, terms, "en") }
+
+priv fn spelled_in(text: str, terms: [str], lang: str) -> str {
+    let list: Vec<Term> = []
+    for t in terms { list.push(Term { text: t.clone(), added_s: 0 }) }
+    Rules { terms: list }.apply_in(text, .Other, lang)
+}
+
+test "a dictionary word is always written the user's way" {
+    let mine = ["BloodFlow", "iPhone", "Node.js", "T3 Code"]
+    assert spelled("I opened blood flow this morning.", mine) == "I opened BloodFlow this morning."
+    assert spelled("Bloodflow is on. I like Blood-Flow's icon, bloodflow!", mine) == "BloodFlow is on. I like BloodFlow's icon, BloodFlow!"
+    assert spelled("Iphone and node js and T3code", mine) == "iPhone and Node.js and T3 Code"
+    assert spelled("The bloodflows. Blood, flow. Blood. Flow", mine) == "The bloodflows. Blood, flow. Blood. Flow"
+    assert spelled("nothing here", mine) == "nothing here"
+}
+
+test "an ordinary word stays when a name looks the same" {
+    assert spelled("Please mark this. It will do.", ["Mark", "Will"]) == "Please mark this. It will do."
+    assert spelled("ask Mark", ["Mark"]) == "ask Mark"
+    assert spelled("we use super base and supa base", ["Supabase"]) == "we use super base and Supabase"
+}
+
+test "a name the recogniser half understood is put right by its sound" {
+    let mine = ["Elkermini", "Mustiz", "Caliper", "Vogel"]
+    assert spelled("My name is El Kirmene, and I work.", mine) == "My name is Elkermini, and I work."
+    assert spelled("My name is El Kermone and I work.", mine) == "My name is Elkermini and I work."
+    assert spelled("posted with Mustyes yesterday, with Must Eyes too", mine) == "posted with Mustiz yesterday, with Mustiz too"
+    assert spelled("Ask Ill Kirmany and Il Kamini, or Musty's team. We post with Musty's every day", mine) == "Ask Elkermini and Elkermini, or Mustiz team. We post with Mustiz every day"
+    assert spelled("It runs on Super Base now", ["Supabase"]) == "It runs on Supabase now"
+    // Ordinary words, other names, and a capital that only begins the sentence.
+    for same in ["the clipper is here", "Clipper is here", "the rest is easy", "The rest is Musty", "I met Craig and Mosetta", "He musts", "the Mustic Inn", "I saw Mosie's and Russ", "in Must is", "ask Callie"] { assert spelled(same, mine) == same }
+    assert spelled_in("Der Mustyes ist da", mine, "de") == "Der Mustyes ist da"
+}
+
+test "styles and replacements leave the spelling alone" {
+    let r = Rules { cleanup: true, other: .VeryCasual, terms: [Term { text: "BloodFlow", added_s: 0 }], replacements: [Pair { from: "blood flow app", to: "the app" }] }
+    assert r.apply("Blood flow is, um, great.", .Other) == "BloodFlow is great"
+    assert r.apply("open the blood flow app", .Other) == "open the the app"
+    let formal = Rules { other: .Formal, terms: [Term { text: "iPhone", added_s: 0 }] }
+    assert formal.apply("iphone is here", .Other) == "iPhone is here."
+}
+
+test "a phrase is found as the rules find it" {
+    assert has_phrase("Send it to My Email address.", "my email address") && !has_phrase("my emails", "my email")
+    assert has_phrase("thanks, my sign-off.", "my sign off") && has_phrase("my sign off", "my sign-off") && !has_phrase("my sign-offs", "my sign off")
+}

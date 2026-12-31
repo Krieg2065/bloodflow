@@ -1,0 +1,81 @@
+Package {
+    name: "tinydictate"
+    entry: "tinydictate.main"
+    version: "0.5.0"
+    src: "src"
+    windows: Windows {
+        icon: "assets/BloodFlow.ico"
+        product: "BloodFlow"
+        description: "BloodFlow"
+        copyright: "GPL-3.0-or-later"
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "motion", source: .Blood },
+        Dep { name: "mcp", source: .Blood },
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "tinyasr_*", "tinylid_*", "td_*", "@indirect", "ActivateActCtx", "AdjustWindowRectExForDpi", "AppendMenuW",
+            "CallNextHookEx", "CFRelease", "CGEventCreateKeyboardEvent", "CGEventKeyboardSetUnicodeString",
+            "CGEventPost", "CGEventSetFlags", "CGEventSetIntegerValueField", "CGEventSourceCreate",
+            "CloseClipboard", "CloseDesktop", "CloseHandle", "CoCreateInstance", "CoInitializeEx",
+            "CoTaskMemFree", "CoUninitialize", "CreateActCtxW", "CreateCompatibleDC", "CreateDesktopW",
+            "CreateDialogIndirectParamW", "CreateDIBSection", "CreateEventW", "CreateIconFromResourceEx",
+            "CreateIoCompletionPort", "CreateMutexW", "CreatePopupMenu", "CreateSolidBrush",
+            "CreateThread", "CreateWindowExW", "CreateWindowStationW", "DefWindowProcW", "DeleteDC",
+            "DeleteObject", "DestroyIcon", "DestroyMenu", "DestroyWindow", "DispatchMessageW", "DrawTextW",
+            "DwmGetWindowAttribute", "DwmSetWindowAttribute", "EmptyClipboard", "EndMenu", "FindWindowW", "FindWindowExW",
+            "GetAsyncKeyState", "GetClassNameW", "GetClipboardData", "GetCurrentProcessId",
+            "GetCurrentThread", "GetCurrentThreadId", "GetDC", "GetDlgItem", "GetDpiForMonitor",
+            "GetDpiForWindow", "GetForegroundWindow", "GetGUIThreadInfo", "GetKeyState", "GetLastError",
+            "GetLastInputInfo", "GetMenuItemCount", "GetMenuState", "GetMenuStringW", "GetMessageW",
+            "GetModuleFileNameW", "GetModuleHandleW", "GetMonitorInfoW", "GetProcAddress",
+            "GetProcessHeap", "GetQueuedCompletionStatus", "GetSubMenu", "GetSystemDirectoryW",
+            "GetSystemMetricsForDpi", "GetTickCount64", "GetTokenInformation", "GetTopWindow", "GetWindow",
+            "GetWindowLongPtrW", "GetWindowLongW", "GetWindowRect", "GetWindowTextLengthW",
+            "GetWindowTextW", "GetWindowThreadProcessId", "GlobalAlloc", "GlobalFree", "GlobalLock",
+            "GlobalSize", "GlobalUnlock", "HeapAlloc", "HeapFree", "IsDialogMessageW", "IsHungAppWindow",
+            "IsWindowVisible", "KillTimer", "LoadCursorW", "LoadLibraryExW", "LocalAlloc", "LocalFree", "memcpy",
+            "MonitorFromWindow", "MsgWaitForMultipleObjectsEx", "OpenClipboard", "OpenInputDesktop",
+            "OpenProcess", "OpenProcessToken", "PeekMessageW", "PlaySoundW", "PostMessageW",
+            "PostQueuedCompletionStatus", "PostQuitMessage", "PostThreadMessageW", "PrintWindow", "QueryFullProcessImageNameW",
+            "RedrawWindow", "RegDeleteKeyValueW", "RegDeleteKeyW", "RegGetValueW", "RegisterClassExW",
+            "RegisterWindowMessageW", "RegSetKeyValueW", "ReleaseDC", "RtlGetNtVersionNumbers",
+            "RtlMoveMemory", "SelectObject", "SendInput", "SendMessageW", "SetBkColor", "SetClipboardData",
+            "SetEvent", "SetFocus", "SetForegroundWindow", "SetLastError", "SetProcessWindowStation",
+            "SetTextColor", "SetThreadDesktop", "SetThreadDpiAwarenessContext", "SetThreadPriority",
+            "SetTimer", "SetWindowLongPtrW", "SetWindowPos", "SetWindowsHookExW", "SetWindowTheme",
+            "Shell_NotifyIconW", "ShowWindow", "Sleep", "SystemParametersInfoW", "TrackPopupMenuEx",
+            "TranslateMessage", "UnhookWindowsHookEx", "UpdateLayeredWindow", "WaitForSingleObject",
+            "waveInAddBuffer", "waveInClose", "waveInGetDevCapsW", "waveInGetNumDevs", "waveInMessage",
+            "waveInOpen", "waveInPrepareHeader", "waveInReset", "waveInStart", "waveInStop",
+            "waveInUnprepareHeader",
+            "GetClipboardSequenceNumber", "EnumClipboardFormats", "RegisterClipboardFormatW", "RegisterHotKey", "UnregisterHotKey", "GetOpenFileNameW", "GetSaveFileNameW", "CommDlgExtendedError",
+            "ShellExecuteW", "CredWriteW", "CredReadW", "CredDeleteW", "CredFree", "memset", "WinHttp*", "CreateFileW", "WriteFile", "DeleteFileW", "GetFileSizeEx", "SetFilePointerEx", "SetEndOfFile",
+        ]
+        macos: Link {
+            c_sources: ["src/mac/native/permissions.m", "src/mac/native/hotkey.m", "src/mac/native/mic.m", "src/mac/native/sound.m", "src/mac/native/focus.m", "src/mac/native/shell.m", "src/mac/native/hud.m", "src/mac/native/dialogs.m", "src/mac/native/system.m", "src/mac/native/web.m", "src/mac/native/helper.m", "src/mac/native/download.m", "src/mac/native/update.m"]
+            include_dirs: ["src/mac/native"]
+            c_flags: ["-std=gnu17", "-fobjc-arc", "-Wall", "-Wextra", "-Wno-deprecated-declarations"]
+            lib_dirs: ["vendor/lib"]
+            libs: ["tinyasr"]
+            frameworks: ["AppKit", "ApplicationServices", "AudioToolbox", "AVFoundation", "Carbon", "CoreAudio", "CoreFoundation", "CoreGraphics", "Foundation", "Security", "ServiceManagement", "UniformTypeIdentifiers", "UserNotifications"]
+        }
+        windows: Link {
+            lib_dirs: ["vendor/lib"]
+            c_sources: ["src/win/input/hook_cell.c", "src/win/shell/sounds.c", "src/win/shell/helper.c", "src/win/shell/machine.c", "src/win/shell/update.c"]
+            c_flags: ["-std=c23"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+            libs: ["tinyasr", "ws2_32", "userenv", "ntdll", "bcrypt", "advapi32", "kernel32", "user32", "winmm", "ole32", "gdi32", "shell32", "dwmapi", "uxtheme", "shcore", "comdlg32", "winhttp", "libvcruntime"]
+        }
+    }
+}

@@ -1,0 +1,440 @@
+/// The cards of the Insights page. Every mark says its value in the line under its chart when the pointer is on
+/// it or after a click, so nothing depends on colour alone.
+namespace tinydictate.flow
+
+/// Chart colours, checked for colour blindness and contrast on the card in both themes.
+struct ChartInk {
+    /// From few words to many, one hue.
+    heat: [ui.Color; 4]
+    /// Kinds of app, in the order of `KINDS`.
+    kinds: [ui.Color; 6]
+}
+
+priv fn hex(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+priv fn ChartInk.of(p: Palette) -> ChartInk {
+    if p.dark {
+        ChartInk {
+            heat: [hex(0x8C3A3E), hex(0xB8494F), hex(0xE5666B), hex(0xF6B3B1)],
+            kinds: [hex(0xE5555C), hex(0x4F94E0), hex(0xC98A1F), hex(0x1FA286), hex(0x9A80E8), p.faint],
+        }
+    } else {
+        ChartInk {
+            heat: [hex(0xDF9693), hex(0xCC6462), hex(0xA8242C), hex(0x6E1016)],
+            kinds: [hex(0xB3262E), hex(0x3F78C5), hex(0xD98A1F), hex(0x1F8A70), hex(0x8A5AC8), p.faint],
+        }
+    }
+}
+
+/// `dictations.app_kind` and its name on the page. The order never changes, so a colour always means the same.
+const KINDS: [(str, str); 6] = [
+    ("work", "Work messages"), ("personal", "Personal messages"), ("email", "Email"), ("prompt", "AI prompts"),
+    ("document", "Documents"), ("other", "Other apps"),
+]
+
+priv fn insight_card(mut v: ui.View<Msg>, p: Palette, key: str, title: str, body: |mut ui.View<Msg>| -> ()) {
+    // `card` with a height that follows the taller neighbour.
+    let st = v.style(ui.Style { bg: .Some(p.card), radius: 16.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(CARD_PAD), clip_children: true })
+    v.col(key, ui.Box { h: .Fill, gap: 14.0, style: st }) { mut v =>
+        say(mut v, "title", title, 15.0, FACE_STRONG, p.text)
+        body(mut v)
+    }
+}
+
+/// A large number and what it counts.
+priv fn figure(mut v: ui.View<Msg>, p: Palette, number: str, what: str) {
+    v.row("figure", ui.Box { gap: 8.0, align: .End }) { mut v =>
+        say(mut v, "number", number, 34.0, FACE_STRONG, p.text)
+        v.col("what", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 6.0 } }) { mut v =>
+            say(mut v, "text", what, 13.0, FACE_TEXT, p.soft)
+        }
+    }
+}
+
+priv fn note_line(mut v: ui.View<Msg>, p: Palette, text: str) { say(mut v, "note", text, 12.5, FACE_TEXT, p.soft) }
+
+/// The mark under the pointer, or else the clicked one.
+priv fn InsightsState.shown(s: InsightsState, chart: Chart, hovered: Option<u64>) -> Option<u64> {
+    if hovered is .Some(_) { return hovered }
+    if s.picked is .Some(k) && k.chart == chart { .Some(k.at) } else { .None }
+}
+
+/// "Wed 7 Jan"
+priv fn weekday_name(day: i64) -> str {
+    let d = std.time.civil_from_days(std.num.clamp(day, 0, 1_000_000))
+    "${std.time.weekday_short(std.time.weekday(d))} ${d.day.to_u32()} ${std.time.month_short(d.month)}"
+}
+
+// ---- Streak and calendar ----
+
+const CELL_GAP: f32 = 3.0
+const DAY_NAMES: f32 = 30.0
+
+priv fn heat_level(words: i64, most: i64) -> u64 {
+    if words <= 0 || most <= 0 { 0 } else { ((words * 4 + most - 1) / most).to_u64() }
+}
+
+pub fn streak_card(s: Flow, mut v: ui.View<Msg>, p: Palette, width: f32) {
+    let n = s.insights.numbers
+    insight_card(mut v, p, "streak", "Streak") { mut v =>
+        figure(mut v, p, counted(n.streak, "day", "days"), if n.streak == 0 { "Dictate today to start one" } else { "in a row" })
+        let weeks = (n.days.len() + 6) / 7
+        let room = width - 2.0 * CARD_PAD - DAY_NAMES - 2.0
+        let cell = std.num.clamp((room / weeks.to_f32()).floor() - CELL_GAP, 10.0, 20.0)
+        let most: i64 = 0
+        let best: u64 = 0
+        for i in 0..n.days.len() { if n.days[i].words > most { most = n.days[i].words; best = i } }
+        let hovered: Option<u64> = .None
+        v.col("calendar", ui.Box { gap: CELL_GAP }) { mut v =>
+            month_names(n, mut v, p, cell)
+            for row in 0u64..7 {
+                v.row_at("row", row, ui.Box { gap: CELL_GAP, align: .Center }) { mut v =>
+                    v.row("name", ui.Box { w: .Fixed(DAY_NAMES), h: .Fixed(cell), align: .Center }) { mut v =>
+                        if row % 2 == 0 { say(mut v, "text", ["Mon", "", "Wed", "", "Fri", "", "Sun"][row], 11.0, FACE_TEXT, p.faint) }
+                    }
+                    for week in 0..weeks {
+                        let i = week * 7 + row
+                        if i >= n.days.len() { continue }
+                        if day_cell(s, i, most, mut v, p, cell) { hovered = .Some(i) }
+                    }
+                }
+            }
+        }
+        let text = if s.insights.shown(.Days, hovered) is .Some(i) && i < n.days.len() {
+            let d = n.days[i]
+            if d.dictations == 0 { "${weekday_name(d.day)}: nothing dictated" } else { "${weekday_name(d.day)}: ${counted(d.words, "word", "words")} in ${counted(d.dictations, "dictation", "dictations")}" }
+        } else if most == 0 { "Nothing dictated in the last three months." } else {
+            "Longest streak ${counted(n.longest, "day", "days")}. Best day ${weekday_name(n.days[best].day)} with ${counted(most, "word", "words")}."
+        }
+        note_line(mut v, p, text)
+        heat_legend(mut v, p)
+    }
+}
+
+/// A month's name above the week that holds its first day.
+priv fn month_names(n: Insights, mut v: ui.View<Msg>, p: Palette, cell: f32) {
+    v.row("months", ui.Box { gap: CELL_GAP, h: .Fixed(14.0) }) { mut v =>
+        v.row("corner", ui.Box { w: .Fixed(DAY_NAMES), h: .Fixed(14.0) }) { mut _v => }
+        let week: u64 = 0
+        let weeks = (n.days.len() + 6) / 7
+        while week < weeks {
+            let name = month_begun(n.days, week)
+            // A name is wider than one cell, so it takes the room of three.
+            let span: u64 = if name.is_empty() { 1 } else { std.num.min(3u64, weeks - week) }
+            let w = span.to_f32() * (cell + CELL_GAP) - CELL_GAP
+            v.row_ix(week, ui.Box { w: .Fixed(w), h: .Fixed(14.0), align: .Center }) { mut v =>
+                if span >= 2 { say(mut v, "text", name, 11.0, FACE_TEXT, p.faint) }
+            }
+            week += span
+        }
+    }
+}
+
+priv fn month_begun(days: [DayCount], week: u64) -> str {
+    for i in week * 7..std.num.min(week * 7 + 7, days.len()) {
+        let d = std.time.civil_from_days(std.num.clamp(days[i].day, 0, 1_000_000))
+        if d.day.to_u32() == 1 { return std.time.month_short(d.month) }
+    }
+    ""
+}
+
+/// Returns whether the pointer is on it.
+priv fn day_cell(s: Flow, i: u64, most: i64, mut v: ui.View<Msg>, p: Palette, size: f32) -> bool {
+    let d = s.insights.numbers.days[i]
+    let pick = Pick { chart: .Days, at: i }
+    let level = heat_level(d.words, most)
+    let bg = if level == 0 { p.quiet } else { ChartInk.of(p).heat[level - 1] }
+    let id = v.id_at("day", i)
+    let on = v.is_hovered(id)
+    let marked = on || s.insights.picked == .Some(pick)
+    let st = v.style(ui.Style { bg: .Some(bg), radius: 3.0, border_w: if marked { 2.0 } else { 0.0 }, border: .Some(p.text) })
+    v.row_at("day", i, ui.Box { w: .Fixed(size), h: .Fixed(size), style: st }) { mut v =>
+        v.on_click(.Insights(.Choose(pick)))
+        v.describe_label("${weekday_name(d.day)}, ${counted(d.words, "word", "words")}")
+    }
+    on
+}
+
+priv fn heat_legend(mut v: ui.View<Msg>, p: Palette) {
+    let ink = ChartInk.of(p)
+    v.row("legend", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        say(mut v, "few", "Fewer words", 11.0, FACE_TEXT, p.faint)
+        for i in 0u64..5 {
+            let st = v.style(ui.Style { bg: .Some(if i == 0 { p.quiet } else { ink.heat[i - 1] }), radius: 3.0 })
+            v.row_ix(i, ui.Box { w: .Fixed(11.0), h: .Fixed(11.0), style: st }) { mut _v => }
+        }
+        say(mut v, "many", "More", 11.0, FACE_TEXT, p.faint)
+    }
+}
+
+// ---- Speed ----
+
+const GAUGE_TOP: i64 = 200
+
+/// Dark in both themes. It shows the user's own speed and compares it with nobody.
+pub fn speed_card(n: Insights, mut v: ui.View<Msg>, p: Palette, width: f32) {
+    let light = hex(0xF8F1EC)
+    let soft = hex(0xBDB2AA)
+    let st = v.style(ui.Style { bg: .Some(hex(0x1B1614)), radius: 16.0, border_w: 1.0, border: .Some(if p.dark { p.line } else { hex(0x1B1614) }), pad: ui.Insets.all(CARD_PAD), clip_children: true })
+    v.col("speed", ui.Box { h: .Fill, gap: 14.0, style: st }) { mut v =>
+        say(mut v, "title", "Dictation speed", 15.0, FACE_STRONG, light)
+        if n.speed() is .Some(speed) {
+            let top = std.num.max(GAUGE_TOP, (speed + 49) / 50 * 50)
+            let r = std.num.min((width - 2.0 * CARD_PAD) / 2.0 - 12.0, 118.0)
+            let size = ui.Size { w: 2.0 * r + 24.0, h: r + 18.0 }
+            v.col("gauge", ui.Box { align: .Center, gap: 2.0 }) { mut v =>
+                v.canvas_static("arc", size) { mut c =>
+                    let middle = ui.canvas.Pt.new(size.w / 2.0, r + 10.0)
+                    let from = std.f32.PI
+                    let level = std.num.min(speed.to_f32() / top.to_f32(), 1.0)
+                    let base = ui.canvas.StrokeStyle { width: 14.0, ink: hex(0x4A2A2B), caps: ui.CAP_ROUND }
+                    c.arc(middle, r, from, from * 2.0, base)
+                    c.arc(middle, r, from, from + from * std.num.max(level, 0.01), ui.canvas.StrokeStyle { ink: hex(0xE5555C), ..base })
+                }
+                v.describe_image("$speed words per minute, on a scale from 0 to $top")
+                v.row("scale", ui.Box { w: .Fixed(size.w) }) { mut v =>
+                    say(mut v, "low", "0", 11.0, FACE_TEXT, soft)
+                    v.space()
+                    say(mut v, "high", "$top", 11.0, FACE_TEXT, soft)
+                }
+                say(mut v, "number", "$speed", 48.0, FACE_STRONG, light)
+                say(mut v, "unit", "words per minute", 13.0, FACE_TEXT, soft)
+            }
+            v.space()
+            say(mut v, "note", "From ${span_text(n.recent_ms)} of speech in the last 30 days, pauses included.", 12.5, FACE_TEXT, soft)
+        } else {
+            say(mut v, "note", "Your speed appears after one minute of dictation in 30 days. So far: ${counted(n.recent_ms / SECOND_MS, "second", "seconds")}.", 13.0, FACE_TEXT, soft)
+        }
+    }
+}
+
+// ---- Single numbers ----
+
+pub fn words_tile(n: Insights, mut v: ui.View<Msg>, p: Palette) {
+    insight_card(mut v, p, "words", "Words dictated") { mut v =>
+        figure(mut v, p, grouped(n.words), if n.words == 1 { "word" } else { "words" })
+        note_line(mut v, p, "${grouped(n.words_week)} in the last 7 days, ${counted(n.dictations, "dictation", "dictations")} in all")
+    }
+}
+
+pub fn meeting_tile(n: Insights, mut v: ui.View<Msg>, p: Palette) {
+    insight_card(mut v, p, "meetings", "Time in Notetaker") { mut v =>
+        if n.meetings == 0 {
+            figure(mut v, p, "0", "hours")
+            note_line(mut v, p, "Record a meeting in Notetaker to begin.")
+        } else {
+            let tenths = (n.meeting_ms + HOUR_MS / 20) / (HOUR_MS / 10)
+            figure(mut v, p, "${grouped(tenths / 10)}.${tenths % 10}", "hours")
+            note_line(mut v, p, "${counted(n.meetings, "meeting", "meetings")} recorded, ${span_text(n.meeting_ms / n.meetings)} on average")
+        }
+    }
+}
+
+// ---- Kinds of app ----
+
+@derive(Copy)
+struct Share { at: u64, words: i64, percent: i64 }
+
+/// The kinds with words in them, in the fixed order. Percentages are rounded.
+priv fn shares(kinds: [KindCount]) -> Vec<Share> {
+    let all: i64 = 0
+    for k in kinds { all += k.words }
+    let out: Vec<Share> = []
+    for at in 0..KINDS.len() {
+        let words: i64 = 0
+        for k in kinds { if k.kind == KINDS[at].0 { words += k.words } }
+        if words > 0 { out.push(Share { at, words, percent: (words * 100 + all / 2) / all }) }
+    }
+    out
+}
+
+priv fn percent_text(s: Share) -> str { if s.percent == 0 { "under 1%" } else { "${s.percent}%" } }
+
+pub fn kinds_card(s: Flow, mut v: ui.View<Msg>, p: Palette, width: f32) {
+    let parts = shares(s.insights.numbers.kinds)
+    let ink = ChartInk.of(p)
+    insight_card(mut v, p, "kinds", "Where you dictate") { mut v =>
+        if parts.len() == 0 {
+            note_line(mut v, p, "Dictate into a program to see how your words divide.")
+            return
+        }
+        let all: i64 = 0
+        for part in parts { all += part.words }
+        let room = width - 2.0 * CARD_PAD - 2.0 * (parts.len() - 1).to_f32()
+        let hovered: Option<u64> = .None
+        v.row("bar", ui.Box { gap: 2.0, h: .Fixed(28.0) }) { mut v =>
+            for part in parts {
+                let w = std.num.max(room * part.words.to_f32() / all.to_f32(), 3.0)
+                let pick = Pick { chart: .Kinds, at: part.at }
+                let on = v.is_hovered(v.id_at("part", part.at))
+                if on { hovered = .Some(part.at) }
+                let marked = on || s.insights.picked == .Some(pick)
+                let st = v.style(ui.Style { bg: .Some(ink.kinds[part.at]), radius: 4.0, border_w: if marked { 2.0 } else { 0.0 }, border: .Some(p.text) })
+                v.row_at("part", part.at, ui.Box { w: .Fixed(w), h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(if w > 52.0 { 10.0 } else { 0.0 }, 0.0), style: st }) { mut v =>
+                    v.on_click(.Insights(.Choose(pick)))
+                    v.describe_label("${KINDS[part.at].1}, ${percent_text(part)}, ${counted(part.words, "word", "words")}")
+                    if w > 52.0 { say(mut v, "share", "${part.percent}%", 12.0, FACE_MEDIUM, hex(if p.dark || part.at == 2 { 0x14100E } else { 0xFFFFFF })) }
+                }
+            }
+        }
+        v.grid("legend", ui.Box { gap: 8.0 }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]) { mut v =>
+            for part in parts {
+                v.row_ix(part.at, ui.Box { w: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                    let st = v.style(ui.Style { bg: .Some(ink.kinds[part.at]), radius: 3.0 })
+                    v.row("swatch", ui.Box { w: .Fixed(11.0), h: .Fixed(11.0), style: st }) { mut _v => }
+                    say(mut v, "name", KINDS[part.at].1, 12.5, FACE_TEXT, p.text)
+                    say(mut v, "share", percent_text(part), 12.5, FACE_TEXT, p.soft)
+                }
+            }
+        }
+        let text = "Share of all words, by the program they were typed into."
+        if s.insights.shown(.Kinds, hovered) is .Some(at) {
+            for part in parts { if part.at == at { text = "${KINDS[at].1}: ${counted(part.words, "word", "words")}, ${percent_text(part)}" } }
+        }
+        note_line(mut v, p, text)
+    }
+}
+
+// ---- Most used words ----
+
+pub fn common_card(n: Insights, mut v: ui.View<Msg>, p: Palette, width: f32) {
+    insight_card(mut v, p, "common", "Most used words") { mut v =>
+        if n.common.len() < 3 {
+            note_line(mut v, p, "Not enough dictations in the last three months to find words you repeat.")
+            return
+        }
+        let most = n.common[0].uses
+        let room = std.num.max(width - 2.0 * CARD_PAD - 120.0 - 60.0, 40.0)
+        let ink = ChartInk.of(p).kinds[0]
+        v.col("bars", ui.Box { gap: 9.0 }) { mut v =>
+            for i in 0..n.common.len() {
+                let w = n.common[i]
+                v.row_ix(i, ui.Box { gap: 10.0, align: .Center, h: .Fixed(18.0) }) { mut v =>
+                    v.row("word", ui.Box { w: .Fixed(110.0) }) { mut v => one_line(mut v, "text", w.word, 13.0, FACE_TEXT, p.text) }
+                    let st = v.style(ui.Style { bg: .Some(ink), radius: 4.0 })
+                    v.row("bar", ui.Box { w: .Fixed(std.num.max(room * w.uses.to_f32() / most.to_f32(), 4.0)), h: .Fixed(12.0), style: st }) { mut _v => }
+                    say(mut v, "uses", grouped(w.uses), 12.5, FACE_TEXT, p.soft)
+                }
+            }
+        }
+        v.space()
+        note_line(mut v, p, "Times said in the last three months. Common little words are left out.")
+    }
+}
+
+// ---- Meetings by week ----
+
+const CHART_H: f32 = 150.0
+const AXIS_W: f32 = 24.0
+
+pub fn weeks_card(s: Flow, mut v: ui.View<Msg>, p: Palette, width: f32) {
+    let weeks = s.insights.numbers.weeks
+    let all: i64 = 0
+    let most: i64 = 0
+    for w in weeks {
+        all += w.meetings
+        most = std.num.max(most, w.meetings)
+    }
+    insight_card(mut v, p, "weeks", "Meetings by week") { mut v =>
+        if all == 0 {
+            note_line(mut v, p, "No recorded meetings in the last ${weeks.len()} weeks.")
+            return
+        }
+        // An even top, so that the line in the middle is a whole number of meetings.
+        let top = std.num.max((most + 1) / 2 * 2, 2)
+        let plot = ui.Size { w: width - 2.0 * CARD_PAD - AXIS_W - 2.0, h: CHART_H }
+        let hovered: Option<u64> = .None
+        v.row("chart", ui.Box { gap: 0.0 }) { mut v =>
+            v.col("axis", ui.Box { w: .Fixed(AXIS_W), h: .Fixed(CHART_H), justify: .SpaceBetween }) { mut v =>
+                say(mut v, "top", "$top", 11.0, FACE_TEXT, p.faint)
+                say(mut v, "half", "${top / 2}", 11.0, FACE_TEXT, p.faint)
+                say(mut v, "zero", "0", 11.0, FACE_TEXT, p.faint)
+            }
+            v.stack("plot", ui.Box { w: .Fixed(plot.w), h: .Fixed(plot.h) }) { mut v =>
+                let step = plot.w / weeks.len().to_f32()
+                v.row("bands", ui.Box { w: .Fixed(plot.w), h: .Fixed(plot.h) }) { mut v =>
+                    for i in 0..weeks.len() {
+                        if v.is_hovered(v.id_at("week", i)) { hovered = .Some(i) }
+                        v.row_at("week", i, ui.Box { w: .Fixed(step), h: .Fixed(plot.h) }) { mut v =>
+                            v.on_click(.Insights(.Choose(Pick { chart: .Weeks, at: i })))
+                            v.describe_label(week_text(weeks[i]))
+                        }
+                    }
+                }
+                let marked = s.insights.shown(.Weeks, hovered)
+                v.canvas_static("area", plot) { mut c => draw_weeks(mut c, plot, weeks, top, marked, p) }
+                v.decorative()
+            }
+        }
+        v.row("dates", ui.Box { pad: ui.Insets { left: AXIS_W, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            say(mut v, "first", short_day(weeks[0].monday), 11.0, FACE_TEXT, p.faint)
+            v.space()
+            say(mut v, "last", "This week", 11.0, FACE_TEXT, p.faint)
+        }
+        v.space()
+        note_line(mut v, p, if s.insights.shown(.Weeks, hovered) is .Some(i) && i < weeks.len() { week_text(weeks[i]) } else {
+            "${counted(all, "meeting", "meetings")} in ${weeks.len()} weeks, at most $most in one week."
+        })
+    }
+}
+
+priv fn short_day(day: i64) -> str {
+    let d = std.time.civil_from_days(std.num.clamp(day, 0, 1_000_000))
+    "${d.day.to_u32()} ${std.time.month_short(d.month)}"
+}
+
+priv fn week_text(w: WeekCount) -> str {
+    let about = if w.meetings == 0 { "no meetings" } else { "${counted(w.meetings, "meeting", "meetings")}, ${span_text(w.ms)}" }
+    "Week of ${short_day(w.monday)}: $about"
+}
+
+priv fn draw_weeks(mut c: ui.canvas.Ctx, size: ui.Size, weeks: [WeekCount], top: i64, marked: Option<u64>, p: Palette) {
+    let ink = ChartInk.of(p).kinds[0]
+    // Room for half a marker above and the base line below.
+    let head: f32 = 6.0
+    let base = size.h - 6.0
+    let step = size.w / weeks.len().to_f32()
+    let at: Vec<ui.canvas.Pt> = [ui.canvas.Pt.new((i.to_f32() + 0.5) * step, base - (base - head) * weeks[i].meetings.to_f32() / top.to_f32()) for i in 0..weeks.len()]
+    for i in 0u64..3 {
+        let y = head + (base - head) * i.to_f32() / 2.0
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(size.w, y), ui.canvas.StrokeStyle { width: 1.0, ink: p.line })
+    }
+    for i in 1..weeks.len() {
+        let a = at[i - 1]
+        let b = at[i]
+        let wash = ink.with_alpha(0.12)
+        c.tri_solid(a, b, ui.canvas.Pt.new(a.x, base), wash, 0u32)
+        c.tri_solid(b, ui.canvas.Pt.new(b.x, base), ui.canvas.Pt.new(a.x, base), wash, 0u32)
+    }
+    for i in 1..weeks.len() { c.line(at[i - 1], at[i], ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND }) }
+    if marked is .Some(i) && i < weeks.len() {
+        let m = at[i]
+        c.line(ui.canvas.Pt.new(m.x, head), ui.canvas.Pt.new(m.x, base), ui.canvas.StrokeStyle { width: 1.0, ink: p.faint })
+        dot(mut c, m, 6.5, p.card)
+        dot(mut c, m, 4.5, ink)
+    } else {
+        let m = at[weeks.len() - 1]
+        dot(mut c, m, 6.5, p.card)
+        dot(mut c, m, 4.5, ink)
+    }
+}
+
+/// A filled circle, as a stroke without length and with round ends.
+priv fn dot(mut c: ui.canvas.Ctx, m: ui.canvas.Pt, r: f32, ink: ui.Color) {
+    c.line(m, ui.canvas.Pt.new(m.x + 0.01, m.y), ui.canvas.StrokeStyle { width: 2.0 * r, ink, caps: ui.CAP_ROUND })
+}
+
+test "a calendar level grows with the words, and any word at all is visible" {
+    assert heat_level(0, 100) == 0
+    assert heat_level(1, 100) == 1
+    assert heat_level(26, 100) == 2
+    assert heat_level(100, 100) == 4
+    assert heat_level(0, 0) == 0
+}
+
+test "shares keep their order whatever their size" {
+    let s = shares([KindCount { kind: "other", words: 2 }, KindCount { kind: "work", words: 997 }, KindCount { kind: "email", words: 1 }])
+    assert s.len() == 3
+    assert s[0].at == 0 && s[0].percent == 100
+    assert s[1].at == 2 && percent_text(s[1]) == "under 1%"
+}

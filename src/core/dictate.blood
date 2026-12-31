@@ -1,0 +1,84 @@
+/// One dictation on the worker, from the first sound to the final text.
+namespace tinydictate.core
+
+/// How the work in one language ended.
+priv enum Round {
+    /// The dictation is over. Holds a command that belongs to a later one.
+    Over(Option<Command>)
+    /// Start again from the first sound in this one of the user's languages.
+    Change(u64)
+}
+
+/// Runs one dictation to its end. Returns a command that belongs to a later one.
+priv fn dictate(w: Worker, mut b: Bench, generation: u64, d: Dictation) -> Option<Command> needs { tinydictate.asr.Engine, std.sys.Fs } {
+    if d.among.len() > 1 { b.want_detector(w) }
+    let talk = Talk.new(d, b.detector is .Some(_))
+    let pack = d.pack.clone()
+    loop {
+        if (try b.rack.fetch(w.config, pack)) is .Err(e) {
+            if pack != "" { report(w, 0, .Refused { pack: pack.clone(), why: e.what.clone() }) }
+            report(w, generation, .Failed(e.what.clone()))
+            return .None
+        }
+        match move (try one_round(w, b, generation, d, mut talk)) {
+            .Err(e) => {
+                report(w, generation, .Failed(e.what.clone()))
+                return .None
+            }
+            .Ok(round) => match move round {
+                .Over(next) => return next,
+                .Change(i) => {
+                    let to = talk.among[i].clone()
+                    // Loaded before anything is given up: a bad pack leaves the dictation in its old language.
+                    if (try b.rack.fetch(w.config, to.pack)) is .Err(e) {
+                        report(w, 0, .Refused { pack: to.pack.clone(), why: e.what.clone() })
+                        talk.among = [Tongue { lang: talk.lang.clone(), pack: pack.clone() }]
+                        talk.hold = false
+                        continue
+                    }
+                    pack = to.pack.clone()
+                    talk.lang = to.lang.clone()
+                    report(w, generation, .Speaks(to.lang.clone()))
+                }
+            }
+        }
+    }
+}
+
+/// Listens in one language: first to all the sound there is already, then to what arrives.
+priv fn one_round(w: Worker, b: Bench, generation: u64, d: Dictation, mut talk: Talk) -> Round
+    needs { tinydictate.asr.Engine } fails { tinydictate.asr.AsrError }
+{
+    let model = b.rack.in_use()
+    let said = Said.new(talk.lang)
+    let session = open_session(model, d, talk.lang, mut said)?
+    defer close_session(move session, model)
+    session.push(talk.kept, mut said)
+    let shown = ""
+    loop {
+        if talk.ending {
+            // Shorter than any word: a slip of the finger.
+            let text = if talk.heard > MIN_SAMPLES { session.finish(mut said) } else { "" }
+            report(w, generation, .Final { text, decode_ms: ms_since(talk.ended_ns) })
+            return .Over(.None)
+        }
+        let text = if d.live && !talk.hold { said.transcript.text() } else { "" }
+        if text != shown {
+            report(w, generation, .Text(text.clone()))
+            shown = text
+        }
+        match move next_step(w, generation) {
+            .Stop(command) => return .Over(move command),
+            .Audio(samples) => {
+                talk.add(samples)
+                session.push(samples, mut said)
+                if b.detector is .Some(ear) && talk.look(ear) is .Some(i) { return .Change(i) }
+            }
+            .Finish => {
+                talk.ending = true
+                talk.ended_ns = std.perf.now_ns()
+                if b.detector is .Some(ear) && talk.last_look(ear) is .Some(i) { return .Change(i) }
+            }
+        }
+    }
+}

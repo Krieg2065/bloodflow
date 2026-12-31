@@ -1,0 +1,31 @@
+/// The Snippets page: say a phrase, get a saved text.
+namespace tinydictate.flow
+
+pub struct SnippetsState { shelf: Shelf = Shelf { book: .Snippets } }
+
+pub enum SnippetsMsg { Shelf(ShelfMsg) }
+
+/// Called when the page opens: read what it shows.
+pub fn enter_snippets(mut s: Flow) needs { sql.Db } fails { sql.Error } { s.snippets.shelf.refresh()? }
+
+pub fn on_snippets(mut s: Flow, move msg: SnippetsMsg, mut cmds: ui.Cmds<Msg>) needs { sql.Db } fails { sql.Error } {
+    let now = s.now_ms
+    match move msg { .Shelf(m) => { let news = s.snippets.shelf.on(move m, now)?; s.shelf_news(move news, mut cmds)? } }
+}
+
+priv fn to_snippets(move m: ShelfMsg) -> Msg { .Snippets(.Shelf(move m)) }
+priv fn close_snippets() -> Msg { to_snippets(.Close) }
+priv fn snippet_line(move m: LineMsg) -> Msg { to_snippets(.FormLine(move m)) }
+
+pub fn draw_snippets(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    let b = s.snippets.shelf
+    page(mut v, p, "Snippets", COLUMN, { mut v => shelf_actions(mut v, p, b, to_snippets) }) { mut v =>
+        banner(mut v, "Say a little, type a lot", "A short phrase in a dictation becomes the text you saved for it, line breaks included.") { mut v =>
+            v.row("examples", ui.Box { gap: 8.0 }) { mut v =>
+                example(mut v, "a", "my address → 12 Mill Lane …")
+                example(mut v, "b", "meeting link → https://…")
+            }
+        }
+        draw_shelf(b, mut v, p, to_snippets)
+    }
+}

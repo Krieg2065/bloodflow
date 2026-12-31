@@ -1,0 +1,57 @@
+namespace tinydictate.core
+
+priv fn is_edit(typed: str, target: str, backspaces: u64, text: str) -> bool {
+    diff(typed, target, .CodePoint) == Edit { backspaces, text: text.clone() }
+}
+
+test "plain revisions" {
+    assert is_edit("", "", 0, "") && diff("a", "a", .Grapheme).is_empty()
+    assert is_edit("", "Hello", 0, "Hello")
+    assert is_edit("Hello wor", "Hello world.", 0, "ld.")
+    assert is_edit("Hello word", "Hello world", 1, "ld")
+    assert is_edit("Hello", "Jello", 5, "Jello")
+}
+
+test "shrinking, down to nothing" {
+    assert is_edit("Hello world", "Hello", 6, "")
+    assert is_edit("Привет", "", 6, "")
+    assert is_edit("😀", "", 1, "")
+}
+
+test "never splits a code point, surrogate pair or cluster" {
+    assert is_edit("Привет", "Пример", 3, "мер")
+    assert is_edit("a😀", "a😁", 1, "😁")
+    assert is_edit("cafe", "cafe\u{301}", 1, "e\u{301}")
+    assert is_edit("line\r\n", "line\n", 1, "\n")
+}
+
+test "clusters cost what the platform's Backspace deletes" {
+    let accent = "cafe\u{301}"
+    assert diff(accent, "caf", .Grapheme).backspaces == 1
+    assert diff(accent, "caf", .CodePoint).backspaces == 2
+    let family = "👨\u{200D}👩\u{200D}👧"
+    let flag = "🇺🇦"
+    for s in [family, flag, "👍🏽", "❤\u{FE0F}"] {
+        assert diff(s, "", .Grapheme).backspaces == 1
+        assert diff(s, "", .CodePoint).backspaces == 1
+    }
+}
+
+test "live text tracks what is on screen" {
+    let live = LiveText.new(.CodePoint)
+    assert live.edit_to("Hello wor").text == "Hello wor"
+    assert live.edit_to("Hello wor").is_empty()
+    assert live.edit_to("Help") == Edit { backspaces: 6, text: "p" }
+    assert live.edit_to("") == Edit { backspaces: 4, text: "" }
+    assert live.typed() == ""
+}
+
+test "in complex scripts the Mac deletes code points too, as measured in a text view and a web page" {
+    let measured: [(str, u64); 14] = [
+        ("กี่", 3), ("สวัสดี", 6), ("क्या", 4), ("বাংলা", 5), ("မြန်", 4), ("ខ្មែ", 4), ("مُّ", 3), ("שָׁ", 3),
+        ("ශ්\u{200D}රී", 4), ("क्\u{200D}ष", 3), ("می\u{200C}خ", 4), ("ກໍ່", 3), ("e\u{301}", 1), ("か\u{3099}", 1),
+    ]
+    for (text, presses) in measured { assert diff(text, "", .Grapheme).backspaces == presses }
+    // A changed vowel sign retypes its whole letter.
+    assert diff("สวัสดี", "สวัสดิ์", .Grapheme) == Edit { backspaces: 2, text: "ดิ์" }
+}

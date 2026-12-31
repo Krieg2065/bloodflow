@@ -1,0 +1,64 @@
+/// Downloads that a test ends as it likes.
+namespace tinydictate.lang
+
+pub struct NetState {
+    next: u64 = 1
+    /// The last download started; 0 when it is over or was cancelled.
+    id: u64 = 0
+    url: str = ""
+    path: str = ""
+    state: tinydictate.platform.Download = tinydictate.platform.Download {}
+    /// The very large ones, which are numbered from 1001 and all stand where `load` says.
+    loads: Vec<Resumed> = []
+    load: tinydictate.platform.Download = tinydictate.platform.Download {}
+    cancelled: Vec<u64> = []
+    free: u64 = 100_000_000_000
+}
+
+pub struct Resumed { url: str, path: str, bytes: u64, spare: bool }
+
+pub service FakeNet {
+    fn look() -> NetState
+    fn set(state: NetState)
+}
+
+pub layer FakeNetLive: FakeNet {
+    let state: std.sync.Shared<std.sync.Mutex<NetState>> = std.sync.Shared.new_mutex<NetState>(NetState {})
+    fn look() -> NetState { std.sync.Shared.with_mutex<NetState, NetState>(state, { mut s => s.clone() }) }
+    fn set(next: NetState) { std.sync.Shared.with_mutex<NetState, ()>(state, { mut s => { s = next.clone() } }) }
+}
+
+pub layer FakeDownloads: tinydictate.platform.Downloads needs { FakeNet } {
+    fn start(url: str, path: str, _max_bytes: u64) -> u64 {
+        let s = FakeNet.look()
+        FakeNet.set(NetState { next: s.next + 1, id: s.next, url: url.clone(), path: path.clone(), state: tinydictate.platform.Download {}, ..s })
+        s.next
+    }
+    fn resume(url: str, path: str, bytes: u64, spare: bool) -> u64 {
+        let s = FakeNet.look()
+        s.loads.push(Resumed { url: url.clone(), path: path.clone(), bytes, spare })
+        FakeNet.set(s)
+        1000 + s.loads.len()
+    }
+    fn poll(id: u64) -> Option<tinydictate.platform.Download> {
+        let s = FakeNet.look()
+        if id > 1000 { return .Some(s.load) }
+        if id != s.id { return .None }
+        if s.state.done { FakeNet.set(NetState { id: 0, ..s }) }
+        .Some(s.state)
+    }
+    fn cancel(id: u64) {
+        let s = FakeNet.look()
+        if id > 1000 {
+            s.cancelled.push(id)
+            FakeNet.set(s)
+        } else if id == s.id { FakeNet.set(NetState { id: 0, ..s }) }
+    }
+    fn free_space(_dir: str) -> u64 { FakeNet.look().free }
+}
+
+pub fn net_ends(problem: tinydictate.platform.WebProblem) needs { FakeNet } {
+    let s = FakeNet.look()
+    s.state = tinydictate.platform.Download { got: s.state.got, done: true, problem }
+    FakeNet.set(s)
+}

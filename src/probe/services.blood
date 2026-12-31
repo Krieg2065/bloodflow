@@ -1,0 +1,113 @@
+/// Tries the web, key-store and clipboard layers for real. Build `tinydictate.mac.service_probe.main` or
+/// `tinydictate.win.service_probe.main` with `-o build/service-probe`, then:
+///     service-probe web PORT    with `python3 tests/fake_ai.py PORT` running
+///     service-probe tls         one request to https://example.com, and one to a server with a bad certificate
+///     service-probe vault       stores, reads and removes a made-up key named "test.probe"
+///     service-probe packs DIR PACK...   fetches language packs; without a PACK it tries what can go wrong
+///     service-probe clip        keeps the clipboard, replaces it and puts it back
+namespace tinydictate.probe
+
+priv const STEP_MS: i64 = 5
+priv const FAKE_KEY: str = "fake-key-for-tests"
+
+pub fn run() -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Clip, std.sys.Fs, std.sys.Threads, tinydictate.platform.Downloads }
+{
+    let args = std.os.args()
+    match args.get(0) ?? "" {
+        "web" => web(args.get(1) ?? "8765")
+        "tls" => tls()
+        "vault" => vault()
+        "clip" => clip()
+        "packs" => if args.len() > 1 { packs(args[1], args[2..]) } else { 2 }
+        _ => { std.sys.Stdio.eprintln("web PORT | tls | vault | clip | packs DIR PACK..."); 2 }
+    }
+}
+
+priv fn tls() -> u8 needs { std.sys.Stdio, std.sys.Clock, tinydictate.platform.Web } {
+    let failed: u8 = 0
+    let good = wait(tinydictate.platform.Web.start(tinydictate.platform.WebRequest { url: "https://example.com/", method: "GET" }))
+    check("https works", good.status == 200 && good.body.contains("Example Domain"), mut failed)
+    let bad = wait(tinydictate.platform.Web.start(tinydictate.platform.WebRequest { url: "https://self-signed.badssl.com/", method: "GET" }))
+    check("a bad certificate is refused", bad.status == 0 && bad.problem == .Certificate, mut failed)
+    failed
+}
+
+priv fn check(name: str, ok: bool, mut failed: u8) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${if ok { "ok    " } else { "FAILED" }} $name")
+    if !ok { failed = 1 }
+}
+
+/// Waits for the answer as the app does, by asking again and again.
+priv fn wait(id: u64) -> tinydictate.platform.WebReply needs { std.sys.Clock, tinydictate.platform.Web } {
+    for _ in 0..2000 {
+        if tinydictate.platform.Web.poll(id) is .Some(reply) { return reply }
+        std.sys.Clock.sleep(std.time.millis(STEP_MS))
+    }
+    tinydictate.platform.WebReply { problem: .Failed }
+}
+
+priv fn ask(base: str, model: str, timeout_ms: u32) -> tinydictate.ai.Answer needs { std.sys.Clock, tinydictate.platform.Web } {
+    let c = tinydictate.ai.Config { provider: .OpenAi, model: model.clone(), base: base.clone() }
+    let r = tinydictate.ai.request(c, FAKE_KEY, "Capitals", "добрий день & \"hi\"")
+    r.timeout_ms = timeout_ms
+    match (try tinydictate.ai.read_answer(c, wait(tinydictate.platform.Web.start(r)))) {
+        .Ok(text) => tinydictate.ai.Answer { text }
+        .Err(e) => tinydictate.ai.Answer { problem: e.why.clone() }
+    }
+}
+
+priv fn web(port: str) -> u8 needs { std.sys.Stdio, std.sys.Clock, tinydictate.platform.Web } {
+    let failed: u8 = 0
+    let base = "http://127.0.0.1:$port/v1"
+    check("a normal answer", ask(base, "m", 5000).text == "ДОБРИЙ ДЕНЬ & \"HI\"", mut failed)
+    check("too slow", ask(base, "slow", 700).problem.contains("too long"), mut failed)
+    check("too large", ask(base, "big", 5000).problem.contains("too large"), mut failed)
+    check("cut off", ask(base, "cut", 5000).problem.contains("cut off"), mut failed)
+    let wrong = ask(base, "wrong-key", 5000).problem
+    check("a wrong key, not repeated", wrong.contains("does not accept") && !wrong.contains(FAKE_KEY), mut failed)
+    check("a POST does not follow a redirect", ask(base, "redirect", 5000).problem.contains("307"), mut failed)
+    check("a server error", ask(base, "http500", 5000).problem.contains("right now"), mut failed)
+    check("nobody there", ask("http://127.0.0.1:9/v1", "m", 5000).problem.contains("Nothing answers"), mut failed)
+    let get = tinydictate.platform.WebRequest { url: "http://127.0.0.1:$port/go", method: "GET", timeout_ms: 5000 }
+    let there = wait(tinydictate.platform.Web.start(get))
+    check("no redirect to plain http", there.status == 302, mut failed)
+    let plain = wait(tinydictate.platform.Web.start(tinydictate.platform.WebRequest { url: "http://example.com/", method: "GET" }))
+    check("plain http to another computer is refused", plain.problem == .BadAddress && plain.status == 0, mut failed)
+    let c = tinydictate.ai.Config { provider: .OpenAi, model: "slow", base }
+    let id = tinydictate.platform.Web.start(tinydictate.ai.request(c, FAKE_KEY, "", "x"))
+    tinydictate.platform.Web.cancel(id)
+    let quiet = true
+    for _ in 0..100 {
+        if tinydictate.platform.Web.poll(id) is .Some(_) { quiet = false }
+        std.sys.Clock.sleep(std.time.millis(STEP_MS))
+    }
+    check("cancelled stays quiet", quiet, mut failed)
+    failed
+}
+
+priv fn vault() -> u8 needs { std.sys.Stdio, tinydictate.platform.Vault } {
+    let failed: u8 = 0
+    try {
+        tinydictate.platform.Vault.remove("test.probe")?
+        check("nothing there at first", tinydictate.platform.Vault.read("test.probe")? is .None, mut failed)
+        tinydictate.platform.Vault.write("test.probe", "first")?
+        tinydictate.platform.Vault.write("test.probe", FAKE_KEY)?
+        check("the last one written is read", tinydictate.platform.Vault.read("test.probe")? == .Some(FAKE_KEY), mut failed)
+        tinydictate.platform.Vault.remove("test.probe")?
+        check("removed", tinydictate.platform.Vault.read("test.probe")? is .None, mut failed)
+    } catch { tinydictate.platform.PlatformError { what, code } => check("$what ($code)", false, mut failed) }
+    failed
+}
+
+priv fn clip() -> u8 needs { std.sys.Stdio, tinydictate.platform.Clip } {
+    let failed: u8 = 0
+    let before = tinydictate.platform.Clip.text()
+    let stamp = tinydictate.platform.Clip.stamp()
+    if !tinydictate.platform.Clip.keep() { std.sys.Stdio.eprintln("the clipboard holds something that cannot be kept: left alone"); return 0 }
+    try { tinydictate.platform.Clip.put("probe Ї")? } catch { tinydictate.platform.PlatformError { what, .. } => check(what, false, mut failed) }
+    check("replaced", tinydictate.platform.Clip.text() == .Some("probe Ї") && tinydictate.platform.Clip.stamp() != stamp, mut failed)
+    tinydictate.platform.Clip.put_back()
+    check("put back", tinydictate.platform.Clip.text() == before, mut failed)
+    failed
+}

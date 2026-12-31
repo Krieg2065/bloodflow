@@ -1,0 +1,48 @@
+namespace tinydictate.flow
+
+priv fn say_to(mut b: Shelf, move msg: ShelfMsg) -> str needs { sql.Db } fails { sql.Error } {
+    match b.on(move msg, 1_000)? { .Changed(t) => t.clone(), .Say(t) => t.clone(), .Focus(t) => t.clone(), _ => "" }
+}
+
+test "a word is added, found, changed and deleted" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let b = Shelf {}
+        b.refresh()?
+        assert say_to(mut b, .New { term: true })? == "phrase"
+        assert say_to(mut b, .Save)? == ""
+        assert b.form is .Some(f) && f.problem == "Enter a word or name."
+        let _ = say_to(mut b, .FormPhrase("Їжак"))?
+        assert say_to(mut b, .Save)? == "Added" && b.form is .None && b.shown.len() == 1
+        let _ = say_to(mut b, .New { term: false })?
+        let _ = say_to(mut b, .FormPhrase("btw"))?
+        let _ = say_to(mut b, .FormBody("by the way"))?
+        assert say_to(mut b, .Save)? == "Added"
+        let _ = say_to(mut b, .Search("ЇЖ"))?
+        assert b.shown.len() == 1 && b.entries[b.shown[0]].phrase == "Їжак"
+        let _ = say_to(mut b, .Search(""))?
+        let _ = say_to(mut b, .Tab(.Replacements))?
+        assert b.shown.len() == 1 && b.entries[b.shown[0]].phrase == "btw"
+        let _ = say_to(mut b, .Tab(.All))?
+        let _ = say_to(mut b, .Sort)?
+        assert b.entries[b.shown[0]].phrase == "btw"
+        let id = b.entries[b.shown[0]].id
+        let _ = say_to(mut b, .Edit(id))?
+        let _ = say_to(mut b, .FormPhrase("їжак"))?
+        assert say_to(mut b, .Save)? == "" && b.form is .Some(g) && g.problem.contains("already")
+        let _ = say_to(mut b, .Close)?
+        let _ = say_to(mut b, .Ask(id))?
+        assert b.asking == id && b.entries.len() == 2
+        assert say_to(mut b, .Remove(id))? == "Deleted" && b.entries.len() == 1 && b.asking == 0
+    }
+}
+
+test "a snippet keeps its lines" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let b = Shelf { book: .Snippets }
+        let _ = say_to(mut b, .New { term: false })?
+        let _ = say_to(mut b, .FormPhrase("my sign-off"))?
+        let change = ui.FieldChange { operation: .Paste, selection: Lines.of("").rows[0].selection, text: "Best,\n  A" }
+        assert say_to(mut b, .FormLine(.Change { row: 0, change }))? == "line-1"
+        assert say_to(mut b, .Save)? == "Added" && b.entries[0].body == "Best,\n  A"
+    }
+}

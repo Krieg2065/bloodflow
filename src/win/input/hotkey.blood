@@ -1,0 +1,86 @@
+/// `Hotkey` on Windows: starts and joins the hook thread and drains its event queue.
+namespace tinydictate.win.input
+
+@derive(Copy)
+struct HookRun { port: u64, thread: u64, thread_id: u32 }
+
+const HOOK_IDLE: HookRun = HookRun { port: 0, thread: 0, thread_id: 0 }
+const START_WAIT_MS: u32 = 3000
+const JOIN_WAIT_MS: u32 = 3000
+
+pub layer WinHotkey: tinydictate.platform.Hotkey needs { Kernel, HookSys, HookProcs } {
+    let run: std.cell.Cell<HookRun> = std.cell.Cell.new(HOOK_IDLE)
+    defer hotkey_stop(run)
+    fn start(key: tinydictate.platform.TalkKey) fails { tinydictate.platform.PlatformError } {
+        hotkey_stop(run)
+        run.set(hotkey_start(key)?)
+    }
+    fn stop() { hotkey_stop(run) }
+    fn poll() -> Option<tinydictate.platform.KeyEvent> { hotkey_poll(run.get()) }
+    // Windows asks for no permission.
+    fn access() -> tinydictate.platform.Access { .Fine }
+    fn ask_access(_system: bool) {}
+    fn reopen(_window: bool) -> bool { false }
+}
+
+priv fn hotkey_start(key: tinydictate.platform.TalkKey) -> HookRun needs { Kernel, HookSys, HookProcs } fails { tinydictate.platform.PlatformError } {
+    if key == .CtrlOpt {
+        fail tinydictate.platform.PlatformError { what: "use Ctrl + Option as the talk key on Windows", code: 87 }
+    }
+    let port = Kernel.create_port(std.u64.MAX, 0, 0, 1)
+    if port == 0 { fail win_error("create the hotkey queue") }
+    HookSys.cell_set(CELL_STATE, pack(HookState { key }))
+    HookSys.cell_set(CELL_PORT, port)
+    let thread_id: u32 = 0
+    let thread = Kernel.create_thread(.None, 0, HookProcs.thread(), addr(port), 0, mut thread_id)
+    if thread == 0 {
+        let e = win_error("start the hotkey thread")
+        let _ = Kernel.close_handle(port)
+        fail e
+    }
+    let run = HookRun { port, thread, thread_id }
+    let code = await_ready(port)
+    if code != 0 {
+        hotkey_join(run)
+        fail tinydictate.platform.PlatformError { what: "install the keyboard and mouse hooks", code }
+    }
+    run
+}
+
+/// 0 when both hooks are in, else a Win32 code.
+priv fn await_ready(port: u64) -> i64 needs { Kernel } {
+    let kind: u32 = 0
+    let code: u64 = 0
+    let ov: u64 = 0
+    if Kernel.port_take(port, mut kind, mut code, mut ov, START_WAIT_MS) == 0 { return Kernel.last_error().to_i64() }
+    code.to_i64()
+}
+
+priv fn hotkey_poll(run: HookRun) -> Option<tinydictate.platform.KeyEvent> needs { Kernel } {
+    if run.port == 0 { return .None }
+    let kind: u32 = 0
+    let code: u64 = 0
+    let ov: u64 = 0
+    if Kernel.port_take(run.port, mut kind, mut code, mut ov, 0) == 0 { return .None }
+    event_from_code(kind)
+}
+
+priv fn hotkey_stop(run: std.cell.Cell<HookRun>) needs { Kernel, HookSys } {
+    let now = run.get()
+    if now.port == 0 { return }
+    run.set(HOOK_IDLE)
+    hotkey_join(now)
+}
+
+priv fn hotkey_join(run: HookRun) needs { Kernel, HookSys } {
+    let _ = HookSys.post_thread(run.thread_id, WM_QUIT, 0, 0)
+    let exited = Kernel.wait(run.thread, JOIN_WAIT_MS) == 0
+    let _ = Kernel.close_handle(run.thread)
+    // A thread that would not end may still post, so its port has to outlive it.
+    if exited { let _ = Kernel.close_handle(run.port) }
+}
+
+pub fn win_error(what: str) -> tinydictate.platform.PlatformError needs { Kernel } {
+    let code = Kernel.last_error().to_i64()
+    tinydictate.platform.PlatformError { what: what.clone(), code }
+}

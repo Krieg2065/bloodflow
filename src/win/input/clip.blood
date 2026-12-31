@@ -1,0 +1,161 @@
+/// `Clip` on Windows: borrows the clipboard and presses Ctrl shortcuts.
+namespace tinydictate.win.input
+
+pub shareable extern service ClipMore {
+    fn stamp() -> u32 = "GetClipboardSequenceNumber"
+    fn next_format(after: u32) -> u32 = "EnumClipboardFormats"
+    fn get(format: u32) -> u64 = "GetClipboardData"
+    fn size(mem: u64) -> u64 = "GlobalSize"
+    fn register(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW"
+    fn put_bytes(to: Option<Addr>, @ptr from: [u8], bytes: u64) = "RtlMoveMemory"
+    fn take_bytes(@ptr mut to: [u8], from: Option<Addr>, bytes: u64) = "RtlMoveMemory"
+}
+
+priv struct KeptFormat { format: u32, bytes: Vec<u8> }
+
+priv struct KeptClip {
+    kept: bool = false
+    formats: Vec<KeptFormat> = []
+}
+
+const MAX_KEPT_BYTES: u64 = 67_108_864
+/// Windows' own names for "do not store or sync this", which clipboard managers follow too.
+const PRIVATE_MARKS: [str; 3] = ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"]
+
+/// Formats whose handle is not plain memory: bitmaps, metafiles, palettes and private ones. Windows makes
+/// bitmaps again from the DIB, which is memory.
+pub fn is_memory_format(format: u32) -> bool {
+    let handle = format == 2 || format == 3 || format == 9 || format == 14
+    !handle && !(format >= 0x80 && format <= 0x8E) && !(format >= 0x200 && format <= 0x3FF)
+}
+
+/// Runs `body` with the clipboard open, or gives `.None`.
+priv fn with_clipboard<R>(body: () -> R) -> Option<R> needs { ClipSys, Kernel } {
+    // An owner window, because a clipboard emptied without one may refuse new data.
+    let owner = ClipSys.create_window(0, wide("STATIC"), wide(""), 0, 0, 0, 0, 0, HWND_MESSAGE, 0, 0, 0)
+    if owner == 0 { return .None }
+    defer { let _ = ClipSys.destroy_window(owner) }
+    if !open_clipboard(owner) { return .None }
+    defer { let _ = ClipSys.close() }
+    .Some(body())
+}
+
+/// A copy of one format's memory; empty when there is none or it is larger than `cap`.
+priv fn read_format(format: u32, cap: u64) -> Vec<u8> needs { ClipSys, ClipMore } {
+    let mem = ClipMore.get(format)
+    let size = if mem == 0 { 0 } else { ClipMore.size(mem) }
+    if size == 0 || size > cap { return [] }
+    let at = ClipSys.lock(mem)
+    if at == 0 { return [] }
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    ClipMore.take_bytes(mut bytes, addr(at), size)
+    let _ = ClipSys.unlock(mem)
+    bytes
+}
+
+priv fn write_format(format: u32, bytes: [u8]) -> bool needs { ClipSys, ClipMore } {
+    let mem = ClipSys.alloc(GMEM_MOVEABLE, bytes.len())
+    if mem == 0 { return false }
+    let at = ClipSys.lock(mem)
+    if at == 0 {
+        let _ = ClipSys.free(mem)
+        return false
+    }
+    ClipMore.put_bytes(addr(at), bytes, bytes.len())
+    let _ = ClipSys.unlock(mem)
+    if ClipSys.set(format, mem) != 0 { return true }
+    // Still ours, since Windows did not take it.
+    let _ = ClipSys.free(mem)
+    false
+}
+
+/// UTF-16 up to the first NUL, from the raw memory of a text format.
+pub fn text_from_memory(bytes: [u8]) -> str {
+    let units: Vec<u16> = []
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        let unit = bytes[i].to_u16() | bytes[i + 1].to_u16() << 8
+        if unit == 0 { break }
+        units.push(unit)
+        i += 2
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+pub fn memory_of_text(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for unit in wide(s) {
+        out.push((unit & 0xFF).to_u8())
+        out.push((unit >> 8).to_u8())
+    }
+    out
+}
+
+priv fn read_all() -> KeptClip needs { ClipSys, ClipMore } {
+    let found = KeptClip { kept: true }
+    let total: u64 = 0
+    let seen: u64 = 0
+    let format = ClipMore.next_format(0)
+    while format != 0 {
+        seen += 1
+        if is_memory_format(format) {
+            let bytes = read_format(format, MAX_KEPT_BYTES)
+            total += bytes.len()
+            if total > MAX_KEPT_BYTES { return KeptClip {} }
+            if bytes.len() > 0 { found.formats.push(KeptFormat { format, bytes: move bytes }) }
+        }
+        format = ClipMore.next_format(format)
+    }
+    // Only things we cannot copy: borrowing the clipboard would lose them.
+    if seen > 0 && found.formats.len() == 0 { return KeptClip {} }
+    found
+}
+
+priv fn drop_kept(move state: std.sync.Shared<std.sync.Mutex<KeptClip>>) { std.sync.Shared.release_mutex(move state) }
+
+pub layer WinClip: tinydictate.platform.Clip needs { Kernel, HookSys, FocusSys, ClipSys, ClipMore } {
+    let state: std.sync.Shared<std.sync.Mutex<KeptClip>> = std.sync.Shared.new_mutex<KeptClip>(KeptClip {})
+    defer drop_kept(move state)
+
+    fn stamp() -> u64 { ClipMore.stamp().to_u64() }
+    fn text() -> Option<str> {
+        let bytes = with_clipboard<Vec<u8>>({ => read_format(CF_UNICODETEXT, tinydictate.platform.MAX_CLIP_BYTES * 2) }) ?? []
+        let text = text_from_memory(bytes)
+        if text.is_empty() || text.len() > tinydictate.platform.MAX_CLIP_BYTES { .None } else { .Some(text) }
+    }
+    fn keep() -> bool {
+        let found = with_clipboard<KeptClip>({ => read_all() }) ?? KeptClip {}
+        let ok = found.kept
+        std.sync.Shared.with_mutex<KeptClip, ()>(state, { mut s => s = found.clone() })
+        ok
+    }
+    fn put_back() {
+        let kept = std.sync.Shared.with_mutex<KeptClip, KeptClip>(state, { mut s => std.mem.replace(mut s, KeptClip {}) })
+        if !kept.kept { return }
+        let _ = with_clipboard<()>({ =>
+            let _ = ClipSys.empty()
+            for f in kept.formats { let _ = write_format(f.format, f.bytes) }
+        })
+    }
+    fn put(text: str) fails { tinydictate.platform.PlatformError } {
+        let done = with_clipboard<bool>({ =>
+            let _ = ClipSys.empty()
+            for mark in PRIVATE_MARKS { let _ = write_format(ClipMore.register(wide(mark)), [0, 0, 0, 0]) }
+            write_format(CF_UNICODETEXT, memory_of_text(text))
+        }) ?? false
+        if !done { fail tinydictate.platform.PlatformError { what: "The clipboard is in use by another program.", code: 0 } }
+    }
+    fn press(keys: tinydictate.platform.ClipKeys) fails { tinydictate.platform.PlatformError } {
+        // Lifting a held Alt without this would open the program's menu bar.
+        let _ = send_keys(mask_tap())
+        type_keys(ctrl_keys(match keys { .Copy => 'C', .Paste => 'V', .Undo => 'Z' }))?
+    }
+}
+
+/// Ctrl and one letter, pressed and let go.
+pub fn ctrl_keys(letter: u32) -> Vec<KeyInput> {
+    [
+        key_input(VK_LCONTROL, 0, 0), key_input(letter, 0, 0),
+        key_input(letter, 0, KEYEVENTF_UP), key_input(VK_LCONTROL, 0, KEYEVENTF_UP),
+    ]
+}
