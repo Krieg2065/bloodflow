@@ -1,0 +1,79 @@
+/// Raising the English pieces, on a made-up pack and on the real one.
+namespace tinydictate.asr
+
+priv fn put_name(mut out: Vec<u8>, name: str) {
+    out.push(name.len().to_u8())
+    out.push(0)
+    out.append_copy(std.bytes.of_str(name))
+}
+
+priv fn put_number(mut out: Vec<u8>, n: u32) { for b in 0..4 { out.push(((n >> (b * 8).to_u32()) & 0xFF).to_u8()) } }
+
+/// Two shared pieces and two languages of four pieces each.
+priv fn small_pack() -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("TEST")
+    put_number(mut out, 2)
+    put_name(mut out, "shared")
+    put_number(mut out, 2)
+    put_name(mut out, "lang_size")
+    put_number(mut out, 4)
+    put_number(mut out, 2)
+    for (key, code) in [("lang.0", "ru"), ("lang.1", "en")] { put_name(mut out, key); put_name(mut out, code) }
+    put_number(mut out, 2)
+    // Packed: two rows of three in groups of two, four bits each.
+    put_name(mut out, "a.weight")
+    out.push(1)
+    out.push(2)
+    put_number(mut out, 2)
+    put_number(mut out, 3)
+    out.push(4)
+    put_number(mut out, 2)
+    out.push(1)
+    while out.len() % 4 != 0 { out.push(0) }
+    for _ in 0..4 { out.push(7) }
+    for _ in 0..8 { out.push(9) }
+    put_name(mut out, NUMBERS)
+    out.push(0)
+    out.push(1)
+    put_number(mut out, 10)
+    while out.len() % 4 != 0 { out.push(0) }
+    for _ in 0..10 { put_number(mut out, 1.0f32.to_bits()) }
+    put_number(mut out, 10)
+    for piece in ["<blk>", "sh", "да", "xy", "<dup:ru:,>", "ё", "de", "p", "7", "<dup:en:,>"] { put_name(mut out, piece) }
+    out
+}
+
+test "only the pieces of English words are raised" {
+    let before = small_pack()
+    let after = before.clone()
+    assert lean_to_english(mut after, 2.0)? == 1 && after.len() == before.len()
+    let changed: Vec<u64> = []
+    for i in 0..before.len() { if before[i] != after[i] { changed.push(i) } }
+    assert changed.len() > 0 && changed[changed.len() - 1] - changed[0] < 4
+    let at = changed[0] / 4 * 4
+    assert std.f32.from_bits(std.bytes.load_u32_le(after, at)) == 3.0
+}
+
+test "a pack that ends anywhere too soon is refused and does no harm" {
+    let whole = small_pack()
+    for len in 0..whole.len() {
+        let part = whole.slice(0, len)
+        assert (try lean_to_english(mut part, 2.0)).is_err()
+        assert part == whole.slice(0, len)
+    }
+    let wild = whole.clone()
+    for i in 4..wild.len() { wild[i] = 0xFF }
+    assert (try lean_to_english(mut wild, 2.0)).is_err()
+}
+
+test "the built-in pack can be raised, and still knows its languages" {
+    provide { Engine, std.sys.Host } {
+        let pack = std.sys.Fs.read("assets/models/en-ru-uk.tzf")?
+        assert lean_to_english(mut pack, LEAN)? > 800
+        let m = Model.load_leaning(bundled())?
+        defer Model.close(move m)
+        assert m.languages() == ["en", "ru", "uk"] && m.para_error() == ""
+        let audio = tinydictate.core.parse_wav(std.sys.Fs.read("tests/audio/hello.wav")?)?
+        assert std.text.lower(tinydictate.core.recording_text(m.transcribe(audio, "en", Hints {})?, "en")).contains("this is a test")
+    }
+}

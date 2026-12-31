@@ -68,7 +68,7 @@ priv fn quietest(sound: [f32]) -> u64 {
     best
 }
 
-priv fn hear_turns(w: Worker, mut b: Bench, generation: u64, d: Dictation) -> Option<Command> needs { tinydictate.asr.Engine } {
+priv fn hear_turns(w: Worker, mut b: Bench, generation: u64, d: Dictation) -> Option<Command> needs { tinydictate.asr.Engine, std.sys.Fs } {
     let near = Turns.new(.Me, d)
     let far = Turns.new(.Others, d)
     loop {
@@ -97,14 +97,14 @@ priv fn hear_turns(w: Worker, mut b: Bench, generation: u64, d: Dictation) -> Op
 }
 
 /// Returns why recognition is over, or "".
-priv fn hear_voice(w: Worker, mut b: Bench, generation: u64, d: Dictation, mut t: Turns, samples: [f32]) -> str needs { tinydictate.asr.Engine } {
+priv fn hear_voice(w: Worker, mut b: Bench, generation: u64, d: Dictation, mut t: Turns, samples: [f32]) -> str needs { tinydictate.asr.Engine, std.sys.Fs } {
     let trouble = if t.add(samples) { take_down(w, mut b, generation, d, mut t) } else { "" }
     report(w, generation, .Taken { voice: t.voice, ms: (t.before + t.sound.len().to_i64()) / PER_MS })
     trouble
 }
 
 /// Finds the turn's language and reports its lines.
-priv fn take_down(w: Worker, mut b: Bench, generation: u64, d: Dictation, mut t: Turns) -> str needs { tinydictate.asr.Engine } {
+priv fn take_down(w: Worker, mut b: Bench, generation: u64, d: Dictation, mut t: Turns) -> str needs { tinydictate.asr.Engine, std.sys.Fs } {
     let before = t.before
     let loud = t.loud
     let sound = t.take_turn()
@@ -130,7 +130,7 @@ priv fn take_down(w: Worker, mut b: Bench, generation: u64, d: Dictation, mut t:
 
 /// A pack that can't be opened costs its language, not the meeting: the turn is taken down in the first one.
 priv fn take_text(w: Worker, mut b: Bench, sound: [f32], mut t: Turns, hints: tinydictate.asr.Hints) -> Vec<str>
-    needs { tinydictate.asr.Engine } fails { tinydictate.asr.AsrError }
+    needs { tinydictate.asr.Engine, std.sys.Fs } fails { tinydictate.asr.AsrError }
 {
     if (try b.rack.fetch(w.config, t.pack)) is .Err(e) {
         report(w, 0, .Refused { pack: t.pack.clone(), why: e.what.clone() })

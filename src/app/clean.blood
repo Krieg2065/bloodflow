@@ -93,6 +93,8 @@ priv fn App.clean_service(a: App) -> Option<tinydictate.ai.Config> {
 /// Keeps the text back when a model should look at it. False: it can go in at once.
 pub fn App.hold(mut a: App, generation: u64, heard: str, decode_ms: u64) -> bool {
     // Who writes to an AI or in a terminal wants the words as they were said.
+    // The models are told one language, which would be wrong for a part of this text.
+    if !a.current.mixed.is_empty() { return false }
     if a.current.place.kind == .Prompt || !a.current.place.lines { return false }
     let ai = a.clean_service()
     if ai is .None && a.local_model() is .None { return false }

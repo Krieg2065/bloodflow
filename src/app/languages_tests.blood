@@ -67,3 +67,32 @@ test "the language heard replaces what was typed, shows on the indicator and is 
         assert App.load(dir.path()).settings.language == "uk"
     }
 }
+
+/// What is typed for a dictation that held these languages, the last one English.
+priv fn typed_for(dir: str, languages: Vec<str>, said: str) -> str
+    needs { Fake, std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
+{
+    let a = App.load(dir)
+    a.rules = tinydictate.flow.Rules { cleanup: true }
+    a.phase = Phase.Finalizing
+    a.current = Current { generation: 1, revision: a.revision, target: .Some(tinydictate.platform.Typer.focus()) }
+    if languages.len() > 1 { a.on_update(tinydictate.core.Event { generation: 1, update: .Mixed(languages.clone()) }) }
+    let before = Fake.peek().document.len()
+    a.on_update(tinydictate.core.Event { generation: 1, update: .Final { text: said.clone(), decode_ms: 9 } })
+    // The next dictation starts afresh.
+    if !a.current.mixed.is_empty() { return "still mixed" }
+    let document = Fake.peek().document.clone()
+    document[before..].trim()
+}
+
+test "a text in several languages gets only the rules that fit all of them" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // "um" fills a pause in English and is a word in German.
+        let said = "Wir treffen uns um elf. See you later."
+        assert typed_for(dir.path(), ["de", "en"], said) == said
+        assert typed_for(dir.path(), ["en"], said) == "Wir treffen uns elf. See you later."
+        assert typed_for(dir.path(), ["ru", "en"], "Мы, эээ, готовы. See you, um, later.") == "Мы готовы. See you later."
+    }
+}

@@ -27,6 +27,8 @@ pub enum Update {
     Refused { pack: str, why: str }
     /// Another language than before is spoken. What was shown is replaced by the texts that follow.
     Speaks(str)
+    /// The dictation holds stretches in several languages, these so far.
+    Mixed(Vec<str>)
     /// All the text so far, replacing the previous `Text`.
     Text(str)
     /// The dictation is over. `""` means nothing was said: remove whatever was typed.

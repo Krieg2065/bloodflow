@@ -34,6 +34,10 @@ pub fn Model.load(config: ModelConfig) -> Model needs { Engine } fails { AsrErro
     let .Some(ptr) = found else {
         fail AsrError { what: error_text(err, "speech model could not be loaded") }
     }
+    ready_model(ptr, config)
+}
+
+priv fn ready_model(ptr: ModelPtr, config: ModelConfig) -> Model needs { Engine } {
     let para_error = load_para(ptr, config.para_path)
     Engine.set_threads(ptr, std.num.max(config.threads, 1))
     Model { ptr, beam: config.beam, para_error }
