@@ -30,7 +30,7 @@
 
   <main id="main">
     <section class="hero">
-      <p class="tag"><b>Alpha</b> Free and open source</p>
+      <p class="tag"><b>Alpha</b> <span>Free and open source</span> <span>Built in <a href="https://github.com/anomalyco/blood">Blood</a> by Anomaly</span></p>
       <h1>Hold two keys. <em>Say it.</em></h1>
       <p class="lead">BloodFlow types what you say, right where your cursor is. Your speech is recognised on your own computer, and there is no account.</p>
       <div class="get">
@@ -58,6 +58,14 @@
           <span class="key"><i class="mac-key">⌥</i><span class="mac-key">option</span><i class="win-key">⊞</i><span class="win-key">Win</span></span>
           <span class="press">Press and hold</span>
         </button>
+      </div>
+    </section>
+
+    <section class="film" id="film" aria-labelledby="film-title">
+      <h2 id="film-title">See it <em>in 48 seconds.</em></h2>
+      <div class="screen">
+        <video id="video" src="/launch.mp4" poster="/img/launch.webp" width="1280" height="720" controls playsinline preload="none" aria-label="BloodFlow's launch video"></video>
+        <button id="play" type="button" hidden aria-label="Play the launch video"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.2v13.6L19 12z"/></svg></button>
       </div>
     </section>
 

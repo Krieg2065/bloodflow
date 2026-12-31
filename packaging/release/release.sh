@@ -40,8 +40,12 @@ grep -qF "\"$($here/key.sh public)\"," "$trust" || die "the key in the keychain 
 [ -z "$(git status --porcelain)" ] || die "there are changes that are not committed"
 gh api "repos/$GH_REPO/commits/$head" --jq .sha >/dev/null 2>&1 || die "push this commit to $GH_REPO first"
 state=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || echo none)
-# The Windows files of an earlier run for the same commit are as good as new ones.
-ready=$(gh release view "$tag" --json targetCommitish,assets --jq "select(.targetCommitish == \"$head\") | .assets[].name | select(endswith(\"-setup.exe\"))" 2>/dev/null || true)
+# The Windows files of an earlier run are as good as new ones, unless something they are made of has changed since.
+ready=""
+if [ "$state" = true ]; then
+    made=$(gh release view "$tag" --json targetCommitish,assets --jq 'select([.assets[].name] | any(endswith("-SHA256SUMS.txt"))) | .targetCommitish')
+    if [ -n "$made" ] && git diff --quiet "$made" "$head" -- . ':!site' ':!docs' ':!README.md' ':!.github' ':!packaging/release' ':!packaging/mac' 2>/dev/null; then ready=1; fi
+fi
 [ "$state" != false ] || die "$version is published already"
 
 mkdir -p "$work"
@@ -56,6 +60,10 @@ if [ "$state" = none ]; then
     step "A draft release"
     gh release create "$tag" --draft --target "$head" --title "BloodFlow $version (alpha)" --notes-file "$notes" >/dev/null
 else
+    # First, or the next run could take old files for new ones.
+    if [ $windows = 1 ] && [ -z "$ready" ]; then
+        for name in setup.exe windows-x64.zip SHA256SUMS.txt; do gh release delete-asset "$tag" "BloodFlow-$version-$name" --yes 2>/dev/null || true; done
+    fi
     gh release edit "$tag" --draft --target "$head" --title "BloodFlow $version (alpha)" --notes-file "$notes" >/dev/null
 fi
 
@@ -94,9 +102,15 @@ fi
 
 step "Sources"
 git archive --format=tar.gz --prefix="BloodFlow-$version/" -o "$work/BloodFlow-$version-source.tar.gz" "$head"
-# Linked into the program, so its source belongs to it.
+# Linked into the program, so its source belongs to it. Without its folder of language models, 1.3 GB: they are no source,
+# and the ones in the program are in the archive above.
 asr=$(sed -n 's/^commit: *//p' vendor/TINYASR.txt)
-curl -fsSL --proto '=https' -A BloodFlow -o "$work/tinyasr-${asr:0:12}-source.tar.gz" "https://github.com/dkaraush/tinyasr/archive/$asr.tar.gz"
+kept="build/release/tinyasr-$asr.tar.gz"
+if [ ! -f "$kept" ]; then
+    curl -fsSL --proto '=https' -A BloodFlow -o "$kept.part" "https://github.com/dkaraush/tinyasr/archive/$asr.tar.gz"
+    mv "$kept.part" "$kept"
+fi
+tar -czf "$work/tinyasr-${asr:0:12}-source.tar.gz" --exclude '*/models/*.tzf.gz' "@$kept"
 
 if [ $windows = 1 ]; then
     if [ -n "$run" ]; then
@@ -104,7 +118,8 @@ if [ $windows = 1 ]; then
         gh run watch "$run" --exit-status --interval 15 >/dev/null || die "the build on GitHub failed: $project/actions/runs/$run"
     fi
     gh release download "$tag" --pattern "BloodFlow-$version-setup.exe" --pattern "BloodFlow-$version-windows-x64.zip" --pattern "BloodFlow-$version-SHA256SUMS.txt" --dir "$work"
-    (cd "$work" && shasum -a 256 -c "BloodFlow-$version-SHA256SUMS.txt" && mv "BloodFlow-$version-SHA256SUMS.txt" "../windows-sums.txt")
+    # Made on Windows, with its line ends.
+    (cd "$work" && tr -d '\r' < "BloodFlow-$version-SHA256SUMS.txt" | shasum -a 256 -c - && mv "BloodFlow-$version-SHA256SUMS.txt" "../windows-sums.txt")
 fi
 
 step "Release data"

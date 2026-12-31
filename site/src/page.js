@@ -77,3 +77,15 @@ function draw(ms) {
 }
 new ResizeObserver(fit).observe(canvas);
 new IntersectionObserver(([e]) => { const back = e.isIntersecting && !seen; seen = e.isIntersecting; if (back && !calm) requestAnimationFrame(draw); }).observe(canvas);
+
+// The video: one big button until it plays, then the browser's own controls. Without this script the controls are there
+// from the start. Nothing of the film is loaded before.
+const video = document.getElementById("video"), play = document.getElementById("play");
+video.controls = false;
+play.hidden = false;
+play.addEventListener("click", () => {
+  play.hidden = true;
+  video.controls = true;
+  video.focus();
+  video.play();
+});
