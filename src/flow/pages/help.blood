@@ -41,7 +41,7 @@ pub fn draw_help(s: Flow, mut v: ui.View<Msg>, p: Palette) {
             rule(mut v, p, "r1")
             tip(mut v, p, "detect", "Finding the language by listening", "With more than one ticked, BloodFlow listens to the first two seconds or so and checks again at the end. The letters on the indicator show which one it hears. After a very short dictation it stays with the last language.")
             rule(mut v, p, "r2")
-            tip(mut v, p, "mixed", "One language for each dictation", "A sentence that mixes two languages comes out in one of them. Let go of the key between them. If languages that sound alike are mixed up, choose one in the menu or in Settings.")
+            tip(mut v, p, "mixed", "Changing language while you speak", "With only English, Italian, Russian or Ukrainian ticked, finish the sentence, pause briefly and go on in the other language. In other languages, let go of the key between them. A sentence that mixes two languages comes out in one of them.")
         }
         section(mut v, p, "keys", "Shortcuts") { mut v => draw_shortcuts(s, mut v, p) }
         section(mut v, p, "wrong", "When something goes wrong") { mut v =>

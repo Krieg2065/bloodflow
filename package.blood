@@ -1,7 +1,7 @@
 Package {
     name: "tinydictate"
     entry: "tinydictate.main"
-    version: "0.6.2"
+    version: "0.6.3"
     src: "src"
     windows: Windows {
         icon: "assets/BloodFlow.ico"

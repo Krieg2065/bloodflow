@@ -3,7 +3,7 @@
 namespace tinydictate.update
 
 /// The same as in package.blood; the build scripts refuse to build when they differ.
-pub const VERSION: str = "0.6.2"
+pub const VERSION: str = "0.6.3"
 
 /// GitHub's address for a file of the newest release. It keeps working when the project is renamed.
 pub const FEED: str = "https://github.com/Krieg2065/bloodflow/releases/latest/download/release.json"
