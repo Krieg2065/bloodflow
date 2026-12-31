@@ -121,7 +121,7 @@ jobs:
           blood build tinydictate.win.clean_bench.main -o build/clean-bench.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-CimInstance Win32_Processor | Format-List Name, NumberOfCores, NumberOfLogicalProcessors | Out-Host
-          python -u tests/win_model_test.py (Get-Item dist/BloodFlow-*-setup.exe).FullName build/clean-bench.exe tests/format/tuned.tsv tests/clean/cases.tsv
+          python -u tests/win_model_test.py (Get-Item dist/BloodFlow-*-setup.exe).FullName build/clean-bench.exe tests/format/tuned.tsv tests/format/unseen.tsv tests/clean/cases.tsv
           exit $LASTEXITCODE
 
       - name: Paste into a browser, for real
