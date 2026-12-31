@@ -1,13 +1,19 @@
 // The window must come back after a system prompt has taken the front, as macOS's permission prompts do. Uses the
 // app's own shell code with a plain window, and a second process in the prompt's place: no permission is touched.
-// Run by tests/mac/run.sh. It takes the front for about four seconds.
+// Run by tests/mac/run.sh. It takes the front for about seven seconds.
 #import <AppKit/AppKit.h>
 #import "../../src/mac/native/td_mac.h"
 
-static void turn_for(double seconds) {
+// Whether the app was in the Dock after every poll.
+static bool turn_for(double seconds) {
     NSDate *until = [NSDate dateWithTimeIntervalSinceNow:seconds];
     uint32_t kind, id;
-    while (until.timeIntervalSinceNow > 0) (void)td_mac_shell_poll(15, &kind, &id);
+    bool in_dock = true;
+    while (until.timeIntervalSinceNow > 0) {
+        (void)td_mac_shell_poll(15, &kind, &id);
+        in_dock = in_dock && NSApp.activationPolicy == NSApplicationActivationPolicyRegular;
+    }
+    return in_dock;
 }
 
 // The indicator in `state`, and what a click on it reports.
@@ -72,7 +78,7 @@ int main(int argc, const char **argv) {
         failed += check(indicator(2).ignoresMouseEvents, "after Stop it lets clicks through again");
         td_mac_hud(0, 0);
         NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(200, 200, 600, 400)
-                                                       styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                                       styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
                                                          backing:NSBackingStoreBuffered
                                                            defer:NO];
         window.releasedWhenClosed = NO;
@@ -93,6 +99,12 @@ int main(int argc, const char **argv) {
         turn_for(0.2);
         failed += check(behind && in_front() && window.isKeyWindow, "a window behind another app comes to the front when asked for");
         [other waitUntilExit];
+        [window performMiniaturize:nil];
+        bool in_dock = turn_for(1.5);
+        failed += check(window.isMiniaturized && in_dock, "a minimised window keeps the app in the Dock");
+        td_mac_shell_raise();
+        in_dock = turn_for(1.5);
+        failed += check(!window.isMiniaturized && window.isVisible && window.isKeyWindow && in_dock, "and comes back when asked for");
         [window close];
         turn_for(0.3);
         failed += check(NSApp.activationPolicy == NSApplicationActivationPolicyAccessory, "closing the window removes the Dock icon");

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds and runs the native tests: `run.sh sound` anywhere, `run.sh window` in a logged-in session (it takes the
-# front for about four seconds), without a name all three. `run.sh keys` tests the talk key's listener and its
+# front for about seven seconds), without a name all three. `run.sh keys` tests the talk key's listener and its
 # permission with made-up events, anywhere. `run.sh meeting` records made-up speech in about a
 # minute. `run.sh bar FOLDER` works the top bar of a real window for 15 seconds and leaves pictures in FOLDER.
 # `run.sh words MODEL` sends made-up speech through recogniser, rules and clean-up MODEL (a file); needs build/helper.

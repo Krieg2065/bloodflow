@@ -99,10 +99,12 @@ static void take_back_delegate(void) {
 
 // MARK: Window
 
-// The app's own window, if one is open: not the indicator, the menu-bar item or a dialog.
+// The app's own window, if one is open: not the indicator, the menu-bar item or a dialog. macOS says of every minimised
+// window that it cannot become the main one, so that is asked only of a visible window.
 static NSWindow *open_window(void) {
     for (NSWindow *w in NSApp.windows) {
-        if ((w.isVisible || w.isMiniaturized) && ![w isKindOfClass:NSPanel.class] && w.canBecomeMainWindow) return w;
+        if ([w isKindOfClass:NSPanel.class]) continue;
+        if (w.isMiniaturized || (w.isVisible && w.canBecomeMainWindow)) return w;
     }
     return nil;
 }
