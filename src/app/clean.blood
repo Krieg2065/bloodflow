@@ -59,7 +59,12 @@ pub struct Cleaner {
 
 /// The helper program lies next to BloodFlow itself.
 pub fn App.helper_path(a: App) -> str {
-    std.path.join(std.path.parent(a.program) ?? ".", if std.os.target() is .Windows { "bloodflow-clean.exe" } else { "bloodflow-clean" })
+    std.path.join(folder_of(a.program), if std.os.target() is .Windows { "bloodflow-clean.exe" } else { "bloodflow-clean" })
+}
+
+/// `std.path` knows only "/", and Windows gives "C:\\Programs\\BloodFlow\\BloodFlow.exe".
+priv fn folder_of(program: str) -> str {
+    std.path.parent(if program.contains("/") { program.clone() } else { program.replace("\\", "/") }) ?? "."
 }
 
 pub fn App.models_dir(a: App) -> str { std.path.join(a.dir, "clean-models") }

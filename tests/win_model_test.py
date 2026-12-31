@@ -10,6 +10,13 @@ import json, os, pathlib, sqlite3, subprocess, sys, time
 
 APP = pathlib.Path(os.environ["LOCALAPPDATA"]) / "Programs/BloodFlow"
 DATA = pathlib.Path(os.environ["APPDATA"]) / "BloodFlow"
+LOG = DATA / "BloodFlow.log"
+
+
+def over():
+    """The log says that the model was tried, or why there is none."""
+    steps = [line.split("cleaner model: ")[1] for line in LOG.read_text(encoding="utf-8").splitlines() if "cleaner model: " in line] if LOG.exists() else []
+    return bool(steps) and steps[-1] not in ("downloading", "checking", "converting", "trying")
 
 
 def models():
@@ -28,9 +35,10 @@ def main():
     subprocess.run([setup, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], check=True)
     subprocess.run(["taskkill", "/F", "/IM", "BloodFlow.exe"], capture_output=True)
     began = time.time()
-    app = subprocess.Popen([str(APP / "BloodFlow.exe")])
+    # From another folder, as at login: it once looked for its helper in the folder it was started from.
+    app = subprocess.Popen([str(APP / "BloodFlow.exe")], cwd=os.environ["SystemRoot"])
     seen = ""
-    while time.time() - began < 900 and not any(m[2] for m in models()):
+    while time.time() - began < 900 and not over():
         now = ", ".join(f"{p.name} {p.stat().st_size // 1_000_000} MB" for p in sorted((DATA / "clean-models").glob("*")))
         if now != seen:
             print(f"{time.time() - began:5.0f} s  {now}", flush=True)
@@ -38,11 +46,12 @@ def main():
         if app.poll() is not None:
             break
         time.sleep(3)
+    # On Windows nobody else can read the database while the app runs.
+    subprocess.run(["taskkill", "/F", "/IM", "BloodFlow.exe"], capture_output=True)
+    time.sleep(2)
     found = models()
     print(f"after {time.time() - began:.0f} s the app has: {found}")
-    log = DATA / "BloodFlow.log"
-    print(log.read_text(encoding="utf-8") if log.exists() else "no log")
-    subprocess.run(["taskkill", "/F", "/IM", "BloodFlow.exe"], capture_output=True)
+    print(LOG.read_text(encoding="utf-8") if LOG.exists() else "no log")
     if not found or not found[0][2]:
         sys.exit("BAD: the app did not get its model ready")
     print(f"ok  the app fetched and tried its model: {found[0][2]}, {found[0][3]} ms a sentence", flush=True)

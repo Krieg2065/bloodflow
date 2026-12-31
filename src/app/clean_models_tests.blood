@@ -18,6 +18,23 @@ priv fn arrives(a: App, w: tinydictate.clean.Wanted, now: tinydictate.platform.D
     tinydictate.lang.FakeNet.set(s)
 }
 
+test "the helper is looked for next to the program, on Windows too" {
+    assert folder_of("C:\\Users\\Zoë\\Programs\\BloodFlow\\BloodFlow.exe") == "C:/Users/Zoë/Programs/BloodFlow"
+    assert folder_of("/Applications/BloodFlow.app/Contents/MacOS/BloodFlow") == "/Applications/BloodFlow.app/Contents/MacOS"
+}
+
+test "a missing helper is told, not hidden" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-model")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = fresh(dir.path())?
+        std.sys.Fs.remove(a.helper_path())?
+        some_turns(mut a, mut flow)
+        assert flow.status.clean.problem.contains("bloodflow-clean") && tinydictate.lang.FakeNet.look().loads.len() == 0
+        assert std.sys.Fs.read_text(std.path.join(dir.path(), "BloodFlow.log"))?.contains("cleaner model: A part of BloodFlow is missing")
+    }
+}
+
 test "the usual model comes by itself, once, and is used" {
     provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
         let dir = std.test.TempDir.with_prefix("td-model")?

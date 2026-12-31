@@ -48,6 +48,7 @@ pub fn App.models_turn(mut a: App, mut flow: tinydictate.flow.Flow)
     if flow.cleaning.rev == 0 { return }
     if !a.clean.tidied { a.tidy_models(flow.cleaning) }
     let before = a.model_step()
+    let was = a.model_stage()
     if std.mem.replace(mut a.clean.fetch, .None) is .Some(old) {
         let job = old
         if job.alone && job.step == .Loading && a.clean.now.mode != .Local {
@@ -55,9 +56,13 @@ pub fn App.models_turn(mut a: App, mut flow: tinydictate.flow.Flow)
             tinydictate.platform.Downloads.cancel(job.load)
         } else if a.advance_model(mut job, mut flow) { a.clean.fetch = .Some(job) }
     } else if a.may_fetch_alone() {
-        a.fetch_model(tinydictate.clean.builtin(), true, mut flow)
+        if file_there(a.helper_path()) { a.fetch_model(tinydictate.clean.builtin(), true, mut flow) }
+        else { a.no_model("A part of BloodFlow is missing: ${std.path.file_name(a.helper_path()) ?? ""}. Install BloodFlow again.", true) }
     }
-    if a.model_step() != before { flow.stale = true }
+    if a.model_step() != before {
+        flow.stale = true
+        a.log_model(was)
+    }
 }
 
 /// Changes when there is something new to draw.
@@ -66,9 +71,22 @@ priv fn App.model_step(a: App) -> str {
     "${j.step} ${j.bytes / 4_000_000} ${a.clean.problem}"
 }
 
+/// What is being done with a new model, or why it did not work. Our own words only, so it may be logged.
+priv fn App.model_stage(a: App) -> str {
+    if a.clean.fetch is .Some(j) {
+        return match j.step { .Loading => "downloading", .Checking => "checking", .Converting => "converting", .Trying => "trying" }
+    }
+    if a.clean.problem == "" { "done" } else { a.clean.problem.clone() }
+}
+
+priv fn App.log_model(a: App, was: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = a.model_stage()
+    if now != was { a.log(.CleanerModel { stage: now }) }
+}
+
 priv fn App.may_fetch_alone(a: App) -> bool needs { std.sys.Fs } {
     a.clean.now.wants_builtin() && a.phase != Phase.Loading && a.phase != Phase.Unavailable && !a.busy() && std.perf.now_ns() >= a.clean.again_ns
-        && tinydictate.flow.knows_some_language(a.settings) && file_there(a.helper_path())
+        && tinydictate.flow.knows_some_language(a.settings)
 }
 
 priv fn file_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
