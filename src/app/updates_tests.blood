@@ -87,6 +87,21 @@ test "the same or an older version changes nothing, and it does not ask again so
     }
 }
 
+test "whenever the window is drawn again, it already knows the news" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-update")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = started(dir.path())?
+        feed_answers(200, feed(tinydictate.update.VERSION))
+        flow.stale = false
+        a.update_turn(mut flow)
+        assert flow.stale && flow.status.update.step == .Asking
+        flow.stale = false
+        a.update_turn(mut flow)
+        assert flow.stale && flow.status.update.step == .Rest && flow.status.update.newest
+    }
+}
+
 test "a bad signature, no network and an error leave everything as it is" {
     for case in 0..4u64 {
         provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {

@@ -107,7 +107,11 @@ pub fn App.update_turn(mut a: App, mut flow: tinydictate.flow.Flow)
             } else if restart || a.may_replace_now() { a.install_update(true) }
         }
     }
-    if a.update_mark() != before { flow.stale = true }
+    if a.update_mark() != before {
+        // `trade` hands the status over only next turn, after the window is drawn.
+        flow.status.update = a.update_status()
+        flow.stale = true
+    }
 }
 
 /// Nobody is there, and nothing is going on.
