@@ -33,9 +33,9 @@ priv fn ToolForm.chord(f: ToolForm) -> Option<tinydictate.platform.Chord> {
 pub fn ToolForm.check(f: ToolForm, others: [(str, str)], talk: tinydictate.platform.TalkKey) -> str {
     let name = std.text.trim(f.name)
     if name.is_empty() { return "Give it a name." }
-    if name.len() > MAX_NAME { return "The name is too long." }
+    if std.text.char_count(name) > MAX_NAME { return "The name is too long." }
     if std.text.trim(f.prompt.text).is_empty() { return "Say what should happen to the text." }
-    if f.prompt.text.len() > MAX_PROMPT { return "The instruction is too long." }
+    if std.text.char_count(f.prompt.text) > MAX_PROMPT { return "The instruction is too long." }
     if f.key.is_empty() { return "" }
     let c = f.chord() ?? return "The key must be a letter, a digit or F1 to F12."
     hotkey_problem(c, others, talk)

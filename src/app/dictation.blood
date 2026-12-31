@@ -9,6 +9,8 @@ pub fn App.begin(mut a: App, mut r: tinydictate.core.Recognizer, from_menu: bool
     if a.phase == Phase.Meeting { a.refuse_dictation(); return }
     // The last text does not wait for its model any longer.
     a.deliver()
+    // Still writing down the last one: this one begins right after it, if the key is still held then.
+    if a.phase == Phase.Finalizing && !from_menu { a.waiting = true }
     if a.phase != Phase.Idle { return }
     if !from_menu && tinydictate.platform.Typer.is_secure() {
         a.log(.DictationStopped { generation: 0, reason: .SecureField })
@@ -61,8 +63,14 @@ pub fn App.pump_audio(mut a: App, mut r: tinydictate.core.Recognizer)
     let samples: Vec<f32> = []
     try { let _ = tinydictate.platform.Mic.read(mut samples)? } catch {
         e => {
+            // The device often fails again while it is closed; what was heard is safe by then.
+            if a.phase == Phase.Finalizing { return }
             a.trouble(.Microphone, "Recording stopped", e)
-            a.abandon(mut r, .Error)
+            // What was said until now is still worth typing.
+            if a.current.samples == 0 { a.abandon(mut r, .Error) } else {
+                tinydictate.platform.Mic.close()
+                a.conclude(mut r)
+            }
             return
         }
     }
@@ -77,6 +85,11 @@ pub fn App.pump_audio(mut a: App, mut r: tinydictate.core.Recognizer)
 pub fn App.finish(mut a: App, mut r: tinydictate.core.Recognizer)
     needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic, tinydictate.platform.Shell }
 {
+    if a.waiting {
+        // Pressed and let go before the last dictation was done: say that nothing was heard.
+        a.waiting = false
+        a.cue(.Error)
+    }
     if a.phase != Phase.Recording { return }
     // Before and after closing: one system hands over its last samples only once closed, another
     // drops them then.
@@ -85,7 +98,12 @@ pub fn App.finish(mut a: App, mut r: tinydictate.core.Recognizer)
     tinydictate.platform.Mic.close()
     a.phase = Phase.Finalizing
     a.pump_audio(mut r)
-    if a.phase != Phase.Finalizing { return }
+    a.conclude(mut r)
+}
+
+/// The microphone is closed: the recogniser may write the final text.
+priv fn App.conclude(mut a: App, mut r: tinydictate.core.Recognizer) needs { tinydictate.platform.Shell } {
+    a.phase = Phase.Finalizing
     r.finish()
     a.cue(.Stop)
     tinydictate.platform.Shell.hud(.Finalizing, 0.0)
@@ -96,6 +114,7 @@ pub fn App.finish(mut a: App, mut r: tinydictate.core.Recognizer)
 pub fn App.interrupt(mut a: App, mut r: tinydictate.core.Recognizer)
     needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic, tinydictate.platform.Shell }
 {
+    a.waiting = false
     if a.phase != Phase.Recording { return }
     a.log(.DictationStopped { generation: r.generation(), reason: .KeyInterrupted })
     a.revision += 1
@@ -183,7 +202,7 @@ pub fn App.complete(mut a: App, generation: u64, heard: str, clean: str, decode_
             app: a.current.app.name.clone(), kind,
         })
         if shown {
-            a.joins.record(a.current.revision, a.current.screen.typed())
+            a.joins.record_open(a.current.revision, a.current.screen.typed(), tinydictate.core.lost_stop(clean, text))
             if a.tools.auto_item() is .Some(_) && a.current.target is .Some(focus) {
                 a.typed = .Some(Typed { focus, revision: a.current.revision, screen: a.current.screen.clone() })
             }

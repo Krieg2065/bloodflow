@@ -1,7 +1,8 @@
 /// Editing text of several lines: one text field per line, which act as one text.
 namespace tinydictate.flow
 
-const MAX_LINES: u64 = 200
+/// More than any text of an allowed length needs in practice.
+const MAX_LINES: u64 = 2_000
 
 pub struct Lines { rows: Vec<ui.TextField> }
 
@@ -105,7 +106,7 @@ priv fn Lines.paste(mut l: Lines, row: u64, change: ui.FieldChange) -> u64 {
     let head = text[..std.num.min(change.selection.start(), text.len())].clone()
     let tail = text[std.num.min(change.selection.end(), text.len())..].clone()
     let pasted = plain_lines(change.text)
-    let room = std.num.min(pasted.len(), MAX_LINES - l.rows.len() + 1)
+    let room = std.num.min(pasted.len(), std.num.max(MAX_LINES, l.rows.len()) - l.rows.len() + 1)
     let rows: Vec<ui.TextField> = []
     for i in 0..room {
         let line = pasted[i].clone()

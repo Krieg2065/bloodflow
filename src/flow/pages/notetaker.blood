@@ -197,7 +197,9 @@ pub fn on_notetaker(mut s: Flow, move msg: NotetakerMsg, mut cmds: ui.Cmds<Msg>)
             enter_notetaker(mut s)?
         }
         .Undo => {
-            if std.mem.replace(mut s.notetaker.deleted, .None) is .Some(d) { restore_meeting(d)? }
+            // Kept until it is safely back.
+            if s.notetaker.deleted is .Some(d) { restore_meeting(d)? }
+            s.notetaker.deleted = .None
             enter_notetaker(mut s)?
         }
         .Copy => if s.notetaker.open is .Some(o) {

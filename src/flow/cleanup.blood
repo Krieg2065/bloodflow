@@ -29,6 +29,33 @@ priv fn may_repeat(core: str) -> bool {
     }
 }
 
+/// The last word of `kept` and `w` after it are the same, and that is no slip: "I told you you were right", "turn it on on
+/// Monday", "Bora Bora".
+priv fn is_right_twice(kept: [Word], w: Word) -> bool {
+    let n = kept.len()
+    // Both with a capital, though no sentence begins with the second one.
+    if is_only_capitalised(kept[n - 1].core) && kept[n - 1].core == w.core && is_name(w) { return true }
+    if n < 2 || !kept[n - 2].tail.is_empty() { return false }
+    let before = phrase_key(kept[n - 2].core)
+    match phrase_key(w.core) {
+        "you" => match before { "tell" | "told" | "telling" | "tells" | "show" | "showed" | "promise" | "promised" | "warn" | "warned" | "remind" | "reminded" | "assure" | "assured" | "ask" | "asked" | "gave" | "give" | "bet" | "thank" | "of" | "with" | "about" | "for" | "to" => true, _ => false }
+        "her" => match before { "give" | "gave" | "giving" | "gives" | "show" | "showed" | "tell" | "told" | "hand" | "handed" | "bring" | "brought" | "send" | "sent" | "lend" | "lent" | "buy" | "bought" | "get" | "got" | "make" | "made" | "offer" | "offered" | "pay" | "paid" | "wish" | "wished" => true, _ => false }
+        "on" => match before { "it" | "them" | "move" | "moved" | "moving" | "go" | "going" | "went" | "goes" | "carry" | "carried" | "come" | "came" | "hold" | "log" | "logged" | "turn" | "turned" | "switch" | "switched" | "sign" | "signed" | "get" | "got" | "work" | "worked" | "working" | "pass" | "passed" | "later" | "early" => true, _ => false }
+        "in" => match before { "it" | "them" | "come" | "came" | "coming" | "comes" | "check" | "checked" | "checking" | "log" | "logged" | "logging" | "sign" | "signed" | "move" | "moved" | "moving" | "bring" | "brought" | "hand" | "handed" | "drop" | "dropped" | "fill" | "filled" | "go" | "went" | "get" | "got" | "live" | "lives" | "lived" | "stay" | "stayed" | "work" | "worked" | "believe" => true, _ => false }
+        // "What it is is a problem."
+        "is" => {
+            if match before { "it" | "he" | "she" | "this" | "that" => false, _ => true } { return false }
+            let k = n - 2
+            while k > 0 && n - k < 7 && kept[k - 1].tail.is_empty() {
+                k -= 1
+                match phrase_key(kept[k].core) { "what" | "whatever" | "who" | "whoever" | "where" | "all" => return true, _ => {} }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 priv fn ends_a_sentence(tail: str) -> bool { tail.contains(".") || tail.contains("!") || tail.contains("?") || tail.contains("…") }
 
 /// Only commas and stops, which a filler may take along when it goes. Quotes and brackets have a partner.
@@ -65,7 +92,7 @@ priv fn tidy_line(line: str, lang: str) -> str {
             continue
         }
         // "Nous nous levons" is right, and "wenn er er selbst ist".
-        if n > 0 && is_at_home(lang) && w.lead.is_empty() && kept[n - 1].tail.is_empty() && !may_repeat(w.core) && !tinydictate.clean.may_repeat(std.text.lower(w.core)) && phrase_key(kept[n - 1].core) == phrase_key(w.core) {
+        if n > 0 && is_at_home(lang) && w.lead.is_empty() && kept[n - 1].tail.is_empty() && !may_repeat(w.core) && !tinydictate.clean.may_repeat(std.text.lower(w.core)) && phrase_key(kept[n - 1].core) == phrase_key(w.core) && !is_right_twice(kept, w) {
             kept[n - 1].tail = w.tail.clone()
             continue
         }

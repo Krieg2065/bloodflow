@@ -1,0 +1,166 @@
+/// What must survive on the pages: deleted things that are put back, typed fields, dates and counts.
+namespace tinydictate.flow
+
+priv fn typed(text: str) -> Msg { .Scratchpad(.Body(AreaInput { event: .Type(text.clone()), scroll: 0.0 })) }
+
+test "a deleted note comes back after a new one has taken its number" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow { page: .Scratchpad, now_ms: 1000 }
+        let cmds = ui.Cmds.new<Msg>()
+        s.on(.Scratchpad(.New), mut cmds)
+        s.on(typed("precious"), mut cmds)
+        s.on(.Scratchpad(.Delete(find_notes("")?[0].id)), mut cmds)
+        s.on(.Scratchpad(.New), mut cmds)
+        s.on(typed("other"), mut cmds)
+        s.on(.Scratchpad(.Back), mut cmds)
+        s.on(.Scratchpad(.Undo), mut cmds)
+        assert s.toast == "" && s.scratchpad.deleted is .None
+        assert find_notes("")?.len() == 2 && find_notes("precious")?.len() == 1 && find_notes("other")?.len() == 1
+    }
+}
+
+test "a deleted meeting comes back with its own lines after a new one has taken its number" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow { page: .Notetaker, now_ms: 1000 }
+        let cmds = ui.Cmds.new<Msg>()
+        let a = begin_meeting("Board", 1000, MEETING_RECORDED)?
+        add_line(a, 1, "me", "precious words")?
+        end_meeting(a, 2000)?
+        s.on(.Notetaker(.Delete(a)), mut cmds)
+        let b = begin_meeting("Next", 3000, MEETING_RECORDED)?
+        add_line(b, 1, "me", "other words")?
+        end_meeting(b, 4000)?
+        s.on(.Notetaker(.Undo), mut cmds)
+        let all = list_meetings("", 0)?
+        assert s.toast == "" && all.len() == 2 && all[1].title == "Board"
+        assert load_lines(all[1].id)?.len() == 1 && load_lines(all[1].id)?[0].text == "precious words"
+        assert load_lines(b)?.len() == 1 && load_lines(b)?[0].text == "other words"
+    }
+}
+
+test "deleting everything also empties the open note and what could be undone" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let s = Flow.load()?
+        let cmds = ui.Cmds.new<Msg>()
+        s.on(.Open(.Scratchpad), mut cmds)
+        s.on(.Scratchpad(.New), mut cmds)
+        s.on(typed("old secret"), mut cmds)
+        s.on(.Scratchpad(.Delete(find_notes("")?[0].id)), mut cmds)
+        s.on(.Scratchpad(.New), mut cmds)
+        s.on(typed("secret"), mut cmds)
+        s.on(.Settings(.Ask(.DeleteAll)), mut cmds)
+        s.on(.Settings(.Delete), mut cmds)
+        assert s.scratchpad.open is .None
+        s.on(.Scratchpad(.Undo), mut cmds)
+        assert find_notes("")?.len() == 0
+        s.on(.Scratchpad(.New), mut cmds)
+        s.on(typed("new thoughts"), mut cmds)
+        assert find_notes("new thoughts")?.len() == 1
+    }
+}
+
+test "the transform after dictation is only ever the one that was chosen" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let _ = Tools.load()?
+        let own = Transform { name: "Mine", prompt: "x" }.save()?
+        put_setting("transforms.auto", "$own")?
+        reset_transforms()?
+        assert Tools.load()?.auto == own
+        let last = Transform { name: "Last", prompt: "x" }.save()?
+        put_setting("transforms.auto", "$last")?
+        remove_transform(last)?
+        assert Transform { name: "Unrelated", prompt: "y" }.save()? == last
+        assert Tools.load()?.auto != last
+        let t = Tools.load()?
+        put_setting("transforms.auto", "${t.items[1].id}")?
+        reset_transforms()?
+        let again = Tools.load()?
+        assert again.find(again.auto) is .Some(a) && a.name == t.items[1].name
+    }
+}
+
+test "names and prompts are measured in letters, not bytes" {
+    provide { std.sys.Host } {
+        let talk = tinydictate.core.Settings {}.talk_key
+        assert ToolForm { name: "Сделать текст короче и проще", prompt: Area.of("я".repeat(2100)) }.check([], talk) == ""
+        assert ToolForm { name: "я".repeat(41), prompt: Area.of("x") }.check([], talk) != ""
+    }
+}
+
+test "days, times and the streak follow the clock of that day" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        // Berlin: clocks go back on 25 October 2026 at 01:00 UTC. It is noon on the 26th.
+        let back: i64 = 1_792_890_000_000
+        let z = Zone { shifts: [Shift { from_ms: 0, offset_s: 7200 }, Shift { from_ms: back, offset_s: 3600 }] }
+        let now = z.moment(z.day(back) + 1, 12 * 3600)
+        let day = z.day(now)
+        for at in [z.moment(day - 2, 30 * 60), z.moment(day - 1, 12 * 3600), now - HOUR_MS] { save_dictation(Finished { at_ms: at, text: "a b", heard: "", lang: "de", audio_ms: 1 })? }
+        assert totals(now, z)?.streak == 3 && Insights.load(now, z)?.streak == 3
+    }
+}
+
+const NEW_YORK: str = "BEGIN:VTIMEZONE\r\nTZID:America/New_York\r\nBEGIN:DAYLIGHT\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\nDTSTART:20070311T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\r\nEND:DAYLIGHT\r\nBEGIN:STANDARD\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nDTSTART:20071104T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\r\nEND:STANDARD\r\nBEGIN:STANDARD\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nDTSTART:19671029T020000\r\nRRULE:FREQ=YEARLY;UNTIL=20061029T060000Z;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+/// Winter first, so that the answer cannot come from the first rule's old offset.
+const SAO_PAULO: str = "BEGIN:VTIMEZONE\r\nTZID:America/Sao_Paulo\r\nBEGIN:STANDARD\r\nTZOFFSETFROM:-0200\r\nTZOFFSETTO:-0300\r\nDTSTART:20160221T000000\r\nRRULE:FREQ=YEARLY;UNTIL=20190217T020000Z;BYMONTH=2;BYDAY=3SU\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nTZOFFSETFROM:-0300\r\nTZOFFSETTO:-0200\r\nDTSTART:20081019T000000\r\nRRULE:FREQ=YEARLY;UNTIL=20171015T030000Z;BYMONTH=10;BYDAY=3SU\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n"
+
+priv fn starts_at(zone: str, name: str, stamp: str) -> str {
+    let a = read_calendar("BEGIN:VCALENDAR\r\n${zone}BEGIN:VEVENT\r\nUID:1\r\nDTSTART;TZID=$name:$stamp\r\nDURATION:PT1H\r\nEND:VEVENT\r\nEND:VCALENDAR", Zone {}, 0, 4_000_000_000_000)
+    Zone {}.clock(a.events[0].start_ms)
+}
+
+test "old daylight saving rules end when the calendar says so" {
+    assert starts_at(NEW_YORK, "America/New_York", "20261028T100000") == "14:00"
+    assert starts_at(NEW_YORK, "America/New_York", "20261102T100000") == "15:00"
+    assert starts_at(NEW_YORK, "America/New_York", "20051031T100000") == "15:00"
+    assert starts_at(SAO_PAULO, "America/Sao_Paulo", "20270105T100000") == "13:00"
+    assert starts_at(SAO_PAULO, "America/Sao_Paulo", "20170105T100000") == "12:00"
+}
+
+/// Days of January 2026 with an event; 32 is 1 February.
+priv fn january_days(first: str) -> Vec<i64> {
+    let from: i64 = 1_767_571_200_000
+    let a = read_calendar("BEGIN:VEVENT\r\nUID:1\r\nDTSTART:20260106T080000Z\r\nRRULE:FREQ=WEEKLY;${first}INTERVAL=2;BYDAY=SU,TU\r\nEND:VEVENT", Zone {}, from, from + 28 * DAY_MS)
+    let out: Vec<i64> = []
+    for e in a.events { out.push((e.start_ms - from) / DAY_MS + 5) }
+    out
+}
+
+test "every other week follows the day the calendar's weeks begin with" {
+    assert january_days("WKST=SU;") == [6, 18, 20, 32]
+    assert january_days("") == [6, 11, 20, 25]
+}
+
+test "a finished dictation leaves typed settings alone, a new provider does not" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        save_ai(tinydictate.ai.Config { provider: .OpenAi, model: "saved", base: "https://a.example/v1" })?
+        let s = Flow.load()?
+        let cmds = ui.Cmds.new<Msg>()
+        s.on(.Open(.Settings), mut cmds)
+        assert s.settings.model == "saved"
+        s.on(.Settings(.Model("my-model")), mut cmds)
+        s.finished(Finished { at_ms: 9, text: "今天天气很好，我们去公园散步 ok", heard: "", lang: "zh", audio_ms: 1 })?
+        assert s.settings.model == "my-model" && s.settings.base == "https://a.example/v1"
+        assert totals(9, Zone {})?.words == 14
+        s.on(.Settings(.Provider(.Ollama)), mut cmds)
+        assert s.settings.model != "my-model"
+    }
+}
+
+test "arrows in a text and commas in quotes do not confuse an import" {
+    assert parse_transcript("Ana: we go from A --> B\nBen: yes, on Friday").len() == 2
+    let rows = read_csv("\"Miller, Anna\";\"Dr. Anna Miller\"\r\n")
+    assert rows[0].len() == 2 && rows[0][0] == "Miller, Anna" && rows[0][1] == "Dr. Anna Miller"
+}
+
+priv fn paste(text: str) -> LineMsg {
+    LineMsg.Change { row: 0, change: ui.FieldChange { operation: .Paste, selection: Lines.of("").rows[0].selection, text: text.clone() } }
+}
+
+test "a paste brings all its lines, also into a very long snippet" {
+    let short = Lines.of("")
+    let _ = short.on(paste("x\n".repeat(299)))
+    assert short.rows.len() == 300
+    let long = Lines.of("a\n".repeat(2_500))
+    let _ = long.on(paste("one\ntwo"))
+    assert long.rows.len() >= 2_501
+}

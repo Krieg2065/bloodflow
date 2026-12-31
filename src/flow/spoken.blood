@@ -57,10 +57,18 @@ priv fn is_doubled(kept: [Word], t: [tinydictate.clean.Tok], i: u64, n: u64) -> 
     if wanted || !is_plain(kept[i..(i + n)]) { return false }
     // "again and again and again", "step by step by step"
     if n <= 3 && t[i + 1].gap == tinydictate.clean.NO_PAUSE && (links(t[i].w) || links(t[i + n - 1].w)) { return false }
+    // "back to back to back", "day after day after day"
+    let after = i + 2 * n
+    if n <= 3 && chains(t[i + n - 1].w) && !chains(t[i].w) && after < t.len() && t[after].w == t[i].w && t[after].gap == tinydictate.clean.NO_PAUSE { return false }
+    if n == 2 && chains(t[i].w) && i > 0 && t[i].gap == tinydictate.clean.NO_PAUSE && t[i - 1].w == t[i + 1].w { return false }
+    // "He loves me, he loves me not."
+    if t[i + n].gap != tinydictate.clean.NO_PAUSE && after < t.len() && t[after].w == "not" && t[after].gap == tinydictate.clean.NO_PAUSE { return false }
     // Two sentences: the first must be a whole one, not the end of another.
     for k in (i + 1)..(i + n + 1) { if t[k].gap == tinydictate.clean.STOP { return i == 0 || t[i].gap == tinydictate.clean.STOP } }
     true
 }
+
+priv fn chains(w: str) -> bool { match w { "to" | "after" | "upon" => true, _ => false } }
 
 priv fn links(w: str) -> bool {
     match w { "and" | "or" | "by" | "и" | "und" | "oder" | "y" | "et" | "та" | "і" => true, _ => false }
@@ -99,9 +107,26 @@ priv fn taken_back(kept: [Word], t: [tinydictate.clean.Tok], at: u64, cue: tinyd
     if n > 3 || at < n || !is_plain(kept[(at - n)..after]) { return at }
     let from = at - n
     for k in (from + 1)..at { if t[k].gap != tinydictate.clean.NO_PAUSE { return at } }
-    let alike = t[from].w == t[after].w || n > 1 && t[at - 1].w == t[after + n - 1].w
+    // "It was good, I mean really good": the same last word alone proves nothing.
+    // After a question "no" is an answer: "Is this the way? No, no, this way."
+    let asked = kept[at - 1].tail.contains("?") && t[from].w != t[after].w
+    if asked { return at }
+    let alike = t[from].w == t[after].w || n > 1 && t[at - 1].w == t[after + n - 1].w && is_same_kind(t[from].w, t[after].w)
     let kind = tinydictate.clean.kind_of_word(t[at - 1].w)
     if alike && n > 1 || n == 1 && kind != 0 && kind == tinydictate.clean.kind_of_word(t[after].w) { from } else { at }
+}
+
+/// Words that can stand for each other in front of the same noun: "three chairs" and "four chairs".
+priv fn is_same_kind(a: str, b: str) -> bool {
+    let kind = tinydictate.clean.kind_of_word(a)
+    if kind != 0 && kind == tinydictate.clean.kind_of_word(b) || counts_things(a) && counts_things(b) { return true }
+    is_article(a) && is_article(b)
+}
+
+priv fn counts_things(w: str) -> bool { tinydictate.clean.is_number(w) || tinydictate.clean.is_number_word(w) || value_of(w) is .Some(_) }
+
+priv fn is_article(w: str) -> bool {
+    match w { "a" | "an" | "the" | "this" | "that" | "these" | "those" | "my" | "your" | "our" | "his" | "her" | "their" | "der" | "die" | "das" | "den" | "dem" | "ein" | "eine" | "einen" | "mein" | "meine" | "dein" | "deine" => true, _ => false }
 }
 
 /// "Oh," in front of a sentence that takes something back was only thinking aloud.

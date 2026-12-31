@@ -17,7 +17,15 @@ pub fn word_count(text: str) -> i64 {
     let n: i64 = 0
     let inside = false
     for c in text.chars() {
-        let space = c == ' ' || c == '\n' || c == '\t'
+        // Chinese and Japanese have no spaces; there each character counts, as word processors do it.
+        if tinydictate.clean.is_ideograph(c) {
+            n += 1
+            inside = false
+            continue
+        }
+        let u: u32 = c
+        // Their punctuation parts words too.
+        let space = c == ' ' || c == '\n' || c == '\t' || u >= 0x3000 && u < 0x3040 || u >= 0xFF01 && u <= 0xFF1F
         if !space && !inside { n += 1 }
         inside = !space
     }

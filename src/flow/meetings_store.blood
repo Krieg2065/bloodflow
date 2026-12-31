@@ -182,10 +182,11 @@ pub fn delete_meeting(id: i64) -> Option<DeletedMeeting> needs { sql.Db } fails 
     .Some(DeletedMeeting { meeting: move meeting, lines: move lines })
 }
 
+/// Its number may belong to a newer meeting by now, as in `restore_note`.
 pub fn restore_meeting(d: DeletedMeeting) needs { sql.Db } fails { sql.Error } {
     let m = d.meeting
-    let _ = sql"INSERT INTO meetings(id, title, started_ms, ended_ms, notes, summary, folder_id, source) VALUES(${m.id}, ${m.title}, ${m.started_ms}, ${m.ended_ms}, ${m.notes}, ${m.summary}, (SELECT id FROM folders WHERE id = ${m.folder}), ${m.source})".exec()?
-    for l in d.lines { add_line(m.id, l.at_ms, l.speaker, l.text)? }
+    let id = sql"INSERT INTO meetings(id, title, started_ms, ended_ms, notes, summary, folder_id, source) VALUES((SELECT ${m.id} WHERE NOT EXISTS (SELECT 1 FROM meetings WHERE id = ${m.id})), ${m.title}, ${m.started_ms}, ${m.ended_ms}, ${m.notes}, ${m.summary}, (SELECT id FROM folders WHERE id = ${m.folder}), ${m.source}) RETURNING id".scalar<i64>()?
+    for l in d.lines { add_line(id, l.at_ms, l.speaker, l.text)? }
 }
 
 pub fn load_folders() -> Vec<Folder> needs { sql.Db } fails { sql.Error } {

@@ -23,6 +23,14 @@ test "an ordinary word stays when a name looks the same" {
     assert spelled("we use super base and supa base", ["Supabase"]) == "we use super base and Supabase"
 }
 
+test "ordinary words are no names, however they are put together" {
+    let cases: [(str, str); 8] = [
+        ("IAM", "I am going home."), ("ISA", "This is a test."), ("ITIN", "Put it in the box."), ("Isa", "This is a test."), ("Adam", "They built a dam."), ("Iran", "Today I ran home."), ("USA", "Give us a call."), ("IT", "I think it works."),
+    ]
+    for (term, text) in cases { assert spelled(text, [term.clone()]) == text }
+    assert spelled("the iam role, and nasa", ["IAM", "NASA"]) == "the IAM role, and NASA" && spelled("my I phone and IT", ["iPhone", "IT"]) == "my iPhone and IT"
+}
+
 test "a name the recogniser half understood is put right by its sound" {
     let mine = ["Elkermini", "Mustiz", "Caliper", "Vogel"]
     assert spelled("My name is El Kirmene, and I work.", mine) == "My name is Elkermini, and I work."

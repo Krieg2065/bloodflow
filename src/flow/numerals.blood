@@ -33,7 +33,22 @@ priv fn small_count(words: [Word], at: u64) -> Option<Count> {
     .Some(Count { len: 1, value: v, big: v >= 20 && v % 10 != 0 })
 }
 
+priv fn is_scale(w: str) -> bool { match w { "hundred" | "thousand" | "million" | "billion" => true, _ => false } }
+
+/// The number at `at`; "a hundred" counts as one.
 priv fn count_at(words: [Word], at: u64) -> Option<Count> {
+    let whole = count_with(words, at, true)
+    if at == 0 || key_at(words, at - 1) != "between" { return whole }
+    // "between two hundred and three hundred": that "and" stands between two numbers, unless a second one follows.
+    if whole is .Some(c) {
+        let next = at + c.len
+        if key_at(words, next) == "and" && flows(words, next) && flows(words, next + 1) && (key_at(words, next + 1) == "a" || small_count(words, next + 1) is .Some(_)) { return whole }
+    }
+    count_with(words, at, false)
+}
+
+/// With `ands` an "and" may stand inside, as in "three hundred and fifty".
+priv fn count_with(words: [Word], at: u64, ands: bool) -> Option<Count> {
     let total: u64 = 0
     let i = at
     let big = false
@@ -41,9 +56,10 @@ priv fn count_at(words: [Word], at: u64) -> Option<Count> {
     loop {
         if i > at && !flows(words, i) { break }
         let k = i
-        // "three hundred and fifty"
-        if any && big && key_at(words, k) == "and" && flows(words, k + 1) { k += 1 }
-        let .Some(c) = small_count(words, k) else { break }
+        let joined = any && big && ands && key_at(words, k) == "and" && flows(words, k + 1)
+        if joined { k += 1 }
+        let one = k == at && key_at(words, k) == "a" && flows(words, k + 1) && is_scale(key_at(words, k + 1))
+        let .Some(c) = (if one { Option.Some(Count { len: 1, value: 1, big: false }) } else { small_count(words, k) }) else { break }
         let part = c.value
         let next = k + c.len
         let scaled = false
@@ -51,21 +67,63 @@ priv fn count_at(words: [Word], at: u64) -> Option<Count> {
             part *= 100
             next += 1
             scaled = true
-            let more = if flows(words, next) && key_at(words, next) == "and" && flows(words, next + 1) { next + 1 } else { next }
-            if flows(words, more) { if small_count(words, more) is .Some(rest) { if rest.value > 0 { part += rest.value; next = more + rest.len } } }
+            let more = if ands && flows(words, next) && key_at(words, next) == "and" && flows(words, next + 1) { next + 1 } else { next }
+            if flows(words, more) { if small_count(words, more) is .Some(rest) {
+                // "two hundred and three hundred" are two numbers.
+                let own = flows(words, more + rest.len) && key_at(words, more + rest.len) == "hundred"
+                if rest.value > 0 && !own { part += rest.value; next = more + rest.len }
+            } }
         }
-        let scale: u64 = if flows(words, next) { match key_at(words, next) { "thousand" => 1_000, "million" => 1_000_000, _ => 1 } } else { 1 }
+        let scale: u64 = if flows(words, next) { match key_at(words, next) { "thousand" => 1_000, "million" => 1_000_000, "billion" => 1_000_000_000, _ => 1 } } else { 1 }
         if scale > 1 { next += 1; scaled = true }
         // Without hundreds or thousands before it, the next number is one of its own.
         if any && !scaled && (total % 1_000 != 0 || !big) { break }
         if any && scale > 1 && total % (scale * 1_000) != 0 { break }
+        // "one thousand and fifteen hundred"
+        if any && scale == 1 && (part >= 1_000 || joined && part >= 100) { break }
         total += part * scale
         big = big || scaled || c.big
         any = true
         i = next
         if scale == 1 { break }
     }
-    if any { .Some(Count { len: i - at, value: total, big }) } else { .None }
+    if !any || big && flows(words, i) && (is_late_ordinal(key_at(words, i)) || ands && key_at(words, i) == "and" && flows(words, i + 1) && is_late_ordinal(key_at(words, i + 1))) { return .None }
+    .Some(Count { len: i - at, value: total, big })
+}
+
+/// "fourth" and all after it: "the two hundred and fiftieth" is one word for a place, not a number. "second" may be a
+/// part of a minute.
+priv fn is_late_ordinal(w: str) -> bool {
+    let end = if (try w.find("-")).ok() is .Some(cut) { w[(cut + 1)..].clone() } else { w.clone() }
+    match end {
+        "fourth" | "fifth" | "sixth" | "seventh" | "eighth" | "ninth" | "tenth" | "eleventh" | "twelfth" | "thirteenth" | "fourteenth" | "fifteenth" | "sixteenth" | "seventeenth" | "eighteenth" | "nineteenth"
+            | "twentieth" | "thirtieth" | "fortieth" | "fiftieth" | "sixtieth" | "seventieth" | "eightieth" | "ninetieth" | "hundredth" | "thousandth" | "millionth" => true
+        _ => false
+    }
+}
+
+/// Two numbers in a row that are neither a time nor a year: "twenty thirty people", "one twenty over eighty", "four
+/// twenty Elm Street". How many words they take; people write them in too many ways to choose one.
+priv fn loose_pair(words: [Word], at: u64) -> u64 {
+    let .Some(a) = small_count(words, at) else { return 0 }
+    if a.value == 0 || !flows(words, at + a.len) { return 0 }
+    let .Some(b) = small_count(words, at + a.len) else { return 0 }
+    let end = at + a.len + b.len
+    if b.value < 10 || !flows(words, end) { return 0 }
+    let next = key_at(words, end)
+    if is_half_day(next) { return 0 }
+    let counted = is_measure(next) || next == "people" || next == "over" && value_of(key_at(words, end + 1)) is .Some(_)
+    let named = is_name(words[end]) && !(a.len == 1 && a.value >= 18 && a.value <= 20)
+    if counted || named { end - at } else { 0 }
+}
+
+/// "open twenty four seven"
+priv fn is_always(words: [Word], at: u64) -> u64 {
+    let .Some(c) = small_count(words, at) else { return 0 }
+    let next = at + c.len
+    if c.value != 24 || !flows(words, next) || key_at(words, next) != "seven" { return 0 }
+    let after = if flows(words, next + 1) { key_at(words, next + 1) } else { "" }
+    if after == "times" || after == "percent" || after == "point" || is_measure(after) || is_scale(after) || digit_word(after) != "" || value_of(after) is .Some(_) { 0 } else { next + 1 - at }
 }
 
 /// Said right after a number, these make it worth a digit.
@@ -117,6 +175,8 @@ priv fn time_at(words: [Word], at: u64) -> (str, u64) {
     } else {
         let .Some(m) = small_count(words, next) else { return ("", 0) }
         if m.value < 10 || m.value > 59 { return ("", 0) }
+        // The day in September is no time, unless someone says so.
+        if hour.value == 9 && m.value == 11 && !(flows(words, next + m.len) && is_half_day(key_at(words, next + m.len))) { return ("", 0) }
         minute = "${m.value}"
         next += m.len
     }
@@ -139,6 +199,8 @@ priv fn year_at(words: [Word], at: u64) -> (str, u64) {
 
 /// What to write for the number words at `at`, and how many they are.
 priv fn numeral_at(words: [Word], at: u64) -> (str, u64) {
+    let always = is_always(words, at)
+    if always > 0 { return ("24/7", always) }
     let (time, t) = time_at(words, at)
     if t > 0 { return (time, t) }
     let (digits, n) = digits_at(words, at)
@@ -147,9 +209,15 @@ priv fn numeral_at(words: [Word], at: u64) -> (str, u64) {
     if y > 0 { return (year, y) }
     let .Some(c) = count_at(words, at) else { return ("", 0) }
     let next = at + c.len
+    // "a hundred pages" and "half a million two hundred" stay, "a hundred and fifty dollars" does not.
+    if key_at(words, at) == "a" {
+        let before = if at == 0 { "" } else { key_at(words, at - 1) }
+        if before == "half" || before == "quarter" || c.len == 2 && before != "between" { return ("", 0) }
+    }
     // "in two thousand twenty five" is a year, "two thousand twenty five dollars" a sum.
     let counts = flows(words, next) && is_measure(key_at(words, next))
-    let dated = c.value >= 2_000 && c.value < 2_100 && !counts && at > 0 && says_when(key_at(words, at - 1))
+    let hundreds = c.value >= 1_100 && key_at(words, at + 1) == "hundred"
+    let dated = (c.value >= 2_000 || hundreds) && c.value < 2_100 && !counts && at > 0 && says_when(key_at(words, at - 1))
     let text = if c.value >= 1_000 && !dated { grouped(c.value.to_i64()) } else { "${c.value}" }
     let known = c.big || is_range(words, next)
     if flows(words, next) && key_at(words, next) == "point" && flows(words, next + 1) {
@@ -180,6 +248,7 @@ priv fn says_when(w: str) -> bool {
 priv fn is_range(words: [Word], next: u64) -> bool {
     if !flows(words, next) || !flows(words, next + 1) { return false }
     match key_at(words, next) { "to" | "or" => {}, _ => return false }
+    if key_at(words, next + 1) == "a" { return false }
     let .Some(c) = count_at(words, next + 1) else { return false }
     // "two or three hours" stays in words.
     if c.value < 10 { return false }
@@ -201,6 +270,8 @@ priv fn is_address_word(w: str) -> bool {
 /// "harbor dot example dot org" from `at` on. The first part and the number of words.
 priv fn dotted_at(words: [Word], at: u64) -> (str, u64) {
     if !is_address_word(key_at(words, at)) { return ("", 0) }
+    // "the dot com bubble"
+    match key_at(words, at) { "the" | "a" | "an" | "this" | "that" | "these" | "those" | "any" | "every" | "some" | "my" | "our" | "your" | "their" | "his" | "old" | "of" | "and" => return ("", 0), _ => {} }
     let out = key_at(words, at)
     let k = at + 1
     while flows(words, k) && flows(words, k + 1) {
@@ -246,6 +317,12 @@ priv fn line_with_numerals(line: str) -> str {
     let changed = false
     let i: u64 = 0
     while i < words.len() {
+        let loose = loose_pair(words, i)
+        if loose > 0 {
+            for k in i..(i + loose) { out.push(word_text(words[k])) }
+            i += loose
+            continue
+        }
         let (address, a) = address_at(words, i)
         let (text, n) = if a > 0 { (address, a) } else { numeral_at(words, i) }
         if n == 0 { out.push(word_text(words[i])); i += 1; continue }
@@ -286,6 +363,33 @@ test "numbers are written the way people write them" {
         ("Come at ten to three p.m. sharp", "Come at ten to 3 p.m. sharp"),
         ("Read chapters two to four.", "Read chapters two to four."),
         ("I gave ten to Anna and five to Ben.", "I gave ten to Anna and five to Ben."),
+    ]
+    for (said, wanted) in cases { assert line_with_numerals(said) == wanted }
+}
+
+test "every number keeps its own words" {
+    let cases: [(str, str); 21] = [
+        ("It seats between two hundred and three hundred people.", "It seats between 200 and 300 people."),
+        ("We need two hundred and three hundred.", "We need 200 and 300."),
+        ("Between a hundred and two hundred came.", "Between 100 and 200 came."),
+        ("between one hundred and one thousand users", "between 100 and 1,000 users"),
+        ("between one hundred and fifty and two hundred", "between 150 and 200"),
+        ("It is one thousand and fifteen hundred", "It is 1,000 and 1,500"),
+        ("two hundred and fifty thousand cars", "250,000 cars"),
+        ("I paid a hundred and fifty dollars.", "I paid $150."),
+        ("a million two hundred thousand views", "1,200,000 views"),
+        ("Two billion three hundred million people", "2,300,000,000 people"),
+        ("the two hundred and fiftieth guest", "the two hundred and fiftieth guest"),
+        ("In nineteen hundred and five", "In 1905"),
+        ("We live at four twenty Elm Street.", "We live at four twenty Elm Street."),
+        ("Send it to one forty five Main Street.", "Send it to one forty five Main Street."),
+        ("around one twenty over eighty", "around one twenty over eighty"),
+        ("After nine eleven it changed.", "After nine eleven it changed."),
+        ("There were twenty thirty people.", "There were twenty thirty people."),
+        ("It takes twenty thirty minutes.", "It takes twenty thirty minutes."),
+        ("We are open twenty four seven.", "We are open 24/7."),
+        ("In twenty twenty six Anna moved", "In 2026 Anna moved"),
+        ("the dot com bubble", "the dot com bubble"),
     ]
     for (said, wanted) in cases { assert line_with_numerals(said) == wanted }
 }

@@ -3,7 +3,8 @@
 /// `revision` on any user input, which ends the continuation.
 namespace tinydictate.core
 
-priv struct Previous { revision: u64, text: str }
+/// `stop` is the full stop that the writing style left off the end, or "".
+priv struct Previous { revision: u64, text: str, stop: str }
 
 pub struct Continuation { priv previous: Option<Previous> }
 
@@ -11,7 +12,24 @@ pub fn Continuation.new() -> Continuation { Continuation { previous: .None } }
 
 /// Call after a dictation has been typed, with exactly what was typed.
 pub fn Continuation.record(mut c: Continuation, revision: u64, inserted: str) {
-    c.previous = .Some(Previous { revision, text: inserted.clone() })
+    c.record_open(revision, inserted, "")
+}
+
+/// Like `record`, for text whose last sentence ended with `stop` but was typed without it.
+pub fn Continuation.record_open(mut c: Continuation, revision: u64, inserted: str, stop: str) {
+    c.previous = .Some(Previous { revision, text: inserted.clone(), stop: stop.clone() })
+}
+
+/// The full stop at the end of `said` that `typed` no longer has, or "".
+pub fn lost_stop(said: str, typed: str) -> str {
+    let (s, t) = (said.trim(), typed.trim())
+    if s.is_empty() || t.is_empty() || !is_letter_or_digit(last_char(t)) { return "" }
+    if one_of(last_char(s), ".。．।") { char_text(last_char(s)) } else { "" }
+}
+
+/// The stop to type before `next`, now that another sentence follows after all.
+priv fn Previous.stop_before(p: Previous, next: str) -> str {
+    if next.is_empty() || one_of(std.text.scalar_at(next, 0), CLOSING) { "" } else { p.stop.clone() }
 }
 
 pub fn Continuation.clear(mut c: Continuation) { c.previous = .None }
@@ -20,7 +38,8 @@ pub fn Continuation.clear(mut c: Continuation) { c.previous = .None }
 pub fn Continuation.join(c: Continuation, revision: u64, next: str, lang: str) -> Option<str> {
     let .Some(previous) = c.previous else { return .None }
     if previous.revision != revision { return .None }
-    .Some(join_texts(previous.text, next, lang))
+    let stop = previous.stop_before(next)
+    .Some("$stop${join_texts("${previous.text}$stop", next, lang)}")
 }
 
 /// What to type for `text`: joined to the previous dictation, else spaced from the character
@@ -35,7 +54,8 @@ pub fn Continuation.place(c: Continuation, revision: u64, before_caret: str, tex
 pub fn Continuation.place_as_is(c: Continuation, revision: u64, text: str, lang: str) -> str {
     let .Some(previous) = c.previous else { return text.clone() }
     if previous.revision != revision || previous.text.is_empty() || text.is_empty() { return text.clone() }
-    if needs_join_space(last_char(previous.text), std.text.scalar_at(text, 0), lang) { " $text" } else { text.clone() }
+    let stop = previous.stop_before(text)
+    if needs_join_space(last_char("${previous.text}$stop"), std.text.scalar_at(text, 0), lang) { "$stop $text" } else { "$stop$text" }
 }
 
 /// Whether `text` needs a space after the last character of `before`, arbitrary existing text.

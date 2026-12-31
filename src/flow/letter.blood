@@ -76,6 +76,8 @@ priv fn greeting_end(words: [Word], lang: str) -> u64 {
     let tail = words[n - 1].tail.clone()
     // "Good morning, Priya." and "Hi, I ordered"
     let comma = tail == ","
+    // "Hello? Is anyone there?"
+    if tail.contains("?") { return 0 }
     if !tail.is_empty() && !comma { return if is_light(tail) && n < words.len() { n } else { 0 } }
     let names: u64 = 0
     while at < words.len() && names < 6 {
@@ -85,6 +87,9 @@ priv fn greeting_end(words: [Word], lang: str) -> u64 {
         names += 1
         at += 1
         let closed = !words[at - 1].tail.is_empty() && !(words[at - 1].tail == "." && is_shortened(words[at - 1].core))
+        if words[at - 1].tail.contains("?") { return 0 }
+        // "Hi Anna, Ben and Tom, the meeting"
+        if closed && words[at - 1].tail == "," && more_names(words, at) { continue }
         if closed || is_everyone(k) && !(at < words.len() && is_link(phrase_key(words[at].core))) { break }
     }
     if at >= words.len() { return 0 }
@@ -97,6 +102,22 @@ priv fn greeting_end(words: [Word], lang: str) -> u64 {
     // Nothing marks the end of the name: one or two words with a capital, then something without.
     let plain = match phrase_key(words[at].core) { "i" | "i'm" | "i'll" | "i'd" | "i've" => true, _ => !is_name(words[at]) }
     if names <= 2 && plain && !is_link(phrase_key(words[at - 1].core)) && phrase_key(words[at].core) != "is" && phrase_key(words[at].core) != "was" && phrase_key(words[at].core) != "said" { at } else { 0 }
+}
+
+/// The names at `at` go on up to "and" and a last one, with a comma or stop after it.
+priv fn more_names(words: [Word], at: u64) -> bool {
+    let k = at
+    let last = false
+    while k < words.len() && k < at + 5 {
+        if !is_name(words[k]) || !words[k].lead.is_empty() { return false }
+        let tail = words[k].tail.clone()
+        if last { return tail == "," || tail == "." }
+        if tail != "" && tail != "," { return false }
+        k += 1
+        if k < words.len() && words[k].tail.is_empty() && match phrase_key(words[k].core) { "and" | "und" | "et" | "y" => true, _ => false } { last = true; k += 1 }
+        else if tail == "" { return false }
+    }
+    false
 }
 
 /// How many words of a very short first sentence stand before the greeting.
@@ -163,7 +184,9 @@ priv fn letter_of(mut d: Draft, lang: str, style: WritingStyle) -> Letter {
         let names: Vec<Word> = []
         for i in 0..greeted {
             let w = first[i].clone()
-            if i >= stray && i + 1 < greeted && w.tail == "," { w.tail = "" }
+            // "Hi, Anna" loses its comma, "Anna, Ben and Tom" keep theirs.
+            let listed = i > stray && is_name(w) && tinydictate.clean.kind_of_word(phrase_key(w.core)) == 0 && more_names(first, i + 1)
+            if i >= stray && i + 1 < greeted && w.tail == "," && !listed { w.tail = "" }
             names.push(w)
         }
         let after = match style { .VeryCasual => " ", .Casual => "\n", _ => "\n\n" }

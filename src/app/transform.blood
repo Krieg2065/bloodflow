@@ -92,6 +92,7 @@ pub fn App.start_transform(mut a: App, id: i64)
     }
     let .Some(t) = a.tools.find(id) else { return }
     if tinydictate.platform.Typer.is_secure() { a.refuse("Transforms never work in password fields."); return }
+    if tinydictate.flow.is_windows_terminal(tinydictate.platform.Typer.front_app()) { a.refuse("Transforms do not work in terminals: the keys that copy would stop the program running there."); return }
     let problem = a.tools.ai.problem()
     if problem != "" { a.refuse(problem); return }
     a.return_clip()

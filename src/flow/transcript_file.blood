@@ -8,7 +8,9 @@ pub struct Cue { at_ms: i64, end_ms: i64, speaker: str, text: str }
 /// become one line, because subtitles break in the middle of sentences.
 pub fn parse_transcript(text: str) -> Vec<Cue> {
     let clean = std.text.replace(std.text.replace(without_mark(text), "\r\n", "\n"), "\r", "\n")
-    if clean.contains("-->") { joined(subtitle_cues(clean)) } else { paragraphs(clean) }
+    let cues = if clean.contains("-->") { joined(subtitle_cues(clean)) } else { [] }
+    // An arrow may also be part of what somebody wrote.
+    if cues.len() > 0 { cues } else { paragraphs(clean) }
 }
 
 /// Some programs begin a text file with an invisible mark.

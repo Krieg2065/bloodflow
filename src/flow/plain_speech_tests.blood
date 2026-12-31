@@ -1,0 +1,45 @@
+/// Ordinary sentences that once came out wrong: what was said must be typed, no more and no less.
+namespace tinydictate.flow
+
+priv fn typed_as(text: str, lang: str) -> str { Rules { cleanup: true }.apply_in(text, .Other, lang) }
+
+test "words that are right twice stay, slips go" {
+    for text in [
+        "I told you you were right.", "I gave her her book back.", "What it is is a problem.", "Turn it on on Monday.", "Come in in the morning.", "The house you live in in Rome is nice.", "We flew to Bora Bora.",
+        "He loves me, he loves me not.", "We had meetings back to back to back today.", "Day after day after day we waited.",
+    ] { assert typed_as(text, "en") == text }
+    assert typed_as("The cat sat on on the mat.", "en") == "The cat sat on the mat." && typed_as("I think you you should go.", "en") == "I think you should go."
+    assert typed_as("We should we should leave.", "en") == "We should leave." && typed_as("Go to the to the shop.", "en") == "Go to the shop."
+}
+
+test "only a real correction takes something back" {
+    for text in ["It was good, I mean really good.", "Is this the way? No, no, this way.", "Can you come? No, sorry, I can't come."] { assert typed_as(text, "en") == text }
+    assert typed_as("Das war gut, ich meine richtig gut.", "de") == "Das war gut, ich meine richtig gut."
+    assert typed_as("We need three chairs, no sorry, four chairs.", "en") == "We need four chairs."
+    assert typed_as("Quiero dos cafés, no, perdón, tres cafés.", "es") == "Quiero tres cafés."
+    assert typed_as("Could you do it by Friday? No, I mean by Monday.", "en") == "Could you do it by Monday."
+    assert typed_as("I saw my dog, no, I mean my cat.", "en") == "I saw my cat."
+}
+
+test "short forms and questions in quotes do not begin a new sentence" {
+    for text in ["We hired Acme Inc. to do the work.", "\"Are you coming?\" she asked."] { assert typed_as(text, "en") == text }
+    assert typed_as("are you coming? yes", "en") == "Are you coming? Yes"
+}
+
+test "a greeting names everyone, and a question is no greeting" {
+    let r = Rules { cleanup: true }
+    assert r.apply_in("Hi Anna, Ben and Tom, the meeting is at ten. Thanks, Eva.", .Email, "en").starts_with("Hi Anna, Ben and Tom,\n\nThe meeting is at ten.")
+    assert r.apply_in("Hi Anna, Ben and Tom are coming. Thanks, Eva.", .Email, "en").starts_with("Hi Anna,\n\nBen and Tom are coming.")
+    assert r.apply_in("Hello? Is anyone there?", .Email, "en") == "Hello? Is anyone there?"
+}
+
+test "a replacement with a number in it still finds its words after a model" {
+    let r = Rules { cleanup: true, replacements: [Pair { from: "form ten ninety nine", to: "Form 1099" }] }
+    assert r.apply_in(r.tidied("Um, please send me form ten ninety nine today.", "en"), .Other, "en") == "Please send me Form 1099 today."
+    assert Rules { cleanup: true }.tidied("It costs two hundred euros.", "en") == "It costs €200."
+}
+
+test "Medium does not stop at a dash" {
+    let r = Rules { cleanup: true, level: .Medium }
+    assert r.apply_in("Hello - this is new.", .Other, "en") == "Hello - this is new."
+}

@@ -31,6 +31,8 @@ pub struct App {
     /// The program's own path.
     program: str = ""
     settings: tinydictate.core.Settings
+    /// `settings.json` is there but could not be read: it is set aside before anything is saved.
+    settings_unread: bool = false
     /// The dictionary's terms, as hints for the recogniser and for the menu.
     words: tinydictate.core.Vocabulary
     /// `vocabulary.json` could not be read this time, so it must not count as moved.
@@ -40,6 +42,8 @@ pub struct App {
     joins: tinydictate.core.Continuation
     phase: Phase = Phase.Loading
     current: Current = Current {}
+    /// The talk key is held, but the last dictation is still being written down.
+    waiting: bool = false
     /// Grows with every sign that the caret may have moved.
     revision: u64 = 0
     /// The languages that can be used now, and where their packs are.
@@ -116,6 +120,7 @@ pub fn App.load(dir: str) -> App needs { std.sys.Fs, std.sys.Clock } {
         library: move library,
         dir: dir.clone(),
         settings: settings.settings.clone(),
+        settings_unread: settings.status == tinydictate.core.LoadStatus.Unreadable,
         words: words.vocabulary.clone(),
         words_unread: words.status == tinydictate.core.LoadStatus.Unreadable,
         joins: tinydictate.core.Continuation.new(),
@@ -146,8 +151,9 @@ pub fn App.cue(a: App, c: tinydictate.platform.Cue) needs { tinydictate.platform
     if a.settings.sounds { tinydictate.platform.Shell.cue(c) }
 }
 
-pub fn App.save_settings(a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell } {
-    if (try a.settings.save(a.dir)).is_err() {
+pub fn App.save_settings(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell } {
+    if a.settings_unread && tinydictate.core.set_settings_aside(a.dir) { a.settings_unread = false }
+    if a.settings_unread || (try a.settings.save(a.dir)).is_err() {
         a.log(.SystemError { area: .Settings, code: 0 })
         tinydictate.platform.Shell.notify("Settings not saved", "BloodFlow could not write its settings file.")
     }

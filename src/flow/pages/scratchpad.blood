@@ -84,7 +84,9 @@ pub fn on_scratchpad(mut s: Flow, move msg: ScratchpadMsg, mut cmds: ui.Cmds<Msg
             enter_scratchpad(mut s)?
         }
         .Undo => {
-            if std.mem.replace(mut s.scratchpad.deleted, .None) is .Some(n) { restore_note(n)? }
+            // Kept until it is safely back.
+            if s.scratchpad.deleted is .Some(n) { restore_note(n)? }
+            s.scratchpad.deleted = .None
             enter_scratchpad(mut s)?
         }
         .Copy => {

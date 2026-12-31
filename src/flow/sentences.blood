@@ -56,7 +56,7 @@ priv fn is_shortened(core: str) -> bool {
     // An initial, as in "J. Smith".
     if core.len() == width_of(c) && lower_of(c) != c && c != 'I' && c != 0x42F { return true }
     match std.text.lower(core) {
-        "mr" | "mrs" | "ms" | "dr" | "prof" | "vs" | "etc" | "approx" | "г" | "ул" | "стр" | "рис" | "др" | "пр" | "вул" => true,
+        "mr" | "mrs" | "ms" | "dr" | "prof" | "vs" | "etc" | "approx" | "inc" | "ltd" | "corp" | "jr" | "sr" | "st" | "ft" | "lbs" | "dept" | "г" | "ул" | "стр" | "рис" | "др" | "пр" | "вул" => true,
         _ => false,
     }
 }
@@ -143,7 +143,14 @@ priv fn capitalise_sentences(mut d: Draft) {
                 out.push(run)
             } else { out.push(capitalised(run, d.lang)) }
         } else { out.push(run) }
-        if !w.core.is_empty() { start = closes_sentence(run, d.slots, d.lang) }
+        if !w.core.is_empty() { start = closes_sentence(run, d.slots, d.lang) && !asks_in_quotes(w.tail) }
     }
     d.text = out
+}
+
+/// `"Are you coming?" she asked.` goes on; the recogniser knows better where the sentence ends.
+priv fn asks_in_quotes(tail: str) -> bool {
+    if !tail.contains("?") && !tail.contains("!") { return false }
+    let last = std.text.scalar_at(tail, std.text.char_start_before(tail, tail.len()))
+    last == '"' || last == 0x201D || last == 0x2019 || last == '\'' || last == 0xBB
 }

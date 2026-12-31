@@ -23,6 +23,8 @@ pub struct SettingsState {
     mcp_write: bool = false
     asking: Asking = Asking.Nothing
     languages: LanguagesState = LanguagesState {}
+    /// The page was read before, so `model` and `base` may hold something typed.
+    read: bool = false
 }
 
 pub enum SettingsMsg {
@@ -55,13 +57,15 @@ pub enum SettingsMsg {
 
 /// Called when the page opens: read what it shows.
 pub fn enter_settings(mut s: Flow) needs { sql.Db } fails { sql.Error } {
+    let was = s.tools.ai.clone()
     s.reload_tools()?
     enter_clean(mut s)?
     // Kept while a finished dictation reads the page again under the user's hands.
     let old = s.settings.clone()
+    let typed = old.read && was.provider == s.tools.ai.provider && old.ai_changed(was)
     s.settings = SettingsState {
         open: old.open, outcome: old.outcome.clone(), test_ok: old.test_ok, testing: old.testing, problem: old.problem.clone(),
-        model: s.tools.ai.model.clone(), base: s.tools.ai.base.clone(),
+        model: if typed { old.model.clone() } else { s.tools.ai.model.clone() }, base: if typed { old.base.clone() } else { s.tools.ai.base.clone() }, read: true,
         keeping: Keeping.load()?, mcp_on: setting("mcp.on")? == "1", mcp_write: setting("mcp.write")? == "1",
         languages: old.languages.clone(),
     }
@@ -128,8 +132,9 @@ pub fn on_settings(mut s: Flow, move msg: SettingsMsg, mut cmds: ui.Cmds<Msg>) n
                 .DeleteAll => {
                     delete_everything()?
                     s.reload_cleaning()?
-                    s.reload_tools()?
+                    s.follow_ai()?
                     s.notetaker = NotetakerState {}
+                    s.scratchpad = ScratchpadState {}
                 }
             }
             s.change = .None

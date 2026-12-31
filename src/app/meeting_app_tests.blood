@@ -89,6 +89,17 @@ test "without the computer's sound the microphone alone is recorded, and the pag
         flow.requests.push(.StartMeeting { title: "" })
         for _ in 0..4u64 { meet(mut a, mut r, mut flow) }
         assert flow.status.meeting is .Some(m) && m.sound_problem == "not allowed" && m.mic_problem.is_empty()
+        // Once it can be recorded, the others are heard after all.
+        s = Fake.peek()
+        s.sound_problem = ""
+        Fake.poke(s)
+        meet(mut a, mut r, mut flow)
+        assert !Fake.peek().sound_open
+        let .Some(m) = std.mem.replace(mut a.meeting, .None) else { assert false; return }
+        m.sound_again_ns = 0
+        a.meeting = .Some(move m)
+        meet(mut a, mut r, mut flow)
+        assert Fake.peek().sound_open && flow.status.meeting is .Some(m) && m.sound_problem == ""
         while Fake.peek().audio.len() > 0 { meet(mut a, mut r, mut flow) }
         // Quitting in the middle keeps the last words.
         a.leave_meeting(mut r, mut flow)

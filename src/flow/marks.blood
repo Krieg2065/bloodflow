@@ -24,7 +24,7 @@ const SIGNS: [(str, str); 9] = [
 priv fn points_at(w: str) -> bool {
     match w {
         "a" | "an" | "the" | "this" | "that" | "these" | "my" | "your" | "our" | "their" | "his" | "her" | "its" | "each" | "every" | "one" | "another" | "any"
-            | "no" | "same" | "whole" | "entire" | "last" | "first" | "second" | "third" | "of" | "in" | "on" | "per" | "with" | "without" | "by" | "for" | "to"
+            | "no" | "same" | "whole" | "entire" | "last" | "first" | "second" | "third" | "fourth" | "fifth" | "sixth" | "seventh" | "eighth" | "ninth" | "tenth" | "of" | "in" | "on" | "per" | "with" | "without" | "by" | "for" | "to"
             | "add" | "insert" | "remove" | "delete" | "use" | "type" | "put" | "press" | "say" | "says" | "said" | "called" | "word" | "missing" | "extra" | "oxford"
             | "brand" | "whole" | "some" | "or" | "eine" | "einen" | "einer" | "der" | "die" | "den" | "une" | "la" | "le" | "un" | "una" => true
         _ => false
@@ -33,8 +33,16 @@ priv fn points_at(w: str) -> bool {
 
 /// After these words too.
 priv fn is_talked_about(w: str) -> bool {
-    match w { "of" | "is" | "was" | "are" | "has" | "had" | "at" | "from" | "that" | "which" | "will" | "would" | "should" | "character" | "characters" | "key" | "separated" | "splice" | "cancer" | "between" | "after" | "before" | "ends" | "ended" | "starts" | "items" | "von" | "de" | "del" => true, _ => false }
+    match w {
+        "of" | "is" | "was" | "are" | "has" | "had" | "at" | "from" | "that" | "which" | "will" | "would" | "should" | "character" | "characters" | "key" | "separated" | "splice" | "cancer" | "between" | "after" | "before" | "ends" | "ended" | "starts" | "items" | "von" | "de" | "del" => true
+        // "his new line manager", "read the next line aloud", "colon surgery"
+        "manager" | "managers" | "management" | "tester" | "aloud" | "surgery" | "surgeon" | "polyp" | "polyps" | "cleanse" | "tissue" | "infection" | "screening" | "exam" | "suivante" | "suivant" => true
+        _ => false
+    }
 }
+
+/// "trial period": one word for a stretch of time.
+priv fn names_a_time(w: str) -> bool { match w { "trial" | "grace" | "holiday" | "notice" | "probation" | "waiting" | "transition" | "lunch" | "class" | "free" | "time" => true, _ => false } }
 
 /// The mark spoken at `at`, if it is meant as one.
 priv fn mark_at(words: [Word], at: u64, lang: str, many: bool) -> Option<Mark> {
@@ -57,7 +65,8 @@ priv fn mark_at(words: [Word], at: u64, lang: str, many: bool) -> Option<Mark> {
         if name == "start a new paragraph" { if !open || !closed { continue } }
         else if open && closed && !(at == 0 && after == "") {}
         else if at == 0 && !sign.contains("\n") { continue }
-        else if !open && points_at(before) || !closed && is_talked_about(after) { continue }
+        else if !open && (points_at(before) || before.ends_with("'s") || name == "à la ligne" && before.starts_with("pêch")) || !closed && is_talked_about(after) { continue }
+        if name == "period" && !open && !many && names_a_time(before) { continue }
         // "The trial period." is no command; "bread comma and butter period" is.
         if name == "period" && !open && !many && has_article(words, at) || name == "period" && !closed && !many { continue }
         if name == "colon" && !open && !many && has_article(words, at) { continue }
@@ -156,7 +165,9 @@ test "talking about a mark or a line stays words" {
         "Please remove the comma in the second sentence.", "We are launching a new line of shoes in spring.", "The trial period ends on Monday.",
         "We are still in the trial period.", "Start a new paragraph after the introduction, please.", "She waited in the new line at the airport.",
         "There should be a question mark at the end of that title.", "The bus came to a full stop.", "Colon cancer is treatable.", "Go to the next line.",
-        "Comma separated values", "It was a long period of rain.",
+        "Sarah is Tom's new line manager.", "They introduced two new line managers.", "As new line manager, I want to meet everyone.", "She had colon surgery last week.", "Read next line aloud.",
+        "I have math fourth period.", "It is free during trial period.", "Comma separated values", "It was a long period of rain.",
     ] { assert marked(text, "en") == text }
     assert marked("new line", "ru") == "new line"
+    for text in ["Il aime la pêche à la ligne.", "Passe à la ligne suivante."] { assert marked(text, "fr") == text }
 }

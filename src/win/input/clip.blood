@@ -102,9 +102,11 @@ priv fn read_all() -> KeptClip needs { ClipSys, ClipMore } {
     while format != 0 {
         seen += 1
         if is_memory_format(format) {
-            let bytes = read_format(format, MAX_KEPT_BYTES)
-            total += bytes.len()
+            let mem = ClipMore.get(format)
+            // Asked before reading: a format that is left out for its size would be lost for good.
+            if mem != 0 { total += ClipMore.size(mem) }
             if total > MAX_KEPT_BYTES { return KeptClip {} }
+            let bytes = read_format(format, MAX_KEPT_BYTES)
             if bytes.len() > 0 { found.formats.push(KeptFormat { format, bytes: move bytes }) }
         }
         format = ClipMore.next_format(format)
@@ -149,10 +151,27 @@ pub layer WinClip: tinydictate.platform.Clip needs { Kernel, HookSys, FocusSys, 
         if !done { fail tinydictate.platform.PlatformError { what: "The clipboard is in use by another program.", code: 0 } }
     }
     fn press(keys: tinydictate.platform.ClipKeys) fails { tinydictate.platform.PlatformError } {
+        // By the time of a paste the old words may be erased already, so that one goes through in any case.
+        if !typing_keys_let_go() && !(keys is .Paste) { fail tinydictate.platform.PlatformError { what: "A key was held down for too long. Press the shortcut only briefly.", code: 0 } }
         // Lifting a held Alt without this would open the program's menu bar.
         let _ = send_keys(mask_tap())
         type_keys(ctrl_keys(match keys { .Copy => 'C', .Paste => 'V', .Undo => 'Z' }))?
     }
+}
+
+const LET_GO_TRIES: u64 = 100
+const LET_GO_MS: u32 = 10
+
+/// Waits until no letter or digit is held. With its modifiers lifted, the key of a shortcut that is still down would
+/// type itself over the selection.
+priv fn typing_keys_let_go() -> bool needs { Kernel, HookSys } {
+    for _ in 0..LET_GO_TRIES {
+        let held = false
+        for key in 0x30i32..0x5B { if HookSys.async_key(key) < 0 { held = true } }
+        if !held { return true }
+        Kernel.sleep(LET_GO_MS)
+    }
+    false
 }
 
 /// Ctrl and one letter, pressed and let go.

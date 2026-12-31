@@ -20,7 +20,7 @@ pub fn is_known_language(lang: str) -> bool {
 priv fn code(c: std.text.Char) -> u32 { c }
 
 /// Scripts without spaces: every character counts as a word.
-priv fn is_ideograph(u: u32) -> bool { u >= 0x3040 && u <= 0x30FF || u >= 0x3400 && u <= 0x9FFF || u >= 0xF900 && u <= 0xFAFF || u >= 0x20000 && u <= 0x3FFFF }
+pub fn is_ideograph(u: u32) -> bool { u >= 0x3040 && u <= 0x30FF || u >= 0x3400 && u <= 0x9FFF || u >= 0xF900 && u <= 0xFAFF || u >= 0x20000 && u <= 0x3FFFF }
 
 priv fn is_digit(u: u32) -> bool { u >= '0' && u <= '9' }
 
@@ -167,6 +167,12 @@ priv fn number_of(w: str, lang: str) -> u64 {
     let tens = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
     for i in 0..tens.len() { if tens[i] == w { return (i + 2) * 10 } }
     0
+}
+
+/// "drei", "tres": a number word in one of the languages known here.
+pub fn is_number_word(w: str) -> bool {
+    for lang in ["en", "de", "es", "fr", "ru"] { if number_of(w, lang) > 0 { return true } }
+    false
 }
 
 pub fn is_number(w: str) -> bool { !w.is_empty() && w.byte(0) >= 48 && w.byte(0) <= 57 }

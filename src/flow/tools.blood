@@ -63,6 +63,9 @@ pub fn Tools.others(t: Tools, id: i64) -> Vec<(str, str)> {
 
 /// Puts the two built-in ones back as they were. The user's own stay, but give up a shortcut a built-in one needs.
 pub fn reset_transforms() needs { sql.Db } fails { sql.Error } {
+    let auto = std.num.parse_i64(setting("transforms.auto")?) ?? 0
+    let own = sql"SELECT COUNT(*) FROM transforms WHERE id = $auto AND builtin = 0".scalar<i64>()? > 0
+    let name = sql"SELECT COALESCE((SELECT name FROM transforms WHERE id = $auto), '')".scalar<str>()?
     let _ = sql"DELETE FROM transforms WHERE builtin <> 0".exec()?
     let position: i64 = -10
     for t in builtins() {
@@ -70,8 +73,8 @@ pub fn reset_transforms() needs { sql.Db } fails { sql.Error } {
         let _ = sql"INSERT INTO transforms(name, about, prompt, hotkey, position, builtin) VALUES(${t.name}, ${t.about}, ${t.prompt}, ${t.hotkey}, $position, 1)".exec()?
         position += 1
     }
-    // Without a choice of its own, "after dictation" means Polish.
-    put_setting("transforms.auto", "${sql"SELECT id FROM transforms WHERE builtin <> 0 ORDER BY position LIMIT 1".scalar<i64>()?}")?
+    // Without a choice of its own, "after dictation" means Polish. The built-in ones have new numbers now.
+    if !own { put_setting("transforms.auto", "${sql"SELECT id FROM transforms WHERE builtin <> 0 ORDER BY name <> $name, position LIMIT 1".scalar<i64>()?}")? }
     put_setting("transforms.ready", "1")?
 }
 
@@ -87,6 +90,8 @@ pub fn Transform.save(t: Transform) -> i64 needs { sql.Db } fails { sql.Error } 
 /// Built-in ones stay.
 pub fn remove_transform(id: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM transforms WHERE id = $id AND builtin = 0".exec()?
+    // Its number may be given to the next new one, which must not run after every dictation unasked.
+    if setting("transforms.auto")? == "$id" && sql"SELECT COUNT(*) FROM transforms WHERE id = $id".scalar<i64>()? == 0 { put_setting("transforms.auto", "0")? }
 }
 
 pub fn load_ai() -> tinydictate.ai.Config needs { sql.Db } fails { sql.Error } {

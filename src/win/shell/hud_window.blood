@@ -114,6 +114,14 @@ pub fn hud_label_changed(owner: u64, label: u64) needs { Os } {
     let _ = with_ui(owner) { mut u => u.hud = next.clone() }
 }
 
+/// The screens, their scale or the taskbar changed. The next frame moves the window.
+pub fn hud_screens_changed(owner: u64) needs { Os } {
+    let .Some(old) = with_ui(owner) { mut u => u.hud.clone() } else { return }
+    if !old.showing { return }
+    let next = place(old)
+    let _ = with_ui(owner) { mut u => u.hud = next.clone() }
+}
+
 priv fn faded(hud: Hud, dt: f32) -> f32 {
     let hiding = hud.state is .Hidden
     if hud.reduce_motion { return if hiding { 0.0 } else { 1.0 } }

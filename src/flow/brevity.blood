@@ -28,14 +28,17 @@ priv fn shorter_line(line: str) -> str {
     let i: u64 = 0
     while i < words.len() {
         let taken: u64 = 0
-        let first = std.text.scalar_at(words[i].core, 0)
-        let was_capital = !words[i].core.is_empty() && lower_of(first) != first
+        // A dash on its own has no letters.
+        let was_capital = !words[i].core.is_empty() && lower_of(std.text.scalar_at(words[i].core, 0)) != std.text.scalar_at(words[i].core, 0)
         for (long, short) in SHORTER {
             let n = spells(words, i, long)
             if n == 0 { continue }
             // "whether or not" may end a clause, where it has to stay.
             if !words[i + n - 1].tail.is_empty() || i + n >= words.len() { continue }
-            if short != "" { out.push(if was_capital || capital { capitalised(short, "en") } else { short.clone() }); capital = false } else { capital = was_capital || capital }
+            // "will can" and "does he can"
+            if long == "have the ability to" && has_helper_before(words, i) { continue }
+            let put = if (short == "most" || short == "many") && is_determiner(phrase_key(words[i + n].core)) { "$short of" } else { short.clone() }
+            if put != "" { out.push(if was_capital || capital { capitalised(put, "en") } else { put }); capital = false } else { capital = was_capital || capital }
             taken = n
             break
         }
@@ -46,6 +49,29 @@ priv fn shorter_line(line: str) -> str {
         i += 1
     }
     if changed { std.text.join(out, " ") } else { line.clone() }
+}
+
+/// A word shortly before `at`, in the same clause, that needs a plain verb after it.
+priv fn has_helper_before(words: [Word], at: u64) -> bool {
+    let k = at
+    while k > 0 && at - k < 3 && words[k - 1].tail.is_empty() {
+        k -= 1
+        let w = phrase_key(words[k].core)
+        if w.ends_with("n't") || w.ends_with("'ll") || w.ends_with("'d") { return true }
+        match w { "will" | "would" | "may" | "might" | "must" | "should" | "can" | "could" | "shall" | "to" | "not" | "do" | "does" | "did" => return true, _ => {} }
+    }
+    false
+}
+
+priv fn is_determiner(w: str) -> bool {
+    match w { "the" | "this" | "that" | "these" | "those" | "my" | "your" | "our" | "his" | "her" | "its" | "their" | "them" | "us" | "it" | "you" => true, _ => false }
+}
+
+test "shorter wording stays right, and signs on their own are no trouble" {
+    let same = ["Hello - this is new.", "- - -", "You will have the ability to export the data.", "I want to have the ability to edit it.", "Does he have the ability to swim?", "They don't have the ability to pay."]
+    for text in same { assert shorter_line(text) == text }
+    assert shorter_line("The majority of the team came.") == "Most of the team came." && shorter_line("The majority of people came.") == "Most people came."
+    assert shorter_line("We lost a large number of our files.") == "We lost many of our files." && shorter_line("We have the ability to win.") == "We can win."
 }
 
 test "roundabout phrases get shorter, and nothing else changes" {

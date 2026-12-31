@@ -128,8 +128,6 @@ pub struct Flow {
     toast: str = ""
     /// Wall clock, refreshed every turn of the window loop.
     now_ms: i64 = 0
-    /// Local time minus UTC, now.
-    offset_ms: i64 = 0
     zone: Zone = Zone {}
     /// A page wants the clipboard's text; the window answers with `Msg.Pasted`.
     wants_paste: bool = false

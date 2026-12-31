@@ -30,6 +30,8 @@ pub struct MeetingRun {
     listens_for: Vec<str> = []
     /// When to try a lost microphone again, on the monotonic clock.
     mic_again_ns: u64 = 0
+    /// The same for the computer's sound.
+    sound_again_ns: u64 = 0
     near_level: f32 = 0.0
     far_level: f32 = 0.0
     stopping: bool = false
@@ -70,7 +72,8 @@ const WORDLESS_MS: i64 = 20_000
 const SPEECH_LEVEL: f32 = 0.3
 const LAG_KEPT_MS: i64 = 500
 const MOST_SILENCE_MS: i64 = 10_000
-const MIC_RETRY_NS: u64 = 3_000_000_000
+/// How long to wait before trying a lost source again.
+const RETRY_NS: u64 = 3_000_000_000
 const FILE_PIECE_MS: u64 = 1_000
 const FILE_AHEAD_MS: i64 = 20_000
 /// How long the last words may take without a sign of life. After that the meeting closes with what was heard.
@@ -123,12 +126,7 @@ priv fn App.open_meeting(a: App, mut m: MeetingRun, mut r: tinydictate.core.Reco
     m.from_ns = std.perf.now_ns()
     if m.file is .Some(_) { return }
     a.open_mic(mut m)
-    try { tinydictate.platform.SystemAudio.open()? } catch {
-        e => {
-            a.log(.SystemError { area: .Meeting, code: e.code })
-            m.sound_problem = e.what.clone()
-        }
-    }
+    a.open_sound(mut m)
     a.cue(.Start)
     if a.settings.detect { tinydictate.platform.Shell.hud_label("") } else { a.show_language() }
     tinydictate.platform.Shell.hud(.Meeting, 0.0)
@@ -148,7 +146,21 @@ priv fn App.lose_mic(a: App, mut m: MeetingRun, e: tinydictate.platform.Platform
     m.mic_refused = e.needs_permission
     m.mic_zeros = 0
     m.near_level = 0.0
-    m.mic_again_ns = std.perf.now_ns() + MIC_RETRY_NS
+    m.mic_again_ns = std.perf.now_ns() + RETRY_NS
+}
+
+priv fn App.open_sound(a: App, mut m: MeetingRun) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.SystemAudio } {
+    m.sound_problem = ""
+    try { tinydictate.platform.SystemAudio.open()? } catch { e => a.lose_sound(mut m, e) }
+}
+
+/// Headphones pulled out, or a loudspeaker that is gone for a moment: tried again, like the microphone.
+priv fn App.lose_sound(a: App, mut m: MeetingRun, e: tinydictate.platform.PlatformError) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.SystemAudio } {
+    if m.sound_again_ns == 0 { a.log(.SystemError { area: .Meeting, code: e.code }) }
+    tinydictate.platform.SystemAudio.close()
+    m.sound_problem = e.what.clone()
+    m.far_level = 0.0
+    m.sound_again_ns = std.perf.now_ns() + RETRY_NS
 }
 
 /// Moves sound of both voices to the recogniser. Where a source gives nothing, silence keeps the two in step.
@@ -160,16 +172,10 @@ priv fn App.listen_in(a: App, mut m: MeetingRun, r: tinydictate.core.Recognizer)
     if m.mic_problem.is_empty() {
         try { let _ = tinydictate.platform.Mic.read(mut near)? } catch { e => a.lose_mic(mut m, e) }
     }
+    if !m.sound_problem.is_empty() && std.perf.now_ns() >= m.sound_again_ns { a.open_sound(mut m) }
     let far: Vec<f32> = []
     if m.sound_problem.is_empty() {
-        try { let _ = tinydictate.platform.SystemAudio.read(mut far)? } catch {
-            e => {
-                a.log(.SystemError { area: .Meeting, code: e.code })
-                tinydictate.platform.SystemAudio.close()
-                m.sound_problem = e.what.clone()
-                m.far_level = 0.0
-            }
-        }
+        try { let _ = tinydictate.platform.SystemAudio.read(mut far)? } catch { e => a.lose_sound(mut m, e) }
     }
     let due = ((std.perf.now_ns() - m.from_ns) / 1_000_000).to_i64()
     m.count_zeros(near)

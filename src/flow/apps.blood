@@ -26,6 +26,15 @@ pub fn kind_of(app: tinydictate.platform.FrontApp) -> AppKind {
     }
 }
 
+/// Terminals on Windows. There Ctrl+C stops what is running instead of copying when nothing is selected.
+pub fn is_windows_terminal(app: tinydictate.platform.FrontApp) -> bool {
+    match std.text.ascii_lower_str(app.id) {
+        "windowsterminal.exe" | "wt.exe" | "openconsole.exe" | "conhost.exe" | "cmd.exe" | "powershell.exe" | "pwsh.exe" | "mintty.exe" | "putty.exe" | "kitty.exe" | "wezterm-gui.exe" | "alacritty.exe"
+            | "hyper.exe" | "tabby.exe" | "warp.exe" | "wsl.exe" | "bash.exe" | "mobaxterm.exe" => true
+        _ => false
+    }
+}
+
 /// Terminals, programs with a terminal in them, and tables. See `Place.lines`.
 pub fn takes_lines(app: tinydictate.platform.FrontApp) -> bool {
     let id = std.text.ascii_lower_str(app.id)
@@ -50,6 +59,11 @@ test "programs are sorted by id, and a browser alone says nothing" {
     assert kind("com.tinyspeck.slackmacgap") == .Work && kind("com.apple.mail") == .Email
     assert kind("claude.exe") == .Prompt && kind("com.microsoft.Word") == .Document
     for id in ["com.apple.Safari", "com.google.Chrome", "chrome.exe", "msedge.exe", "firefox.exe", ""] { assert kind(id) == .Other }
+}
+
+test "only terminals on Windows read Ctrl+C as stop" {
+    for id in ["WindowsTerminal.exe", "cmd.exe", "bash.exe"] { assert is_windows_terminal(tinydictate.platform.FrontApp { id: id.clone() }) }
+    for id in ["com.apple.Terminal", "Code.exe", "EXCEL.EXE", ""] { assert !is_windows_terminal(tinydictate.platform.FrontApp { id: id.clone() }) }
 }
 
 test "terminals and tables never get a line break" {

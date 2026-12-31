@@ -149,7 +149,7 @@ priv fn name_at(text: str, t: Folded, at: u64, names: [Spelling], first: bool, l
     let longest: u64 = 0
     for k in 0..names.len() {
         let n = spelled_at(t.chars, at, names[k])
-        if n > longest { which = k; longest = n }
+        if n > longest && !is_ordinary(text, t, at, n, names[k]) { which = k; longest = n }
     }
     // At a sentence start the capital says nothing, and German gives one to every noun.
     if longest > 0 || first || !is_at_home(lang) { return (which, longest) }

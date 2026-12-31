@@ -68,17 +68,7 @@ priv fn caret_moved(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Flow) -> bool
 }
 
 priv fn set_clock(mut s: Flow) needs { std.sys.Clock } {
-    let now = std.sys.Clock.wall()
-    s.now_ms = now.ns / 1_000_000
-    let local = std.time.local(now) catch { std.sys.IoError { .. } => std.time.utc(now) }
-    s.offset_ms = seconds_of(local) * 1000 - seconds_of(std.time.utc(now)) * 1000
-}
-
-priv fn seconds_of(t: std.time.DateTime) -> i64 {
-    let hour: u8 = t.time.hour
-    let minute: u8 = t.time.minute
-    let second: u8 = t.time.second
-    std.time.days_from_civil(t.date) * 86_400 + hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64()
+    s.now_ms = std.sys.Clock.wall().ns / 1_000_000
 }
 
 pub fn window_spec(size: ui.Size) -> ui.app.WindowSpec {

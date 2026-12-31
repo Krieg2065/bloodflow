@@ -54,6 +54,12 @@ pub fn Settings.save(s: Settings, dir: str) needs { std.sys.Fs } fails { std.sys
     write_json(dir, SETTINGS_FILE, std.json.encode(file))?
 }
 
+/// Moves a file that could not be read out of the way, so that saving cannot destroy the user's choices.
+pub fn set_settings_aside(dir: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(dir, SETTINGS_FILE)
+    !((try std.sys.Fs.exists(path)).ok() ?? true) || set_aside(path)
+}
+
 /// The wanted language if the model has it, else English, else the model's first.
 pub fn pick_language(wanted: str, available: [str]) -> str {
     for code in available { if code == wanted { return wanted.clone() } }

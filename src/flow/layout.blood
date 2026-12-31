@@ -126,6 +126,14 @@ priv fn announces(words: [tinydictate.clean.Tok]) -> bool {
     false
 }
 
+/// Said before numbers without any pause, these make them a count of points: "agenda one budget two hiring". After "buy"
+/// or "ingredients" they say how many: "one lemon, two limes, three oranges".
+priv fn announces_points(words: [tinydictate.clean.Tok]) -> bool {
+    let from = if words.len() > 16 { words.len() - 16 } else { 0 }
+    for i in from..words.len() { match words[i].w { "agenda" | "steps" | "points" | "topics" | "tasks" | "goals" | "reasons" | "priorities" | "questions" => return true, _ => {} } }
+    false
+}
+
 priv fn find_openers(words: [Word], t: [tinydictate.clean.Tok], counting: Counting, lang: str) -> Vec<Opener> {
     let best: Vec<Opener> = []
     let i: u64 = 0
@@ -153,12 +161,25 @@ priv fn find_openers(words: [Word], t: [tinydictate.clean.Tok], counting: Counti
         let to = if x + 1 < best.len() { best[x + 1].at } else { words.len() }
         if to <= from || x + 1 < best.len() && to - from > MOST_ITEM_WORDS { return [] }
     }
+    if counting == .Bullet || counting == .Numbered {
+        // "Swap bullet point two and bullet point three", "number one in sales and number two in support"
+        let bare = true
+        for x in 0..best.len() {
+            let from = best[x].at + best[x].len
+            let to = if x + 1 < best.len() { best[x + 1].at } else { words.len() }
+            if to - from > 1 && t[to - 1].w == "and" { to -= 1 }
+            let number = to - from == 1 && (tinydictate.clean.is_number(t[from].w) || value_of(t[from].w) is .Some(_))
+            let place = counting == .Numbered && match t[from].w { "in" | "on" | "for" | "at" | "of" => t[from].gap == tinydictate.clean.NO_PAUSE, _ => false }
+            if !number && !place { bare = false }
+        }
+        if bare { return [] }
+    }
     if counting == .Numbered && t[best[0].at].gap == tinydictate.clean.NO_PAUSE && best[0].at > 0 && !announces(t[..best[0].at]) { return [] }
     if counting == .Bare {
         let set_off = true
         for o in best { if !(o.at + 1 < words.len() && t[o.at + 1].gap != tinydictate.clean.NO_PAUSE && (o.at == 0 || t[o.at].gap != tinydictate.clean.NO_PAUSE)) { set_off = false } }
         // "I have one dog, two cats and three birds" is no list; "agenda one budget two hiring three move" is.
-        if !set_off && (best.len() < 3 || !announces(t[..best[0].at]) || best[best.len() - 1].at + 1 >= words.len()) { return [] }
+        if !set_off && (best.len() < 3 || !announces_points(t[..best[0].at]) || best[best.len() - 1].at + 1 >= words.len()) { return [] }
         // "one, two, three" only counts.
         for x in 1..best.len() { if best[x].at == best[x - 1].at + 1 { return [] } }
     }
@@ -403,6 +424,8 @@ test "what only sounds like a list stays a sentence" {
     for text in [
         "First of all, I want to say thank you. It was a lovely evening.", "My first job was in a bakery and my second one was in a bank.", "She came first in the race and he came second.",
         "One of the two chairs is broken, so I need one more.", "First I went to the bank and then I met Rosa for lunch.", "I have one dog, two cats and three birds.",
+        "I need to buy one lemon, two limes, three oranges and some mint.", "The ingredients are one egg, two cups of milk and three spoons of sugar.", "Pack 1 jacket, 2 shirts, 3 pairs of socks.",
+        "Swap bullet point two and bullet point three.", "Among those three companies we are number one in sales and number two in support.",
         "Count with me: one, two, three, four.", "The bullet point is too long and the bullet point is wrong.",
     ] { assert laid(text, .Document) == text }
     // Chats and assistants get one line.

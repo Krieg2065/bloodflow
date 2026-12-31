@@ -135,8 +135,14 @@ pub fn Rules.tidied(r: Rules, heard: str, lang: str) -> str {
     let d = Draft { text: heard.clone(), slots: [], lang: lang.clone() }
     write_marks(mut d)
     tidy(mut d)
-    write_numerals(mut d)
+    // "Form ten ninety nine" may be what a replacement waits for; the numbers are written after it.
+    if !says_numbers(r.phrases()) { write_numerals(mut d) }
     d.text.clone()
+}
+
+priv fn says_numbers(phrases: [str]) -> bool {
+    for p in phrases { for w in phrase_key(p).split(" ") { if is_scale(w) || value_of(w) is .Some(_) { return true } } }
+    false
 }
 
 /// One or two sentences on one line.

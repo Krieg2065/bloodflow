@@ -55,6 +55,29 @@ priv fn spelled_at(t: [u32], at: u64, s: Spelling) -> u64 {
     if !end_of_name(t, i) || (s.plain && !joined) { 0 } else { i - at }
 }
 
+const TINY_WORDS: str = "i a am an as at be by do go he hi if in is it me my no of oh ok on or so to up us we"
+
+priv fn is_common_word(w: str) -> bool {
+    for list in [TINY_WORDS, STOP_WORDS[0]] { for s in list.split(" ") { if s == w { return true } } }
+    false
+}
+
+/// What stands at `at` is made of ordinary words that only share their letters with `s`: "I am" for IAM, "it in" for
+/// ITIN, "a dam" for Adam, "I ran" for Iran, "it" for IT.
+priv fn is_ordinary(text: str, t: Folded, at: u64, n: u64, s: Spelling) -> bool {
+    let parts: Vec<str> = [""]
+    for c in t.chars[at..(at + n)] {
+        if is_gap(c) { parts.push("") } else { std.text.push_scalar(mut parts[parts.len() - 1], c) }
+    }
+    if parts.len() == 1 {
+        let heard = text[t.at[at]..t.at[at + n]].clone()
+        return is_all_capitals(s.text) && !is_all_capitals(heard) && is_common_word(parts[0])
+    }
+    if s.plain && (parts[0] == "a" || parts[0] == "an" || parts[0] == "i") { return true }
+    for p in parts { if !is_common_word(p) { return false } }
+    true
+}
+
 /// Consonants as they sound, and a vowel at the front: "mustiz" and "mustyes" are the same. Latin letters only.
 /// Many people don't speak an r before a consonant or at the end: "superbase" and "supabase" are the same too.
 priv fn sounds_of(letters: [u32]) -> str { all_sounds_of(letters, false) }

@@ -13,7 +13,7 @@
 #import "td_mac.h"
 
 enum {
-    MAX_SOUND = 48000 * 60, // A minute without a read: nobody is listening.
+    MAX_SOUND = 48000 * 300, // Five minutes without a read, as for the microphone: nobody is listening.
     MUTED_AFTER = 4,        // Checks, one a second.
 };
 

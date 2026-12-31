@@ -1,0 +1,76 @@
+/// What the user said or chose must survive trouble with the microphone, a hasty key and an unreadable file.
+namespace tinydictate.app
+
+test "a microphone that is lost in the middle keeps what was said" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        assert reach(mut a, mut r, Phase.Idle)
+        say(speech()?)
+        press(.Pressed)
+        turn(mut a, mut r)
+        while Fake.peek().audio.len() > 0 { turn(mut a, mut r) }
+        let s = Fake.peek()
+        s.mic_lost = true
+        Fake.poke(s)
+        turn(mut a, mut r)
+        assert Fake.peek().notes[0] == "Recording stopped" && !Fake.peek().mic_open
+        press(.Released)
+        assert reach(mut a, mut r, Phase.Idle)
+        assert std.text.ascii_lower_str(Fake.peek().document) == SAID && Fake.peek().notes.len() == 1
+    }
+}
+
+test "a key pressed while the last words are written starts the next dictation" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        assert reach(mut a, mut r, Phase.Idle)
+        say(speech()?)
+        press(.Pressed)
+        press(.Released)
+        turn(mut a, mut r)
+        assert a.phase == Phase.Finalizing
+        say(speech()?)
+        press(.Pressed)
+        assert reach(mut a, mut r, Phase.Recording)
+        press(.Released)
+        assert reach(mut a, mut r, Phase.Idle)
+        assert std.text.ascii_lower_str(Fake.peek().document) == "$SAID $SAID"
+        // Let go too early: nothing is recorded later by surprise, and it can be heard.
+        say(speech()?)
+        press(.Pressed)
+        press(.Released)
+        turn(mut a, mut r)
+        press(.Pressed)
+        press(.Released)
+        turn(mut a, mut r)
+        assert !a.waiting
+        assert Fake.peek().cues[Fake.peek().cues.len() - 1] == tinydictate.platform.Cue.Error
+        assert reach(mut a, mut r, Phase.Idle)
+        for _ in 0..5u64 { turn(mut a, mut r) }
+        assert a.phase == Phase.Idle && !Fake.peek().mic_open
+    }
+}
+
+test "settings that cannot be read are set aside, not overwritten" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // A folder in its place cannot be read as a file on any system.
+        let path = std.path.join(dir.path(), "settings.json")
+        std.sys.Fs.make_dir_all(std.path.join(path, "mine"))?
+        let a = App.load(dir.path())
+        assert a.settings_unread
+        a.save_settings()
+        assert !a.settings_unread && Fake.peek().notes.len() == 0
+        assert std.sys.Fs.exists(std.path.join("$path.bad", "mine"))?
+        assert !App.load(dir.path()).settings_unread
+    }
+}

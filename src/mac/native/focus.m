@@ -108,7 +108,9 @@ bool td_mac_is_secure(void) {
     @autoreleasepool {
         if (IsSecureEventInputEnabled()) return true;
         pid_t pid = front_pid();
-        if (pid <= 0 || pid == getpid()) return true;
+        if (pid <= 0) return true;
+        // Our own window: its notes are there to be dictated into, and its password fields turn secure event input on.
+        if (pid == getpid()) return false;
         AXUIElementRef app = copy_app(pid);
         if (app == NULL) return false; // No Accessibility access: secure event input is all there is.
         bool secure = false;

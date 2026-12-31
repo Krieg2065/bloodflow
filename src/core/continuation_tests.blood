@@ -103,3 +103,14 @@ test "capitals follow the language" {
     assert follow_in("ka", "კარგი.", "დიახ") == " დიახ"
     assert follow_in("el", "Τι κάνεις;", "καλά") == " Καλά" && follow_in("hy", "Բարև։", "ինչպես") == " Ինչպես"
 }
+
+test "a full stop the style left off comes back when the message goes on" {
+    let c = Continuation.new()
+    c.record_open(0, "See you there", lost_stop("See you there.", "See you there"))
+    assert c.place(0, "", "The train is late", "en") == ". The train is late" && c.place(0, "", "and bring tea", "en") == ". And bring tea"
+    assert c.place(0, "", ", or not", "en") == ", or not" && c.place(1, "", "The train", "en") == "The train"
+    assert c.place_as_is(0, "the train is late", "en") == ". the train is late"
+    c.record_open(0, "明天见", lost_stop("明天见。", "明天见"))
+    assert c.place(0, "", "好的", "zh") == "。好的"
+    assert lost_stop("Done.", "Done.") == "" && lost_stop("Really?", "Really") == "" && lost_stop("the end", "the end") == "" && lost_stop("", "") == ""
+}

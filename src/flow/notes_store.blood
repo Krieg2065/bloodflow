@@ -29,9 +29,9 @@ pub fn save_note(id: i64, title: str, body: str, now_ms: i64) -> i64 needs { sql
 
 pub fn delete_note(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM notes WHERE id = $id".exec()? }
 
-/// Puts a deleted note back as it was.
+/// Puts a deleted note back as it was. SQLite gives a freed number to the next new note, so it may need another one.
 pub fn restore_note(n: Note) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT INTO notes(id, title, body, created_ms, updated_ms) VALUES(${n.id}, ${n.title}, ${n.body}, ${n.created_ms}, ${n.updated_ms})".exec()?
+    let _ = sql"INSERT INTO notes(id, title, body, created_ms, updated_ms) VALUES((SELECT ${n.id} WHERE NOT EXISTS (SELECT 1 FROM notes WHERE id = ${n.id})), ${n.title}, ${n.body}, ${n.created_ms}, ${n.updated_ms})".exec()?
 }
 
 /// The title, or the first words when there is none.

@@ -21,8 +21,8 @@ pub struct Capture {
 }
 
 const BUFFER_MS: u32 = 20
-/// Three seconds of slack if the main thread stalls.
-const BUFFERS: u64 = 150
+/// Twenty seconds of slack if the main thread stalls, as behind a file dialog.
+const BUFFERS: u64 = 1000
 const HEADER: u64 = 48
 /// Every candidate format fits: 20 ms of 48 kHz stereo is 3840 bytes.
 const SLOT: u64 = 48 + 3840

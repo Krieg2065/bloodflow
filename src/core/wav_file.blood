@@ -33,7 +33,9 @@ priv fn read_header(fd: std.os.Fd, path: str, size: u64) -> WavFile needs { std.
         if at + 8 > size { break }
         let chunk = std.sys.Fs.read_exact_at(fd, at, 8)?
         let from = at + 8
-        let to = std.num.min(from + std.bytes.load_u32_le(chunk, 4).to_u64(), size)
+        let length = std.bytes.load_u32_le(chunk, 4).to_u64()
+        // A recorder that was cut off never came back to write the length: the sound runs to the end of the file.
+        let to = if length == 0 && has_tag(chunk, 0, "data") { size } else { std.num.min(from + length, size) }
         if has_tag(chunk, 0, "fmt ") { format = std.sys.Fs.read_exact_at(fd, from, std.num.min(to - from, 40))? }
         if has_tag(chunk, 0, "data") {
             if format.len() < 16 { fail WavError { what: "WAV format is missing" } }

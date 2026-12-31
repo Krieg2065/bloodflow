@@ -7,6 +7,8 @@ pub struct FakeState {
     audio: Vec<f32> = []
     mic_open: bool = false
     mic_broken: bool = false
+    /// Unplugged while recording.
+    mic_lost: bool = false
     /// What the computer plays, and why it cannot be recorded; "" when it can.
     sound: Vec<f32> = []
     sound_open: bool = false
@@ -86,8 +88,9 @@ pub layer FakeMic: tinydictate.platform.Mic needs { Fake } {
         s.mic_open = true
         Fake.poke(s)
     }
-    fn read(mut into: Vec<f32>) -> u64 {
+    fn read(mut into: Vec<f32>) -> u64 fails { tinydictate.platform.PlatformError } {
         let s = Fake.peek()
+        if s.mic_lost { fail tinydictate.platform.PlatformError { what: "the microphone is gone", code: 6 } }
         // Like a real device, hands over 100 ms at a time, and the rest once closed.
         let n = if s.mic_open { std.num.min(PIECE, s.audio.len()) } else { s.audio.len() }
         into.append_copy(s.audio.slice(0, n))

@@ -15,7 +15,9 @@ priv struct Prop { name: str, params: str, value: str }
 /// A daylight-saving rule: from `month`, `nth` `weekday` (5 is the last) at `second` on, the clock is `offset` seconds
 /// ahead of UTC. `before` is the offset until then.
 @derive(Copy)
-priv struct TzRule { from_day: i64, month: u32, nth: i64, weekday: i64, second: i64, offset: i64, before: i64, yearly: bool }
+priv struct TzRule { from_day: i64, month: u32, nth: i64, weekday: i64, second: i64, offset: i64, before: i64, yearly: bool, last_day: i64 = NO_END }
+
+const NO_END: i64 = 1_000_000
 
 priv struct Tz { name: str, rules: Vec<TzRule> }
 
@@ -23,7 +25,10 @@ priv struct Tz { name: str, rules: Vec<TzRule> }
 @derive(Copy, Eq)
 priv struct Stamp { day: i64, second: i64, utc: bool, whole_day: bool }
 
-priv struct Rule { days: i64, weekly: bool, on: Vec<i64>, count: i64, until: Option<i64>, known: bool }
+priv struct Rule { days: i64, weekly: bool, on: Vec<i64>, count: i64, until: Option<i64>, known: bool
+    /// The day a week begins with; it matters when weeks are left out.
+    first: i64 = 0
+}
 
 priv struct EventDraft {
     uid: str = ""
@@ -206,6 +211,7 @@ priv fn read_zones(lines: [Prop]) -> Vec<Tz> {
                 let on = field_of(p.value, "BYDAY")
                 rule.weekday = weekday_in(on)
                 rule.nth = if on.starts_with("-") { 5 } else { calendar_number(on, 0, 1) ?? 1 }
+                if read_stamp(field_of(p.value, "UNTIL")) is .Some(u) { rule.last_day = u.day }
                 rule.yearly = rule.month >= 1 && rule.month <= 12 && rule.weekday >= 0
             }
             "END" => {
@@ -240,9 +246,12 @@ priv fn Tz.offset(z: Tz, wall_ms: i64) -> i64 {
     let latest: i64 = 0
     let year = std.time.civil_from_days(std.num.clamp(wall_ms / DAY_MS, 0, 100_000)).year.to_i64()
     for r in z.rules {
-        for y in year - 1..year + 1 {
+        // A rule that has ended still says what its last change set.
+        let to = std.num.min(year, std.time.civil_from_days(std.num.clamp(r.last_day, 0, 100_000)).year.to_i64())
+        for y in to - 1..to + 1 {
             let day = if r.yearly { yearly_day(r, y) } else { r.from_day }
-            if day < r.from_day { continue }
+            // The end is given in UTC, which may be a day off.
+            if day < r.from_day || r.yearly && day > r.last_day + 1 { continue }
             let at = day * DAY_MS + r.second * SECOND_MS
             if at <= wall_ms && (found is .None || at > latest) {
                 found = .Some(r.offset)
@@ -352,7 +361,7 @@ priv fn read_rule(text: str, start: Stamp, tz: str, zones: [Tz], here: Zone) -> 
     }
     if r.weekly && r.on.len() == 0 { r.on.push(weekday_of(start.day)) }
     r.on.sort()
-    // Weeks that begin on a Sunday matter only when weeks are left out.
+    r.first = std.num.max(weekday_in(field_of(text, "WKST")), 0)
     r.count = (std.num.parse_u64(field_of(text, "COUNT")) ?? 0).to_i64()
     if read_stamp(field_of(text, "UNTIL")) is .Some(u) {
         r.until = .Some(if u.whole_day { moment_of(Stamp { second: 86_399, whole_day: false, ..u }, tz, zones, here) } else { moment_of(u, tz, zones, here) })
@@ -360,6 +369,8 @@ priv fn read_rule(text: str, start: Stamp, tz: str, zones: [Tz], here: Zone) -> 
     r.known = field_of(text, "BYMONTH").is_empty() && field_of(text, "BYSETPOS").is_empty()
     r
 }
+
+priv fn days_after(first: i64, weekday: i64) -> i64 { (weekday - first + 7) % 7 }
 
 /// Enough for any repeat within a window of weeks, and a stop for nonsense.
 const MOST_INSTANCES: i64 = 1_000
@@ -369,7 +380,7 @@ const MOST_STEPS: i64 = 40_000
 priv fn instances(r: Rule, start: Stamp, begin: i64, tz: str, zones: [Tz], here: Zone, from_ms: i64, to_ms: i64) -> Vec<i64> {
     if !r.known { return [begin] }
     let out: Vec<i64> = []
-    let base = if r.weekly { start.day - weekday_of(start.day) } else { start.day }
+    let base = if r.weekly { start.day - days_after(r.first, weekday_of(start.day)) } else { start.day }
     let step: i64 = 0
     // Without a count nothing depends on the instances long gone.
     if r.count == 0 { step = std.num.max((from_ms / DAY_MS - 2 - base) / r.days - 1, 0) }
@@ -380,7 +391,10 @@ priv fn instances(r: Rule, start: Stamp, begin: i64, tz: str, zones: [Tz], here:
         let period = base + step * r.days
         step += 1
         let days: Vec<i64> = []
-        if r.weekly { for d in r.on { days.push(period + d) } } else if r.on.len() == 0 || names_day(r.on, weekday_of(period)) { days.push(period) }
+        if r.weekly {
+            for d in r.on { days.push(period + days_after(r.first, d)) }
+            days.sort()
+        } else if r.on.len() == 0 || names_day(r.on, weekday_of(period)) { days.push(period) }
         for day in days {
             if day < start.day { continue }
             let at = moment_of(Stamp { day, ..start }, tz, zones, here)

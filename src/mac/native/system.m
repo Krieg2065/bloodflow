@@ -152,8 +152,8 @@ static OSStatus on_chord(EventHandlerCallRef next, EventRef event, void *context
     return noErr;
 }
 
-// The key that types `ch` without modifiers on the current layout, or -1.
-static int32_t key_for(UniChar ch) {
+// The key that types `ch` with the Carbon modifiers `mods` on the current layout, or -1.
+static int32_t key_with(UniChar ch, UInt32 mods) {
     TISInputSourceRef source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
     if (source == NULL) return -1;
     int32_t found = -1;
@@ -164,7 +164,7 @@ static int32_t key_for(UniChar ch) {
             UInt32 dead = 0;
             UniChar typed[4];
             UniCharCount count = 0;
-            OSStatus status = UCKeyTranslate(layout, code, kUCKeyActionDown, 0, LMGetKbdType(),
+            OSStatus status = UCKeyTranslate(layout, code, kUCKeyActionDown, (mods >> 8) & 0xFF, LMGetKbdType(),
                                              kUCKeyTranslateNoDeadKeysMask, &dead, 4, &count, typed);
             if (status == noErr && count == 1 && typed[0] == ch) found = code;
         }
@@ -172,6 +172,8 @@ static int32_t key_for(UniChar ch) {
     CFRelease(source);
     return found;
 }
+
+static int32_t key_for(UniChar ch) { return key_with(ch, 0); }
 
 // `key` as in Chord: an upper-case letter or digit, or 0x100 + n for Fn.
 static int32_t code_for(uint32_t key) {
@@ -237,13 +239,17 @@ bool td_mac_clip_keep(void) {
         NSUInteger total = 0;
         for (NSPasteboardItem *item in NSPasteboard.generalPasteboard.pasteboardItems) {
             NSPasteboardItem *copy = [[NSPasteboardItem alloc] init];
+            bool any = item.types.count == 0;
             for (NSPasteboardType type in item.types) {
                 NSData *data = [item dataForType:type];
                 if (data == nil) continue;
+                any = true;
                 total += data.length;
                 if (total > kMaxKept) return false;
                 [copy setData:data forType:type];
             }
+            // Nothing of it can be copied: borrowing the clipboard would lose it.
+            if (!any) return false;
             [kept addObject:copy];
         }
         g_kept = kept;
@@ -277,7 +283,9 @@ bool td_mac_clip_put(const uint8_t *text, size_t len) {
 // Command and the key that types `ch`. The flags are set outright, so a held Option does not count.
 bool td_mac_press(uint32_t ch) {
     if (!td_mac_can_control()) return false;
-    int32_t code = key_for((UniChar)ch);
+    // "Dvorak - QWERTY ⌘" moves the letters while Command is held.
+    int32_t code = key_with((UniChar)ch, cmdKey);
+    if (code < 0) code = key_for((UniChar)ch);
     if (code < 0) return false;
     CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
     if (source == NULL) return false;

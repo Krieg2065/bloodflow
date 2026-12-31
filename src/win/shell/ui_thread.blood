@@ -66,6 +66,7 @@ priv fn system_message(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 needs { Os, D
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DISPLAYCHANGE | WM_DPICHANGED => {
             follow_dark_menus()
             show_tray(hwnd)
+            if msg != WM_THEMECHANGED { hud_screens_changed(hwnd) }
         }
         // Task Manager and the uninstaller ask politely first.
         WM_CLOSE => tell_main(hwnd, EVENT_QUIT, 0)

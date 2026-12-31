@@ -44,7 +44,10 @@ pub fn read_csv(text: str) -> Vec<Vec<str>> {
 }
 
 priv fn separator_of(body: str) -> u32 {
+    let quoted = false
     for c in body.chars() {
+        if c == '"' { quoted = !quoted }
+        if quoted { continue }
         if c == ',' || c == ';' || c == '\t' { return c }
         if c == '\n' { break }
     }
