@@ -9,6 +9,31 @@ const MOST_PACKS: u64 = 2
 @derive(Eq, Show)
 pub struct Tongue { lang: str, pack: str = "" }
 
+/// Stands for the built-in pack, made readier for English words. For Russian and Ukrainian, when the user speaks
+/// English too.
+const WITH_ENGLISH: str = "+en"
+
+/// Off. More English words inside a Russian sentence come out right with it, but in measurements a plain Russian and a
+/// plain English sentence came out worse than without.
+const LEANS_TO_ENGLISH: bool = false
+
+/// The dictation for someone who ticked `languages`. Where `LEANS_TO_ENGLISH` is on, and with English among them, English words in a Russian or Ukrainian
+/// sentence are written as such more often. For everyone else, and for English itself, nothing changes.
+pub fn Dictation.for_speaker(move d: Dictation, languages: Vec<str>) -> Dictation {
+    if LEANS_TO_ENGLISH { with_english_words(move d, languages) } else { d }
+}
+
+fn with_english_words(move d: Dictation, languages: Vec<str>) -> Dictation {
+    if !languages.contains("en") { return d }
+    d.pack = pack_beside_english(d.lang, d.pack)
+    for i in 0..d.among.len() { d.among[i].pack = pack_beside_english(d.among[i].lang, d.among[i].pack) }
+    d
+}
+
+priv fn pack_beside_english(lang: str, pack: str) -> str {
+    if pack == "" && (lang == "ru" || lang == "uk") { WITH_ENGLISH.clone() } else { pack.clone() }
+}
+
 linear struct Loaded { path: str, model: tinydictate.asr.Model }
 
 /// The last one was used last.
@@ -20,14 +45,21 @@ fn Rack.place(r: Rack, path: str) -> Option<u64> { r.loaded.find_index({ l => l.
 
 /// Loads the pack unless it is there, and makes it the one `in_use` gives. No session may be open on any pack:
 /// the one that has to go is freed.
-fn Rack.fetch(mut r: Rack, config: tinydictate.asr.ModelConfig, path: str) needs { tinydictate.asr.Engine } fails { tinydictate.asr.AsrError } {
+fn Rack.fetch(mut r: Rack, config: tinydictate.asr.ModelConfig, path: str) needs { tinydictate.asr.Engine, std.sys.Fs } fails { tinydictate.asr.AsrError } {
     if r.place(path) is .Some(i) {
         if move r.loaded.try_remove(i) is .Some(l) { r.loaded.push(move l) }
         return
     }
     while r.loaded.len() >= MOST_PACKS { r.drop_at(0) }
-    let file = if path == "" { config.asr_path.clone() } else { path.clone() }
-    r.loaded.push(Loaded { path: path.clone(), model: tinydictate.asr.Model.load(tinydictate.asr.ModelConfig { asr_path: file, ..config.clone() })? })
+    r.loaded.push(Loaded { path: path.clone(), model: load_pack(config, path)? })
+}
+
+/// Loads a pack by the name a `Dictation` gives it.
+pub fn load_pack(config: tinydictate.asr.ModelConfig, path: str) -> tinydictate.asr.Model needs { tinydictate.asr.Engine, std.sys.Fs } fails { tinydictate.asr.AsrError } {
+    // If this fails, the pack as it is does the same work a little worse.
+    if path == WITH_ENGLISH && move (try tinydictate.asr.Model.load_leaning(config)) is .Ok(model) { return move model }
+    let file = if path == "" || path == WITH_ENGLISH { config.asr_path.clone() } else { path.clone() }
+    tinydictate.asr.Model.load(tinydictate.asr.ModelConfig { asr_path: file, ..config.clone() })?
 }
 
 /// Frees every pack but these.

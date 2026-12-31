@@ -5,7 +5,7 @@ namespace tinydictate.core
 priv enum Round {
     /// The dictation is over. Holds a command that belongs to a later one.
     Over(Option<Command>)
-    /// Start again from the first sound in this one of the user's languages.
+    /// Go on in this one of the user's languages, from the first sound that is not settled.
     Change(u64)
 }
 
@@ -29,6 +29,17 @@ priv fn dictate(w: Worker, mut b: Bench, generation: u64, d: Dictation) -> Optio
                 .Over(next) => return next,
                 .Change(i) => {
                     let to = talk.among[i].clone()
+                    let text = ""
+                    if talk.sure > 0 {
+                        let done = talk.kept[..talk.sure]
+                        match move (try b.rack.in_use().transcribe(done, talk.lang, d.hints)) {
+                            .Ok(pieces) => { text = recording_text(pieces, talk.lang) }
+                            .Err(e) => {
+                                report(w, generation, .Failed(e.what.clone()))
+                                return .None
+                            }
+                        }
+                    }
                     // Loaded before anything is given up: a bad pack leaves the dictation in its old language.
                     if (try b.rack.fetch(w.config, to.pack)) is .Err(e) {
                         report(w, 0, .Refused { pack: to.pack.clone(), why: e.what.clone() })
@@ -37,7 +48,8 @@ priv fn dictate(w: Worker, mut b: Bench, generation: u64, d: Dictation) -> Optio
                         continue
                     }
                     pack = to.pack.clone()
-                    talk.lang = to.lang.clone()
+                    talk.turn_to(to.lang, text)
+                    if talk.spoken.len() > 0 { report(w, generation, .Mixed(talk.languages())) }
                     report(w, generation, .Speaks(to.lang.clone()))
                 }
             }
@@ -59,10 +71,10 @@ priv fn one_round(w: Worker, b: Bench, generation: u64, d: Dictation, mut talk: 
         if talk.ending {
             // Shorter than any word: a slip of the finger.
             let text = if talk.heard > MIN_SAMPLES { session.finish(mut said) } else { "" }
-            report(w, generation, .Final { text, decode_ms: ms_since(talk.ended_ns) })
+            report(w, generation, .Final { text: joined(talk.before, text), decode_ms: ms_since(talk.ended_ns) })
             return .Over(.None)
         }
-        let text = if d.live && !talk.hold { said.transcript.text() } else { "" }
+        let text = if d.live && !talk.hold { joined(talk.before, said.transcript.text()) } else { "" }
         if text != shown {
             report(w, generation, .Text(text.clone()))
             shown = text

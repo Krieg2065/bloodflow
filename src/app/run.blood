@@ -57,7 +57,7 @@ priv fn serve(resources: str, program: str, dir: str)
     a.follow(flow)
     tinydictate.assistant.clear_mail(dir)
     a.count_languages()
-    let r = tinydictate.core.Recognizer.open_with(model_files(std.path.join(resources, "models")), a.library.path_of(a.settings.language) ?? "")?
+    let r = tinydictate.core.Recognizer.open_with(model_files(std.path.join(resources, "models")), a.dictation(false, tinydictate.asr.Hints {}).pack)?
     defer tinydictate.core.Recognizer.close(move r)
     let u = tinydictate.lang.Unpacker.open()
     defer tinydictate.lang.Unpacker.close(move u)

@@ -31,7 +31,7 @@ pub fn App.begin(mut a: App, mut r: tinydictate.core.Recognizer, from_menu: bool
     for p in a.rules.phrases() { if hints.len() < tinydictate.core.MAX_HINTS { hints.push(p.clone()) } }
     let hint_count = hints.len()
     let live = a.settings.stream_while_speaking
-    let generation = r.start(a.speech(live, tinydictate.asr.Hints { title, vocabulary: move hints }))
+    let generation = r.start(a.dictation(live, tinydictate.asr.Hints { title, vocabulary: move hints }))
     a.show_language()
     let (app, place) = if from_menu { (tinydictate.platform.FrontApp {}, tinydictate.flow.Place {}) } else { place_in_front() }
     a.current = Current {
@@ -162,6 +162,7 @@ pub fn App.on_update(mut a: App, event: tinydictate.core.Event)
             a.save_settings()
             a.show_language()
         }
+        .Mixed(languages) => { a.current.mixed = languages.clone() }
         .Unavailable(reason) => {
             a.phase = Phase.Unavailable
             a.problem = reason.clone()
@@ -192,7 +193,7 @@ pub fn App.complete(mut a: App, generation: u64, heard: str, clean: str, decode_
     // Started from the menu and nothing typed yet: the program in front now is where it goes.
     if a.current.target is .None && !a.current.detached { a.look_around() }
     let kind = a.current.place.kind
-    let text = a.rules.apply_in(clean, if a.current.place.lines { kind } else { .Prompt }, a.settings.language)
+    let text = a.rules.apply_in(clean, if a.current.place.lines { kind } else { .Prompt }, a.rules_language())
     a.current.as_is = a.rules.style_for(kind) == tinydictate.flow.WritingStyle.VeryCasual
     let shown = a.show(text)
     if !text.is_empty() {
@@ -242,8 +243,16 @@ pub fn App.show(mut a: App, text: str) -> bool
     true
 }
 
+/// The language whose rules fit the text. Rules made for one language would harm the words of another, so a text in
+/// several gets only what fits all; "" has the rules of English and Russian together.
+priv fn App.rules_language(a: App) -> str {
+    if a.current.mixed.is_empty() { return a.settings.language.clone() }
+    for lang in a.current.mixed { if lang != "en" && lang != "ru" && lang != "uk" { return SEVERAL.clone() } }
+    ""
+}
+
 priv fn App.placed(a: App, text: str) -> str {
-    if a.current.as_is { a.joins.place_as_is(a.current.revision, text, a.settings.language) } else { a.joins.place(a.current.revision, "", text, a.settings.language) }
+    if a.current.as_is { a.joins.place_as_is(a.current.revision, text, a.rules_language()) } else { a.joins.place(a.current.revision, "", text, a.rules_language()) }
 }
 
 /// Stops typing for this dictation, and keeps the next one from joining onto it.

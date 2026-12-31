@@ -1,6 +1,9 @@
 /// The languages on the dictation loop: which are here, which are wanted, and which packs are kept in memory.
 namespace tinydictate.app
 
+/// Stands for the language of a text in several. No rule knows it.
+const SEVERAL: str = "mul"
+
 /// A language the user asked for; it is ticked when its pack arrives.
 pub fn App.fetch_language(mut a: App, code: str) {
     let .Some(l) = tinydictate.lang.language(code) else { return }
@@ -58,7 +61,7 @@ pub fn App.count_languages(mut a: App) {
 /// Has the recogniser load what the settings ask for. It frees everything else.
 priv fn App.warm_up(mut a: App, r: tinydictate.core.Recognizer) {
     if a.phase != Phase.Idle || a.busy() { return }
-    let d = a.speech(false, tinydictate.asr.Hints {})
+    let d = a.dictation(false, tinydictate.asr.Hints {})
     let packs: Vec<str> = [d.pack.clone()]
     for t in d.among { if !packs.contains(t.pack) { packs.push(t.pack.clone()) } }
     let detect = d.among.len() > 1
@@ -78,6 +81,11 @@ pub fn App.speech(a: App, live: bool, move hints: tinydictate.asr.Hints) -> tiny
         }
     }
     tinydictate.core.Dictation { pack: a.library.path_of(lang) ?? "", lang, among: if among.len() > 1 { among } else { [] }, live, hints }
+}
+
+/// The same for a dictation. A meeting has the packs as they are.
+pub fn App.dictation(a: App, live: bool, move hints: tinydictate.asr.Hints) -> tinydictate.core.Dictation {
+    a.speech(live, move hints).for_speaker(a.settings.languages)
 }
 
 /// The engine could not open a pack: it goes, and the user hears why.

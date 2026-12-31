@@ -35,7 +35,7 @@ priv fn final_of(mut r: Recognizer, generation: u64) -> str {
         match event.update {
             .Final { text, .. } => return if event.generation == generation { text.clone() } else { "!mixed up" },
             .Failed(why) | .Unavailable(why) => return "!$why",
-            .Ready { .. } | .Refused { .. } | .Speaks(_) | .Heard(_) | .Taken { .. } | .MeetingOver => {}
+            .Ready { .. } | .Refused { .. } | .Speaks(_) | .Mixed(_) | .Heard(_) | .Taken { .. } | .MeetingOver => {}
             .Text(_) => { if event.generation != generation { return "!mixed up" } }
         }
     }
@@ -178,6 +178,35 @@ test "the spoken language is found among the chosen ones" {
             assert !(event.update is .Failed(_))
         }
         assert refused
+    }
+}
+
+test "pauses in one language change nothing, and one language alone is not listened to" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host } {
+        let r = Recognizer.open_with(models(), "")?
+        defer Recognizer.close(move r)
+        let audio = hello()?
+        let two: Vec<Tongue> = [Tongue { lang: "en" }, Tongue { lang: "ru" }]
+        let one: Vec<Tongue> = [Tongue { lang: "en" }]
+        for among in [two, one] {
+            r.start(Dictation { lang: "en", among: among.clone() }.for_speaker(["en", "ru"]))
+            for _ in 0..2 {
+                feed(r, audio)
+                r.push(tinydictate.asr.silence(12_000))
+            }
+            r.finish()
+            let (spoken, _, text) = heard_as(mut r)
+            assert spoken == "" && words_of(text) == "$HELLO $HELLO"
+        }
+        // Russian was used last: all of it changes, and nothing is lost or said twice at the pause.
+        r.start(Dictation { lang: "ru", among: [Tongue { lang: "ru" }, Tongue { lang: "en" }] }.for_speaker(["en", "ru"]))
+        for _ in 0..2 {
+            feed(r, audio)
+            r.push(tinydictate.asr.silence(12_000))
+        }
+        r.finish()
+        let (spoken, _, text) = heard_as(mut r)
+        assert spoken == "en " && words_of(text) == "$HELLO $HELLO"
     }
 }
 

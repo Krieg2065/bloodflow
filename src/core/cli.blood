@@ -116,7 +116,8 @@ priv fn dictation(o: Options) -> tinydictate.core.Dictation needs { std.sys.Fs }
         among.push(tinydictate.core.Tongue { lang: code.clone(), pack })
     }
     let first = among[0].clone()
-    tinydictate.core.Dictation { lang: first.lang.clone(), pack: first.pack.clone(), among: if among.len() > 1 { among } else { [] }, live: o.live, hints: tinydictate.asr.Hints { vocabulary: o.words.clone() } }
+    let d = tinydictate.core.Dictation { lang: first.lang.clone(), pack: first.pack.clone(), among: if among.len() > 1 { among } else { [] }, live: o.live, hints: tinydictate.asr.Hints { vocabulary: o.words.clone() } }
+    if o.meeting { d } else { d.for_speaker(o.lang.split(",")) }
 }
 
 priv fn ms_since(start_ns: u64) -> u64 { (std.perf.now_ns() - start_ns) / 1_000_000 }
@@ -127,9 +128,8 @@ priv fn transcribe_file(o: Options, audio: [f32]) -> str
 {
     let d = dictation(o)?
     let config = model_config(o)
-    if d.pack != "" { config.asr_path = d.pack.clone() }
     let loading = std.perf.now_ns()
-    let model = tinydictate.asr.Model.load(config)?
+    let model = tinydictate.core.load_pack(config, d.pack)?
     defer tinydictate.asr.Model.close(move model)
     std.sys.Stdio.eprintln("models loaded in ${ms_since(loading)} ms")
     warn_para(model.para_error())

@@ -1,0 +1,60 @@
+/// Changes of language inside one dictation, without the engine and with it.
+namespace tinydictate.core
+
+test "English words beside Russian do not make a sentence English" {
+    let mixing: Vec<Tongue> = [Tongue { lang: "ru", pack: WITH_ENGLISH.clone() }, Tongue { lang: "en" }]
+    let plain: Vec<Tongue> = [Tongue { lang: "de", pack: "fr-de.tzf" }, Tongue { lang: "en" }]
+    let weights: Vec<f32> = [0.1, 0.9]
+    weigh_english(mut weights, mixing, "ru", 80_000)
+    assert judge(weights, mixing, "ru") == .Same
+    weights = [0.01, 0.99]
+    weigh_english(mut weights, mixing, "ru", 80_000)
+    assert judge(weights, mixing, "ru") == .Other(1)
+    // A short English sentence is not doubted, and nor is English beside any other pack.
+    weights = [0.1, 0.9]
+    weigh_english(mut weights, mixing, "en", 24_000)
+    assert judge(weights, mixing, "en") == .Same
+    weigh_english(mut weights, plain, "de", 80_000)
+    assert judge(weights, plain, "de") == .Other(1)
+}
+
+test "a stretch is settled only when one language is far ahead" {
+    let three: Vec<Tongue> = [Tongue { lang: "ru" }, Tongue { lang: "uk" }, Tongue { lang: "en" }]
+    assert is_sure([0.8, 0.2, 0.005], three, SURELY, CLEARLY) && !is_sure([0.8, 0.2, 0.005], three, SURELY, SURELY)
+    assert !is_sure([0.8, 0.0, 0.2], three, SURELY, CLEARLY) && !is_sure([], three, SURELY, CLEARLY) && !is_sure([0.0, 0.0, 0.0], three, SURELY, CLEARLY)
+}
+
+test "going on in another language keeps what was settled" {
+    let talk = Talk.new(Dictation { lang: "de", among: [Tongue { lang: "de" }, Tongue { lang: "en" }] }, true)
+    let sound: Vec<f32> = Vec.filled(1_000, 0.5)
+    talk.add(sound)
+    // Nothing settled: it was the other language from the start.
+    talk.turn_to("en", "")
+    assert talk.kept.len() == 1_000 && talk.spoken.len() == 0 && talk.is_first()
+    talk.sure = 400
+    talk.scan = 900
+    talk.next_sure = 700
+    talk.turn_to("de", "Hello.")
+    assert talk.kept.len() == 600 && talk.sure == 300 && talk.scan == 500 && talk.before == "Hello." && talk.lang == "de"
+    talk.turn_to("en", "Guten Tag.")
+    assert talk.before == "Hello. Guten Tag." && talk.languages() == ["en", "de"] && talk.kept.len() == 300 && talk.sure == 0
+    assert joined("", "a") == "a" && joined("a", "") == "a"
+}
+
+test "English beside Russian and Ukrainian would change the pack, but that is off" {
+    let d = Dictation { lang: "ru", among: [Tongue { lang: "ru" }, Tongue { lang: "en" }, Tongue { lang: "de", pack: "fr-de.tzf" }] }
+    let both = with_english_words(d.clone(), ["ru", "en", "de"])
+    assert both.pack == WITH_ENGLISH && both.among[0].pack == WITH_ENGLISH && both.among[1].pack == "" && both.among[2].pack == "fr-de.tzf"
+    assert with_english_words(d.clone(), ["ru", "uk"]).pack == "" && with_english_words(Dictation { lang: "en" }, ["ru", "en"]).pack == ""
+    assert with_english_words(Dictation { lang: "uk" }, ["uk", "en"]).pack == WITH_ENGLISH
+    assert !LEANS_TO_ENGLISH && d.clone().for_speaker(["ru", "en", "de"]).pack == ""
+}
+
+test "the language changes on the way only between languages where that was measured" {
+    assert may_change([Tongue { lang: "ru" }, Tongue { lang: "uk" }, Tongue { lang: "en" }, Tongue { lang: "it" }])
+    assert !may_change([Tongue { lang: "ru" }, Tongue { lang: "de" }, Tongue { lang: "en" }])
+    let one = Talk.new(Dictation { lang: "ru" }, true)
+    let sound: Vec<f32> = Vec.filled(1_000, 0.5)
+    one.add(sound)
+    assert !one.detects() && !one.may_change && one.kept.len() == 0
+}

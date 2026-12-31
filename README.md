@@ -82,7 +82,9 @@ have to be updated by hand once.
 - Windows: this version is built and tested automatically, the clean-up model and pasting into a browser included, but it was hardly used by hand yet.
 - OpenRouter, Transforms and summaries with a real AI provider, and a real calendar.
 
-Mixing languages inside one sentence does not work.
+Mixing languages: with English, Russian, Ukrainian or Italian ticked and listening on, whole sentences may change language
+when there is a short pause between them. With any other language ticked as well, a dictation has one language.
+Single foreign words inside a sentence are often misheard; names and terms you use a lot belong in the dictionary.
 
 ## Build it yourself
 

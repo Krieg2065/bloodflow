@@ -21,6 +21,7 @@ pub struct LidPtr { priv raw: u64 }
 pub shareable extern service Engine {
     fn version() -> u32 = "tinyasr_version"
 
+    fn load(asr: [u8], vad: [u8], mut err: [u8]) -> Option<ModelPtr> = "tinyasr_load"
     fn load_file(asr: std.ffi.CStr, vad: std.ffi.CStr, mut err: [u8]) -> Option<ModelPtr> = "tinyasr_load_file"
     fn set_para_file(m: ModelPtr, path: std.ffi.CStr, mut err: [u8]) -> i32 = "tinyasr_set_para_file"
     fn set_threads(m: ModelPtr, n: u32) = "tinyasr_set_threads"

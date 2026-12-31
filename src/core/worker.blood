@@ -52,7 +52,7 @@ priv fn run_worker(move w: Worker) needs { tinydictate.asr.Engine, std.sys.Fs } 
 }
 
 /// A downloaded pack that can't be loaded is no reason to be without any.
-fn Bench.start(mut b: Bench, w: Worker) needs { tinydictate.asr.Engine } fails { tinydictate.asr.AsrError } {
+fn Bench.start(mut b: Bench, w: Worker) needs { tinydictate.asr.Engine, std.sys.Fs } fails { tinydictate.asr.AsrError } {
     if w.first != "" && (try b.rack.fetch(w.config, w.first)) is .Err(e) { report(w, 0, .Refused { pack: w.first.clone(), why: e.what.clone() }) }
     if b.rack.loaded.len() == 0 { b.rack.fetch(w.config, "")? }
 }

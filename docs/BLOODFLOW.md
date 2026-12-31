@@ -92,6 +92,15 @@ Written in Blood on its own `ui` package. Speech stays on this computer (tinyasr
   the ticked languages (`src/core/judge.blood`). Only a clear lead changes the language; then all the sound so far is
   recognised again. Live text waits up to 3.5 seconds for the first verdict. At the end the whole recording is
   weighed once more. Under a second of speech the last language stays.
+- The language may also change on the way (`Talk` in `src/core/judge.blood`). At each pause of about half a second the
+  stretch before it is weighed and, when one language is far ahead, settled. When what follows is clearly another
+  language, the settled part is recognised once more by itself and keeps that text, and the rest starts afresh in the
+  new language. Without a pause, or with under 2.5 seconds of speech, nothing changes. After two minutes the language
+  is fixed. This works between English, Russian, Ukrainian and Italian. With any other language ticked, German too,
+  the language is chosen once for the whole dictation: the detector takes some German phrases for English.
+- A text in several languages gets only the text rules that fit all of them, and no clean-up model.
+- Not in use: `src/asr/lean.blood` can make English words likelier inside a Russian or Ukrainian sentence. It is off
+  (`LEANS_TO_ENGLISH` in `src/core/rack.blood`), because a few plain sentences came out worse with it.
 - At most two packs are in memory (`src/core/rack.blood`).
 - Text rules made for English, Russian and Ukrainian do not run in other languages, and scripts without capitals or
   spaces are left alone: `rules_language_tests.blood`, `continuation_tests.blood`.

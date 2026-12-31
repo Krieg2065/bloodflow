@@ -2,12 +2,18 @@
 ///
 /// A dictation starts at once in the language used last. All its sound is kept, and after enough speech the
 /// detector listens to it; when it clearly names another language, everything is recognised again in that one.
+///
+/// The language may also change on the way. What was said up to a pause is settled when it clearly was in the language
+/// in use. When what follows is clearly in another one, the settled part keeps its text and only the rest is recognised
+/// again.
 namespace tinydictate.core
 
 /// How much speech there is at each look, in samples: 1.5, 2.5, 5, 10 and 20 s.
 const LOOKS: [u64; 5] = [24_000, 40_000, 80_000, 160_000, 320_000]
 /// With less speech than this the language stays as it was.
 const FEWEST_SPEECH: u64 = 16_000
+/// After a settled stretch the first of these is left out: 1.5 s are too little to change again.
+const LOOKS_AFTER: u64 = 1
 /// How often to count the speech: often while the user waits for the first words.
 const COUNT_EVERY: u64 = 4_000
 const COUNT_LATER: u64 = 16_000
@@ -15,6 +21,24 @@ const COUNT_LATER: u64 = 16_000
 const HOLD_LIMIT: u64 = 56_000
 /// By then the language is settled, and the sound need not be kept any more.
 const KEEP_LIMIT: u64 = 960_000
+/// The same where the language may change on the way.
+const KEEP_LONGER: u64 = 1_920_000
+/// Between these the language may change on the way. Each was measured: dictating in one of them alone, or in
+/// Russian or Italian with English words, gets no worse. German is not here: the detector took some German phrases for
+/// English even when they were long.
+const MAY_CHANGE: [str; 4] = ["en", "ru", "uk", "it"]
+/// A change of language needs a pause: this stretch without speech, looked for every tenth of a second.
+const PAUSE: u64 = 9_600
+const PAUSE_STEP: u64 = 1_600
+/// Speech needed to settle a stretch, and to change after a settled one.
+const STRETCH: u64 = 24_000
+const STRETCH_TO_CHANGE: u64 = 40_000
+/// How many times likelier a language must be than any other to settle a stretch, and to change after a settled one:
+/// a few words of one language, or a sentence that mixes two, are easily taken for another.
+const SURELY: f32 = 100.0
+/// A Russian sentence with English words in it sounds like English to the detector. Beside the pack that can write
+/// both, English counts this much less.
+const ENGLISH_IN_IT: f32 = 0.1
 /// How many times likelier another language must be than the one in use, and one that sounds nearly the same.
 const CLEARLY: f32 = 2.0
 const CLEARLY_CLOSE: f32 = 3.0
@@ -26,6 +50,28 @@ enum Verdict {
     Unsure
     /// Its place among the user's languages.
     Other(u64)
+}
+
+/// English counts less while Russian or Ukrainian with English words in it is possible.
+fn weigh_english(mut weights: Vec<f32>, among: [Tongue], lang: str, speech: u64) {
+    // Little speech in English: too little to doubt it.
+    if weights.len() != among.len() || lang == "en" && speech < LOOKS[1] { return }
+    let mixes = false
+    for t in among { mixes = mixes || t.pack == WITH_ENGLISH }
+    if !mixes { return }
+    for i in 0..among.len() { if among[i].lang == "en" { weights[i] *= ENGLISH_IN_IT } }
+}
+
+/// Whether the likeliest language is that by far: then a stretch of speech is settled.
+fn is_sure(weights: [f32], among: [Tongue], lead: f32, close: f32) -> bool {
+    if weights.len() != among.len() || among.len() == 0 { return false }
+    let best: u64 = 0
+    for i in 0..among.len() { if weights[i] > weights[best] { best = i } }
+    for i in 0..among.len() {
+        let needed = if tinydictate.lang.is_close(among[best].lang, among[i].lang) { close } else { lead }
+        if i != best && weights[best] < needed * weights[i] { return false }
+    }
+    weights[best] > 0.0
 }
 
 /// `weights` go with `among`; empty when the detector can't tell.
@@ -47,7 +93,20 @@ struct Talk {
     lang: str
     /// Empty when the language is fixed.
     among: Vec<Tongue>
+    /// The text in earlier languages, and those languages.
+    before: str = ""
+    spoken: Vec<str> = []
+    /// The sound since then. Its first `sure` samples are settled to be in `lang`.
     kept: Vec<f32> = []
+    /// Whether the language may change after a settled stretch.
+    may_change: bool = false
+    sure: u64 = 0
+    /// Where in `kept` to look for the next pause.
+    scan: u64 = 0
+    /// The pause that `scan` is in was looked at.
+    in_pause: bool = false
+    /// How far `kept` is settled when the change that `look` asks for has been made.
+    next_sure: u64 = 0
     /// Samples so far.
     heard: u64 = 0
     looks: u64 = 0
@@ -63,7 +122,16 @@ struct Talk {
 
 fn Talk.new(d: Dictation, can_detect: bool) -> Talk {
     let detects = can_detect && d.among.len() > 1
-    Talk { lang: d.lang.clone(), among: if detects { d.among.clone() } else { [] }, hold: detects }
+    Talk { lang: d.lang.clone(), among: if detects { d.among.clone() } else { [] }, hold: detects, may_change: detects && may_change(d.among) }
+}
+
+fn may_change(among: [Tongue]) -> bool {
+    for t in among {
+        let known = false
+        for lang in MAY_CHANGE { known = known || t.lang == lang }
+        if !known { return false }
+    }
+    true
 }
 
 fn Talk.detects(t: Talk) -> bool { t.among.len() > 1 }
@@ -72,7 +140,7 @@ fn Talk.add(mut t: Talk, samples: [f32]) {
     t.heard += samples.len()
     if !t.detects() { return }
     t.kept.append_copy(samples.to_vec())
-    if t.kept.len() > KEEP_LIMIT { t.settle() }
+    if t.kept.len() > (if t.may_change { KEEP_LONGER } else { KEEP_LIMIT }) { t.settle() }
 }
 
 /// The language is fixed from here on.
@@ -91,11 +159,13 @@ priv fn codes_of(among: [Tongue]) -> Vec<str> {
     out
 }
 
-/// After new sound: the language to change to, if a look is due and names one.
+/// After new sound: the language to change to, if a look is due and names one. What comes before `sure` stays.
 fn Talk.look(mut t: Talk, d: tinydictate.asr.Detector) -> Option<u64> needs { tinydictate.asr.Engine } {
-    if !t.detects() || t.looks >= LOOKS.len() || t.heard < t.count_at { return .None }
+    if !t.detects() { return .None }
+    if t.look_at_pauses(d) is .Some(i) { return .Some(i) }
+    if t.looks >= LOOKS.len() || t.heard < t.count_at { return .None }
     t.count_at = t.heard + (if t.hold { COUNT_EVERY } else { COUNT_LATER })
-    let speech = d.speech(t.kept)
+    let speech = d.speech(t.kept[t.sure..])
     if speech.len() == 0 { return .None }
     let voice_at = t.voice_at ?? t.heard
     t.voice_at = .Some(voice_at)
@@ -104,7 +174,8 @@ fn Talk.look(mut t: Talk, d: tinydictate.asr.Detector) -> Option<u64> needs { ti
         return .None
     }
     while t.looks < LOOKS.len() && speech.len() >= LOOKS[t.looks] { t.looks += 1 }
-    match judge(d.weigh(speech, t.codes()), t.among, t.lang) {
+    t.next_sure = t.sure
+    match t.verdict(t.weigh(d, speech), speech.len()) {
         .Same => { t.hold = false; .None }
         // One more look before the user sees anything.
         .Unsure => { if t.looks > 1 { t.hold = false }; .None }
@@ -112,10 +183,92 @@ fn Talk.look(mut t: Talk, d: tinydictate.asr.Detector) -> Option<u64> needs { ti
     }
 }
 
-/// At the end, with everything that was said.
-fn Talk.last_look(t: Talk, d: tinydictate.asr.Detector) -> Option<u64> needs { tinydictate.asr.Engine } {
+/// Settles what was said up to each new pause.
+priv fn Talk.look_at_pauses(mut t: Talk, d: tinydictate.asr.Detector) -> Option<u64> needs { tinydictate.asr.Engine } {
+    if !t.may_change { return .None }
+    while t.scan + PAUSE <= t.kept.len() {
+        let from = t.scan
+        if d.speech(t.kept[from..from + PAUSE]).len() > 0 {
+            t.scan += PAUSE_STEP
+            t.in_pause = false
+            continue
+        }
+        t.scan += PAUSE
+        if t.in_pause { continue }
+        t.in_pause = true
+        let end = from + quietest(t.kept[from..from + PAUSE])
+        let speech = d.speech(t.kept[t.sure..end])
+        // A few words stay with what comes next.
+        if speech.len() < STRETCH { continue }
+        let first = t.is_first()
+        let weights = t.weigh(d, speech)
+        match t.verdict(weights, speech.len()) {
+            .Same => { if is_sure(weights, t.among, SURELY, CLEARLY) { t.settle_to(end) } }
+            .Unsure => {}
+            // The first language is chosen by the looks, which have more to go by.
+            .Other(i) => {
+                if first { continue }
+                t.next_sure = if is_sure(weights, t.among, SURELY, CLEARLY) { end } else { t.sure }
+                t.hold = false
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn Talk.settle_to(mut t: Talk, end: u64) {
+    t.sure = end
+    t.hold = false
+    t.looks = LOOKS_AFTER
+}
+
+priv fn Talk.weigh(t: Talk, d: tinydictate.asr.Detector, speech: [f32]) -> Vec<f32> needs { tinydictate.asr.Engine } {
+    let weights = d.weigh(speech, t.codes())
+    weigh_english(mut weights, t.among, t.lang, speech.len())
+    weights
+}
+
+/// After a settled stretch it takes more to change.
+priv fn Talk.verdict(t: Talk, weights: [f32], speech: u64) -> Verdict {
+    match judge(weights, t.among, t.lang) {
+        .Other(i) => if t.is_first() || speech >= STRETCH_TO_CHANGE && is_sure(weights, t.among, SURELY, SURELY) { .Other(i) } else { .Unsure }
+        v => v
+    }
+}
+
+/// Nothing is settled yet: a change of language is one for all that was said.
+fn Talk.is_first(t: Talk) -> bool { t.sure == 0 && t.before == "" }
+
+/// At the end, with everything that is not settled.
+fn Talk.last_look(mut t: Talk, d: tinydictate.asr.Detector) -> Option<u64> needs { tinydictate.asr.Engine } {
     if !t.detects() { return .None }
-    let speech = d.speech(t.kept)
+    let speech = d.speech(t.kept[t.sure..])
     if speech.len() < FEWEST_SPEECH { return .None }
-    if judge(d.weigh(speech, t.codes()), t.among, t.lang) is .Other(i) { .Some(i) } else { .None }
+    t.next_sure = t.sure
+    if t.verdict(t.weigh(d, speech), speech.len()) is .Other(i) { .Some(i) } else { .None }
+}
+
+/// Goes on in this language from the end of the settled part. `text` is what that part says.
+fn Talk.turn_to(mut t: Talk, to: str, text: str) {
+    if t.sure > 0 && !t.spoken.contains(t.lang) { t.spoken.push(t.lang.clone()) }
+    t.before = joined(t.before, text)
+    t.lang = to.clone()
+    t.kept = t.kept.slice(t.sure, t.kept.len())
+    t.scan = if t.scan > t.sure { t.scan - t.sure } else { 0 }
+    t.sure = if t.next_sure > t.sure { t.next_sure - t.sure } else { 0 }
+    t.next_sure = 0
+    if t.before != "" || t.sure > 0 { t.looks = LOOKS_AFTER }
+}
+
+/// Every language of the dictation so far.
+fn Talk.languages(t: Talk) -> Vec<str> {
+    let out = t.spoken.clone()
+    if !out.contains(t.lang) { out.push(t.lang.clone()) }
+    out
+}
+
+/// Two texts of one dictation, one after the other.
+fn joined(first: str, second: str) -> str {
+    if first == "" { second.clone() } else if second == "" { first.clone() } else { "$first $second" }
 }
