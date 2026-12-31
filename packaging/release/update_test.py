@@ -32,6 +32,8 @@ else:
     APP = pathlib.Path(os.environ["LOCALAPPDATA"]) / "Programs/BloodFlow"
     DATA = pathlib.Path(os.environ["APPDATA"]) / "BloodFlow"
     PLATFORM, MINIMUM = "windows-x64", "10.0.17763"
+    # PowerShell 7 leaves its own modules here, and the older one, started from here, then misses its own.
+    os.environ.pop("PSModulePath", None)
 
 
 def run(*args, **more):
@@ -82,8 +84,11 @@ def copy_tree():
     else:
         shutil.rmtree(TREE, ignore_errors=True)
         shutil.copytree(ROOT, TREE, ignore=lambda d, _: {"build", "dist", ".git", "site"} if pathlib.Path(d) == ROOT else set())
-        if (ROOT / "build/helper").exists():
-            shutil.copytree(ROOT / "build/helper", TREE / "build/helper", ignore=shutil.ignore_patterns("cmake"))
+        # build.ps1 has made the helper just before; it takes ten minutes and is the same in every version.
+        helper = "build/helper/bloodflow-clean.exe"
+        (TREE / helper).parent.mkdir(parents=True)
+        shutil.copy2(ROOT / helper, TREE / helper)
+        (TREE / "packaging/windows/helper.ps1").write_text("exit 0\n")
 
 
 def build():
