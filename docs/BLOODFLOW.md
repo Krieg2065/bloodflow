@@ -24,7 +24,7 @@ Written in Blood on its own `ui` package. Speech stays on this computer (tinyasr
 | Insights | Streak calendar, words dictated, words per minute, use per app, most used words, meeting hours |
 | Dictionary | Names and terms, and replacements ("btw" to "by the way"); search, sort, import, export |
 | Snippets | Say a phrase, get saved text; search, sort, import, export |
-| Style | Per kind of app (personal, work, email, other): formal, casual, very casual; clean-up: off, simple rules, a small model on this computer, OpenRouter or the AI provider |
+| Style | Per kind of app (personal, work, email, other): formal, casual, very casual; smart formatting: None, Light, Medium, with simple rules, a small model on this computer, OpenRouter or the AI provider |
 | Transforms | Rewrite the selected text with a prompt and a hotkey: Polish, Prompt Engineer, own ones; automatic after dictation |
 | Scratchpad | Quick notes: dictate or type, search, reopen |
 | Settings | Talk key, microphone, language, sounds, start at login, theme, AI provider, integrations, privacy, data |
@@ -98,6 +98,8 @@ Written in Blood on its own `ui` package. Speech stays on this computer (tinyasr
 
 ## Clean-up
 
+Layout, levels, websites and line breaks are in [formatting.md](formatting.md).
+
 - Three steps, each optional and each safe without the next: rules (`src/flow/cleanup.blood`, `spoken.blood`), a model
   for sentences that look as if something was taken back or said twice (`src/clean/need.blood`), and a guard
   (`src/clean/guard.blood`) that refuses an answer with words, numbers or names nobody said, or without some that were.
@@ -117,5 +119,5 @@ Written in Blood on its own `ui` package. Speech stays on this computer (tinyasr
 
 ## Text pipeline after recognition
 
-recognised text > fillers, repeats, corrections > model, if needed > guard > replacements > snippets > clean-up > style > (transform, if automatic) > typed.
+recognised text > replacements, snippets > spoken marks > fillers, repeats, corrections > model, if needed > guard > numbers > layout > style > (transform, if automatic) > typed or pasted.
 Everything but the model and the transform is pure Blood, local and instant.

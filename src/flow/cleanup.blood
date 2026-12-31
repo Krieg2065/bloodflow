@@ -19,6 +19,9 @@ priv fn may_repeat(core: str) -> bool {
         // "ich meine meine Katze"
         "meine" => true,
         "zero" | "oh" | "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "ten" => true,
+        // "twenty twenty vision", "in twenty twenty"
+        "eleven" | "twelve" | "thirteen" | "fourteen" | "fifteen" | "sixteen" | "seventeen" | "eighteen" | "nineteen" => true,
+        "twenty" | "thirty" | "forty" | "fifty" | "sixty" | "seventy" | "eighty" | "ninety" | "hundred" | "thousand" | "million" => true,
         "да" | "нет" | "очень" | "так" | "ха" | "пока" | "еле" | "чуть" | "ні" | "дуже" | "ледь" | "ось" | "вот" | "ну" => true,
         "ноль" | "один" | "два" | "три" | "четыре" | "пять" | "шесть" | "семь" | "восемь" | "девять" | "десять" => true,
         "нуль" | "чотири" | "п'ять" | "п’ять" | "шість" | "сім" | "вісім" | "дев'ять" | "дев’ять" => true,

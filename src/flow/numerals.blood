@@ -147,8 +147,11 @@ priv fn numeral_at(words: [Word], at: u64) -> (str, u64) {
     if y > 0 { return (year, y) }
     let .Some(c) = count_at(words, at) else { return ("", 0) }
     let next = at + c.len
-    let text = if c.value >= 1_000 { grouped(c.value.to_i64()) } else { "${c.value}" }
-    let known = c.big
+    // "in two thousand twenty five" is a year, "two thousand twenty five dollars" a sum.
+    let counts = flows(words, next) && is_measure(key_at(words, next))
+    let dated = c.value >= 2_000 && c.value < 2_100 && !counts && at > 0 && says_when(key_at(words, at - 1))
+    let text = if c.value >= 1_000 && !dated { grouped(c.value.to_i64()) } else { "${c.value}" }
+    let known = c.big || is_range(words, next)
     if flows(words, next) && key_at(words, next) == "point" && flows(words, next + 1) {
         let part = ""
         let k = next + 1
@@ -166,6 +169,23 @@ priv fn numeral_at(words: [Word], at: u64) -> (str, u64) {
         }
     }
     (text, next - at)
+}
+
+/// Before a number around two thousand these make it a year.
+priv fn says_when(w: str) -> bool {
+    match w { "in" | "since" | "until" | "till" | "of" | "year" | "by" | "from" | "january" | "february" | "march" | "april" | "may" | "june" | "july" | "august" | "september" | "october" | "november" | "december" => true, _ => false }
+}
+
+/// "ten to fifteen minutes": what is measured is said only after the second number, and both are written alike.
+priv fn is_range(words: [Word], next: u64) -> bool {
+    if !flows(words, next) || !flows(words, next + 1) { return false }
+    match key_at(words, next) { "to" | "or" => {}, _ => return false }
+    let .Some(c) = count_at(words, next + 1) else { return false }
+    // "two or three hours" stays in words.
+    if c.value < 10 { return false }
+    let after = next + 1 + c.len
+    // "ten to three p.m." is ten minutes before three.
+    flows(words, after) && is_measure(key_at(words, after)) && !is_half_day(key_at(words, after))
 }
 
 priv fn is_web_ending(w: str) -> bool {
@@ -237,7 +257,7 @@ priv fn line_with_numerals(line: str) -> str {
 }
 
 test "numbers are written the way people write them" {
-    let cases: [(str, str); 20] = [
+    let cases: [(str, str); 28] = [
         ("The flat costs one thousand two hundred euros a month.", "The flat costs €1,200 a month."),
         ("We grew by twenty five percent last year.", "We grew by 25% last year."),
         ("Call me at five five five one two three four.", "Call me at 5551234."),
@@ -258,6 +278,14 @@ test "numbers are written the way people write them" {
         ("It opens at nine oh five", "It opens at 9:05"),
         ("A hundred pages and two reasons", "A hundred pages and two reasons"),
         ("At eight a.m. sharp", "At 8 a.m. sharp"),
+        ("In two thousand twenty five we moved.", "In 2025 we moved."),
+        ("It cost two thousand twenty five dollars.", "It cost $2,025."),
+        ("We sold two thousand twenty five cars.", "We sold 2,025 cars."),
+        ("Give it ten to fifteen minutes.", "Give it 10 to 15 minutes."),
+        ("Wait five to ten minutes, or two or three hours.", "Wait 5 to 10 minutes, or two or three hours."),
+        ("Come at ten to three p.m. sharp", "Come at ten to 3 p.m. sharp"),
+        ("Read chapters two to four.", "Read chapters two to four."),
+        ("I gave ten to Anna and five to Ben.", "I gave ten to Anna and five to Ben."),
     ]
     for (said, wanted) in cases { assert line_with_numerals(said) == wanted }
 }

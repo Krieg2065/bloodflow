@@ -70,6 +70,7 @@ test "cleanup joins words said twice, but not on purpose" {
     assert cleaned("I I I, well, go") == "I, well, go"
     assert cleaned("и и мы пошли в в дом") == "И мы пошли в дом"
     assert cleaned("I had had that that, very very good, 5 5 five five") == "I had had that that, very very good, 5 5 five five"
+    assert cleaned("I have twenty twenty vision") == "I have 2020 vision"
     assert cleaned("yes, sir, sir") == "Yes, sir, sir"
 }
 

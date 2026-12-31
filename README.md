@@ -42,8 +42,11 @@ Then:
 
 <img src="docs/images/home.webp" width="820" alt="BloodFlow's Home page with made-up sample dictations">
 
+- **Smart formatting.** An email gets its greeting, paragraphs and sign-off on lines of their own, in Gmail and Outlook on the
+  web too. "First… second… third…" becomes a list, "ten thirty" 10:30, "new line" a new line. A chat stays on one line.
 - **Cleans up as you speak.** "Oh, I need to bring my dog. No, I mean my cat" becomes "I need to bring my cat". Simple rules
-  work at once. For harder cases a small model runs on your computer, downloaded once (640 MB).
+  work at once. For harder cases a small model runs on your computer, downloaded once (640 MB). Choose None, Light or Medium
+  under Style; the original stays in the history.
 - **About 75 languages**, 94 with their variants. English, Russian and Ukrainian come with the app, the others are added with a
   click. With several switched on, BloodFlow finds out which one you speak.
 - **Your own words.** A dictionary for names, replacements, and phrases that become longer text.
@@ -56,7 +59,9 @@ Then:
 ## Privacy
 
 Speech is always recognised on your computer, and the sound of a dictation is never saved. There are no usage statistics, and
-the log never contains what you said. These things do use the internet:
+the log never contains what you said. To choose between email, chat and other layouts, BloodFlow looks at which program and,
+in a browser, which site is in front. That happens on your computer; the address and title are not saved or sent. Text with
+line breaks is pasted, and your clipboard is put back right after. These things do use the internet:
 
 | What | Where | When |
 |---|---|---|
@@ -74,7 +79,7 @@ have to be updated by hand once.
 
 ## Not tried yet
 
-- Windows: this version is built and tested automatically, but nobody has used it by hand. The clean-up model was never tried there.
+- Windows: this version is built and tested automatically, the clean-up model and pasting into a browser included, but it was not used by hand for long.
 - OpenRouter, Transforms and summaries with a real AI provider, and a real calendar.
 
 Mixing languages inside one sentence does not work.
