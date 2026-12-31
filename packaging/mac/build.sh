@@ -3,8 +3,8 @@
 # Apple silicon Mac.
 # Needs Blood 0.0.28, on PATH or in ~/.blood, CMake, and Xcode's command line tools. The version comes from package.blood.
 #
-# sign.sh signs with an Apple Development certificate if this Mac has one, else ad hoc. Neither is for public
-# download: Gatekeeper warns on other Macs.
+# sign.sh signs with an Apple Development certificate if this Mac has one, else ad hoc. Neither is notarized: macOS warns
+# at the first start.
 set -eu
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -34,6 +34,7 @@ cd "$root"
 [ "$(lipo -archs "$work/BloodFlow")" = arm64 ] || die "the program is not arm64"
 
 cp "$work/BloodFlow" "$app/Contents/MacOS/BloodFlow"
+strip -S "$app/Contents/MacOS/BloodFlow" # notes for a debugger, with the folders of this Mac
 cp "$root/build/helper/bloodflow-clean" "$app/Contents/MacOS/bloodflow-clean"
 cp "$here/AppIcon.icns" "$root/assets/Mark.svg" "$app/Contents/Resources/"
 cp "$root"/assets/models/* "$app/Contents/Resources/models/"
@@ -47,6 +48,9 @@ plutil -replace CFBundleShortVersionString -string "$version" "$plist"
 plutil -replace CFBundleVersion -string "$version" "$plist"
 plutil -lint "$plist" >/dev/null
 [ "$(plutil -extract CFBundleIdentifier raw "$plist")" = "$bundle_id" ] || die "unexpected bundle id"
+
+# Nothing about this Mac belongs in a public download. (Before signing: the signature holds the name in the certificate.)
+if found=$(grep -rlaF "$HOME/" "$app"); then die "these files name this Mac's home folder: $found"; fi
 
 "$here/sign.sh" "$app"
 
