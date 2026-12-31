@@ -85,7 +85,9 @@ The wait counts only texts that go to the model: 17 of the 77 tuned and 6 of the
 |---|---|---|---|---|
 | Mac, M4, graphics chip | 75 of 77 | 41 of 43 | 0.2 s | 0.6 s |
 | Mac, M4, processor only | 75 of 77 | 42 of 43 | 0.3 s | 0.8 s |
-| Windows on GitHub, 2 cores (4 threads) of an AMD EPYC, no graphics card | 74 of 77 | 41 of 43 | 0.8 s tuned, 1.1 s unseen | 2.4 s |
+| Windows on GitHub, 2 cores (4 threads) of an AMD EPYC, no graphics card | 74 of 77 | 41 of 43 | 0.8 to 1.3 s in two runs | 2.4 and 3.5 s |
+
+In the app a text waits 2.5 s at most, a little more when it is long; then the rules' version goes in.
 
 No meaning was changed in any of them, nor in the 123 older cases of `tests/clean/cases.tsv` (121 right). What was missed stayed
 as it was said, or got other punctuation. On the Windows machine the installed app had its model ready 33 s after its first start,
