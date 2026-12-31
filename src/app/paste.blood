@@ -73,7 +73,10 @@ pub fn App.finish_paste(mut a: App) needs { std.sys.Clock, tinydictate.platform.
 /// The program in front, and what its text is for. The address and the title of a web page are not kept.
 pub fn place_in_front() -> (tinydictate.platform.FrontApp, tinydictate.flow.Place) needs { tinydictate.platform.Typer } {
     let app = tinydictate.platform.Typer.front_app()
-    if !tinydictate.flow.is_browser(app) { return (app.clone(), tinydictate.flow.place_of(app, "", "")) }
+    if !tinydictate.flow.is_browser(app) {
+        let title = if tinydictate.flow.may_browse(app) { tinydictate.platform.Typer.window_title() } else { "" }
+        return (app.clone(), tinydictate.flow.place_of(app, "", title))
+    }
     let page = tinydictate.platform.Typer.web_page()
     let title = if page == "" { tinydictate.platform.Typer.window_title() } else { "" }
     (app.clone(), tinydictate.flow.place_of(app, page, title))

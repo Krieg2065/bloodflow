@@ -178,12 +178,44 @@ priv fn letter_of(mut d: Draft, lang: str, style: WritingStyle) -> Letter {
             let mark = body.ends_with(".") || body.ends_with("?") || body.ends_with("!") || body.ends_with("…") || body.ends_with(":")
             if !mark && style != .VeryCasual { body.push(".") }
         }
-        lines[end] = body
+        let (rest, wish) = wish_apart(body, lang)
+        lines[end] = rest
+        if !wish.is_empty() && style != .VeryCasual {
+            lines.push("")
+            lines.push(wish)
+        } else { lines[end] = body }
         while lines.len() > 1 && lines[lines.len() - 1].is_empty() { let _ = (try lines.pop()).ok() }
         let gap = if style == .VeryCasual { "\n" } else { "\n\n" }
         foot = if lines.len() == 1 && lines[0].is_empty() { foot } else { "$gap$foot" }
     }
     Letter { head, body: std.text.join(with_looking_forward(lines, lang), "\n"), foot }
+}
+
+/// "We go live and have a nice day." is two things: the wish at the end becomes a sentence of its own.
+priv fn wish_apart(body: str, lang: str) -> (str, str) {
+    if lang != "" && lang != "en" { return (body.clone(), "") }
+    let words = split_words(body)
+    let n = words.len()
+    if n < 9 || key_at(words, n - 5) != "and" || key_at(words, n - 4) != "have" || key_at(words, n - 3) != "a" { return (body.clone(), "") }
+    match key_at(words, n - 2) { "nice" | "good" | "great" | "lovely" | "wonderful" => {}, _ => return (body.clone(), "") }
+    match key_at(words, n - 1) { "day" | "evening" | "weekend" | "week" | "afternoon" | "one" => {}, _ => return (body.clone(), "") }
+    // "I hope you rest and have a nice day" is one wish.
+    for i in last_sentence(clean_words(words), n - 4)..(n - 5) { match key_at(words, i) { "hope" | "wish" | "you" | "want" => return (body.clone(), ""), _ => {} } }
+    let rest = joined_words(words[..(n - 5)])
+    if rest.ends_with(",") { rest = rest[..(rest.len() - 1)].clone() }
+    if !rest.ends_with(".") && !rest.ends_with("?") && !rest.ends_with("!") { rest.push(".") }
+    (rest, capitalised(joined_words(words[(n - 4)..]), lang))
+}
+
+/// Where nobody knows what the text is for: with a greeting, a closing and a name under it, it can only be a letter.
+priv fn is_surely_a_letter(text: str, lang: str) -> bool {
+    if text.contains("\n") { return false }
+    let words = split_words(text)
+    if words.len() < 14 { return false }
+    let head = greeting_end(words, lang)
+    if head == 0 { return false }
+    let (at, n) = closing_at(words, head, lang)
+    n > 0 && at > head && at + n < words.len()
 }
 
 /// "Looking forward to your answer." stands alone at the end of a longer email.
@@ -239,4 +271,13 @@ test "letters in other languages, and in the relaxed styles" {
     let c = Draft { text: "Hi Tom, my son is sick. Thanks, Ana.", slots: [], lang: "en" }
     lay_out(mut c, .Email, .Casual)
     assert filled(c) == "Hi Tom,\nMy son is sick.\n\nThanks,\nAna"
+}
+
+test "an email said in one breath, wherever it goes" {
+    let said = "Hey Lena, I wanted to ask how it is going. If you need help, tell me. And the first thing is, we have to finish the draft by Friday. Second thing is that we need to send it to the printer and have a nice day regards Omar."
+    let wanted = "Hey Lena,\n\nI wanted to ask how it is going. If you need help, tell me.\n1. We have to finish the draft by Friday\n2. We need to send it to the printer\n\nHave a nice day.\n\nRegards,\nOmar"
+    assert laid(said, .Email) == wanted
+    assert laid(said, .Other) == wanted
+    assert laid(said, .Personal) == said && laid(said, .Work) == said && laid(said, .Prompt) == said
+    assert laid("Hi Tom, I hope you get some rest and have a nice day. Regards, Ana.", .Email) == "Hi Tom,\n\nI hope you get some rest and have a nice day.\n\nRegards,\nAna"
 }

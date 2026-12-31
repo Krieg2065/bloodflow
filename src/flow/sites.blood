@@ -37,8 +37,8 @@ const TITLES: [(str, AppKind); 39] = [
     ("google docs", .Document), ("google slides", .Document), ("google keep", .Document), ("notion", .Document), ("evernote", .Document),
 ]
 const TABLE_TITLES: [str; 3] = ["google sheets", "microsoft excel online", "airtable"]
-const BROWSER_NAMES: [str; 14] = [
-    "google chrome", "chrome", "chromium", "microsoft edge", "mozilla firefox", "firefox", "brave", "opera", "vivaldi", "zen browser", "arc", "safari", "comet", "duckduckgo",
+const BROWSER_NAMES: [str; 18] = [
+    "google chrome", "chrome", "chromium", "microsoft edge", "mozilla firefox", "firefox", "brave", "opera", "vivaldi", "zen browser", "arc", "safari", "comet", "duckduckgo", "aside", "aside beta", "aside dev", "aside canary",
 ]
 
 pub fn is_browser(app: tinydictate.platform.FrontApp) -> bool {
@@ -46,16 +46,25 @@ pub fn is_browser(app: tinydictate.platform.FrontApp) -> bool {
     if id.starts_with("com.google.chrome") || id.starts_with("com.microsoft.edgemac") || id.starts_with("com.brave.browser") || id.starts_with("org.mozilla.firefox") { return true }
     match id {
         "com.apple.safari" | "com.apple.safaritechnologypreview" | "company.thebrowser.browser" | "company.thebrowser.dia" | "org.chromium.chromium" | "com.vivaldi.vivaldi" | "com.operasoftware.opera"
-            | "app.zen-browser.zen" | "com.kagi.kagimacos" | "com.duckduckgo.macos.browser" | "ai.perplexity.comet" => true
-        "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "opera.exe" | "vivaldi.exe" | "zen.exe" | "arc.exe" | "chromium.exe" | "comet.exe" | "duckduckgo.exe" => true
+            | "app.zen-browser.zen" | "com.kagi.kagimacos" | "com.duckduckgo.macos.browser" | "ai.perplexity.comet" | "at.studio.asidebrowser" => true
+        "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "opera.exe" | "vivaldi.exe" | "zen.exe" | "arc.exe" | "chromium.exe" | "comet.exe" | "duckduckgo.exe" | "aside.exe" => true
         _ => false
     }
 }
 
 /// `page` is the host and the first part of the path, or "" where the system does not tell.
 pub fn place_of(app: tinydictate.platform.FrontApp, page: str, title: str) -> Place {
-    if !is_browser(app) { return Place { kind: kind_of(app), lines: takes_lines(app) } }
-    if page != "" { site_at(page) } else { site_named(title) }
+    if !is_browser(app) {
+        if may_browse(app) { return site_named(title, true) }
+        return Place { kind: kind_of(app), lines: takes_lines(app) }
+    }
+    if page != "" { site_at(page) } else { site_named(title, false) }
+}
+
+/// There are more browsers than anybody can list, so a program nobody has heard of is known by its window's title.
+pub fn may_browse(app: tinydictate.platform.FrontApp) -> bool {
+    match std.text.ascii_lower_str(app.id) { "" | "explorer.exe" | "com.apple.finder" => return false, _ => {} }
+    !is_browser(app) && kind_of(app) == .Other && takes_lines(app)
 }
 
 priv fn site_at(page: str) -> Place {
@@ -75,8 +84,10 @@ priv fn is_at(page: str, site: str) -> bool {
     end == page.len() || page.byte(end) == '/' || page.byte(end) == ':'
 }
 
-priv fn site_named(title: str) -> Place {
+/// With `stranger` the last part may be the name of a browser that is not listed.
+priv fn site_named(title: str, stranger: bool) -> Place {
     let parts = title_parts(title)
+    if stranger && parts.len() > 1 && !is_known_title(parts[parts.len() - 1]) && is_known_title(parts[parts.len() - 2]) { parts.truncate(parts.len() - 1) }
     if parts.len() == 0 { return Place {} }
     let last = parts[parts.len() - 1].clone()
     if is_among(last, TABLE_TITLES) { return Place { lines: false } }
@@ -158,4 +169,16 @@ test "without the address the window's title decides" {
     assert seen("ChatGPT - Google Chrome") == .Prompt && seen("Trip ideas - Claude - Google Chrome") == .Prompt && seen("Plan - Google Docs - Google Chrome") == .Document
     for t in ["Gmail - Wikipedia - Google Chrome", "How to leave Slack | A Blog - Google Chrome", "Claude Monet - Google Search - Google Chrome", "New Tab - Google Chrome", "", "Junk Mail - Google Chrome", "Google Chrome"] { assert seen(t) == .Other }
     assert !place_of(tinydictate.platform.FrontApp { name: "", id: "msedge.exe" }, "", "Costs - Google Sheets - Microsoft Edge").lines
+}
+
+test "Aside is a browser, and so is one that nobody has listed" {
+    let title = "Posta in arrivo (3) - lena@example.com - Gmail"
+    for (id, name) in [("aside.exe", "Aside"), ("newbrowser.exe", "New Browser")] {
+        assert place_of(tinydictate.platform.FrontApp { name: "", id: id.clone() }, "", "$title - $name").kind == .Email
+        assert place_of(tinydictate.platform.FrontApp { name: "", id: id.clone() }, "", title).kind == .Email
+        assert place_of(tinydictate.platform.FrontApp { name: "", id: id.clone() }, "", "general - Acme - Slack - $name").kind == .Work
+        assert place_of(tinydictate.platform.FrontApp { name: "", id: id.clone() }, "", "Gmail - Wikipedia - $name").kind == .Other
+    }
+    assert is_browser(tinydictate.platform.FrontApp { name: "Aside", id: "at.studio.AsideBrowser" })
+    for id in ["explorer.exe", "WindowsTerminal.exe", "winword.exe"] { assert place_of(tinydictate.platform.FrontApp { name: "", id: id.clone() }, "", "Gmail - X").kind != .Email }
 }

@@ -26,6 +26,8 @@ priv enum Counting {
     Ordinal, Numbered, Bare, Bullet
     /// Ordinals without a pause after them: "three things: first the key, second a van, third a day".
     Loose
+    /// "The first thing is that ..., second thing is ...".
+    Thing
 }
 
 /// The announcement of an item: "second", "number two", "two" or "bullet point".
@@ -65,6 +67,18 @@ priv fn opener_at(words: [Word], t: [tinydictate.clean.Tok], at: u64, n: u64, co
             if n > list.len() || !paused { return .None }
             let (a, b) = list[n - 1]
             if w == a || w == b { .Some(Opener { at, len: 1, counting }) } else { .None }
+        }
+        .Thing => {
+            if lang != "" && lang != "en" { return .None }
+            let k = if w == "the" { at + 1 } else { at }
+            if k == at && at > 0 && is_before_noun(t[at - 1].w) && t[at].gap == tinydictate.clean.NO_PAUSE { return .None }
+            let list = ordinals(lang)
+            if n > list.len() || k + 2 >= words.len() || t[k].w != list[n - 1].0 || k > at && t[k].gap != tinydictate.clean.NO_PAUSE { return .None }
+            match t[k + 1].w { "thing" | "point" | "reason" | "task" | "item" | "question" | "problem" => {}, _ => return .None }
+            if t[k + 1].gap != tinydictate.clean.NO_PAUSE || t[k + 2].w != "is" || t[k + 2].gap != tinydictate.clean.NO_PAUSE { return .None }
+            let end = k + 3
+            if end < words.len() && t[end].w == "that" { end += 1 }
+            .Some(Opener { at, len: end - at, counting })
         }
         .Numbered => {
             if lang != "" && lang != "en" || w != "number" && w != "step" && w != "point" || at + 1 >= words.len() || after || !says_number(t[at + 1].w, n) { return .None }
@@ -168,7 +182,7 @@ priv fn with_list(line: str, lang: str) -> str {
     let words = split_words(line)
     if words.len() < 5 { return line.clone() }
     let t = clean_words(words)
-    for counting in [Counting.Bullet, Counting.Ordinal, Counting.Loose, Counting.Numbered, Counting.Bare] {
+    for counting in [Counting.Bullet, Counting.Thing, Counting.Ordinal, Counting.Loose, Counting.Numbered, Counting.Bare] {
         let found = find_openers(words, t, counting, lang)
         if found.len() == 0 { continue }
         let out = ""
@@ -323,7 +337,7 @@ priv fn sets_out(kind: AppKind) -> bool { match kind { .Email | .Document | .Oth
 priv fn lay_out(mut d: Draft, kind: AppKind, style: WritingStyle) {
     if !sets_out(kind) || !tinydictate.core.has_capitals(d.lang) { return }
     let lang = tinydictate.lang.base(d.lang)
-    let letter = if kind == .Email { letter_of(mut d, lang, style) } else { Letter { body: d.text.clone() } }
+    let letter = if kind == .Email || kind == .Other && is_surely_a_letter(d.text, lang) { letter_of(mut d, lang, style) } else { Letter { body: d.text.clone() } }
     let blocks: Vec<str> = []
     for line in letter.body.split("\n") {
         let laid = with_list(line, lang)
@@ -383,4 +397,10 @@ test "a new subject opens a paragraph, and very long ones are cut" {
     for i in 0..9 { long.push("Bread needs warm water, flour and salt in bowl $i of the baker. ") }
     let cut = laid(long.trim(), .Document)
     assert cut.contains("\n\nBread needs warm water, flour and salt in bowl 0") && cut.replace("\n\n", " ") == long.trim()
+}
+
+test "things that are counted make a list" {
+    assert laid("The first thing is the price. The second thing is that we have no time.", .Document) == "1. The price\n2. We have no time"
+    assert laid("I have two questions. The first question is, who pays? And the second question is when we start.", .Document) == "I have two questions:\n1. Who pays?\n2. When we start"
+    for text in ["The first thing is to call the bank.", "My first thing is work and my second thing is sleep.", "The second thing is that we need more time, and that is all."] { assert laid(text, .Document) == text }
 }

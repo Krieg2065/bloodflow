@@ -20,6 +20,8 @@ FIELDS = {
 CASES = [
     ("email, rich text", "mail.aol.com", "Inbox - tom@example.com - Gmail", "rich", MAIL, MAIL_LINES, "Email"),
     ("email, plain text", "mail.aol.com", "Inbox - tom@example.com - Gmail", "plain", MAIL, MAIL_LINES, "Email"),
+    ("email typed while speaking, rich text", "mail.aol.com", "Inbox - tom@example.com - Gmail", "rich", MAIL, MAIL_LINES, "Email"),
+    ("email typed while speaking, plain text", "mail.aol.com", "Inbox - tom@example.com - Gmail", "plain", MAIL, MAIL_LINES, "Email"),
     ("chat, spoken line break", "web.webex.com", "general - Acme - Slack", "rich", CHAT, ["Two things.", "Bring the key."], "Work"),
     ("chat, one line", "web.webex.com", "general - Acme - Slack", "rich", "Hi Anna, thank you for the plan. See you at noon.", ["Hi Anna, thank you for the plan. See you at noon"], "Work"),
 ]
@@ -88,7 +90,7 @@ def main():
                     bad += 1
                     continue
                 time.sleep(1.5)
-                run = subprocess.run([probe, said], capture_output=True, text=True, encoding="utf-8", timeout=60)
+                run = subprocess.run([probe, said] + (["live"] if "while speaking" in name else []), capture_output=True, text=True, encoding="utf-8", timeout=60)
                 time.sleep(0.8)
                 news = json.loads(run.stderr.strip().splitlines()[-1]) if run.stderr.strip().endswith("}") else {"problem": run.stderr}
                 got = lines_of(told.get("text", ""))

@@ -1,6 +1,6 @@
 /// Formats a text for the program in front and puts it there, as a dictation would be, with the system's real layers.
 /// `tests/paste_test.py` opens a page for it and looks at what arrived.
-///     paste-probe SAID
+///     paste-probe SAID [live]
 /// Prints one line of JSON.
 namespace tinydictate.app.paste_probe
 
@@ -15,7 +15,12 @@ pub fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env
     let before = tinydictate.platform.Clip.text() ?? ""
     let problem = ""
     if tinydictate.platform.Typer.is_secure() { problem = "secure" } else {
-        try { let _ = a.put_text(tinydictate.core.LiveText.new(tinydictate.core.EraseUnit.host()), text, place.lines)? } catch { e => { problem = "${e.what} ${e.code}" } }
+        try {
+            let screen = tinydictate.core.LiveText.new(tinydictate.core.EraseUnit.host())
+            // As while speaking: the words are typed first, and then set out.
+            if (std.os.args().get(1) ?? "") == "live" { screen = a.put_text(screen, said, place.lines)? }
+            let _ = a.put_text(screen, text, place.lines)?
+        } catch { e => { problem = "${e.what} ${e.code}" } }
     }
     let pasted = a.pasted is .Some(_)
     a.finish_paste()
