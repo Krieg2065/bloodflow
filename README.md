@@ -79,7 +79,7 @@ have to be updated by hand once.
 
 ## Not tried yet
 
-- Windows: this version is built and tested automatically, the clean-up model and pasting into a browser included, but it was not used by hand for long.
+- Windows: this version is built and tested automatically, the clean-up model and pasting into a browser included, but it was hardly used by hand yet.
 - OpenRouter, Transforms and summaries with a real AI provider, and a real calendar.
 
 Mixing languages inside one sentence does not work.

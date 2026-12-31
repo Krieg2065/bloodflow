@@ -76,6 +76,28 @@ Apple M4 with its graphics chip. "Right" means words and layout; "words" counts 
 No model alone came near the rules with the model we already had. It stays: Apache-2.0, seven languages, already on the
 users' disks.
 
+### The whole pipeline, measured
+
+Rules, model and guard together, 31 December 2026. "Unseen" is `tests/format/unseen.tsv`, run once after the rules were done.
+The wait counts only texts that go to the model: 17 of the 77 tuned and 6 of the 43 unseen ones.
+
+| Computer | Tuned | Unseen | Wait, median | Wait, longest |
+|---|---|---|---|---|
+| Mac, M4, graphics chip | 75 of 77 | 41 of 43 | 0.2 s | 0.6 s |
+| Mac, M4, processor only | 75 of 77 | 42 of 43 | 0.3 s | 0.8 s |
+| Windows on GitHub, 2 cores (4 threads) of an AMD EPYC, no graphics card | 74 of 77 | 41 of 43 | 0.8 s tuned, 1.1 s unseen | 2.4 s |
+
+No meaning was changed in any of them, nor in the 123 older cases of `tests/clean/cases.tsv` (121 right). What was missed stayed
+as it was said, or got other punctuation. On the Windows machine the installed app had its model ready 33 s after its first start,
+on a very fast connection.
+
+## Why Windows had no model in 0.5.0
+
+The app looks for its helper program in its own folder. It took that folder with a function that knows only `/`, so on
+Windows it looked in the folder it had been started from. Started from anywhere else, it never fetched the model, and said nothing. A GitHub
+machine with the published 0.5.0 showed it. The Home page and the log now tell every step, and the Windows test starts the app
+from another folder.
+
 ## Left out, and why
 
 - **Free rewording at Medium.** We tried a 2B chat model (Qwen3.5-2B). It shortened well, but it also began to carry out

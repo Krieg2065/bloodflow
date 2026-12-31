@@ -20,14 +20,16 @@ FIELDS = {
 CASES = [
     ("email, rich text", "mail.aol.com", "Inbox - tom@example.com - Gmail", "rich", MAIL, MAIL_LINES, "Email"),
     ("email, plain text", "mail.aol.com", "Inbox - tom@example.com - Gmail", "plain", MAIL, MAIL_LINES, "Email"),
-    ("chat, spoken line break", "web.webex.com", "general - Acme - Slack", "rich", CHAT, ["Two things.", "Bring the key"], "Work"),
+    ("chat, spoken line break", "web.webex.com", "general - Acme - Slack", "rich", CHAT, ["Two things.", "Bring the key."], "Work"),
     ("chat, one line", "web.webex.com", "general - Acme - Slack", "rich", "Hi Anna, thank you for the plan. See you at noon.", ["Hi Anna, thank you for the plan. See you at noon"], "Work"),
 ]
 PAGE = """<!doctype html><meta charset=utf-8><title>%s</title>%s<script>
 const f = document.getElementById('f'); let enters = 0, before = 0;
+// Line by line as they stand in the field: innerText counts an empty one twice.
+function lines() { return [...f.childNodes].map(n => n.textContent).join('\\n'); }
 f.addEventListener('keydown', e => { if (e.key === 'Enter') enters++; });
 f.addEventListener('beforeinput', e => { if (e.inputType === 'insertParagraph' || e.inputType === 'insertLineBreak') before++; });
-function tell() { fetch('/told', { method: 'POST', body: JSON.stringify({ text: f.value ?? f.innerText, enters: enters + before, focus: document.hasFocus() && document.activeElement === f }) }); }
+function tell() { fetch('/told', { method: 'POST', body: JSON.stringify({ text: f.value ?? lines(), enters: enters + before, focus: document.hasFocus() && document.activeElement === f }) }); }
 f.addEventListener('input', tell); setInterval(() => { f.focus(); tell(); }, 200);
 </script>"""
 
