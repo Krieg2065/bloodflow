@@ -113,6 +113,26 @@ jobs:
           if (-not $?) { exit 1 }
           exit $LASTEXITCODE
 
+      # The app fetches its model from Hugging Face by itself, and the test sets run with it. No graphics card here.
+      - name: The formatting model, for real
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          blood build tinydictate.win.clean_bench.main -o build/clean-bench.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-CimInstance Win32_Processor | Format-List Name, NumberOfCores, NumberOfLogicalProcessors | Out-Host
+          python -u tests/win_model_test.py (Get-Item dist/BloodFlow-*-setup.exe).FullName build/clean-bench.exe tests/format/tuned.tsv tests/clean/cases.tsv
+          exit $LASTEXITCODE
+
+      - name: Paste into a browser, for real
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          blood build tinydictate.win.paste_probe.main -o build/paste-probe.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -u tests/paste_test.py build/paste-probe.exe "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+          exit $LASTEXITCODE
+
       # Installs an older version on this runner and lets it update itself.
       - name: Try a real update
         shell: pwsh

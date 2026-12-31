@@ -1,0 +1,25 @@
+/// Formats a text for the program in front and puts it there, as a dictation would be, with the system's real layers.
+/// `tests/paste_test.py` opens a page for it and looks at what arrived.
+///     paste-probe SAID
+/// Prints one line of JSON.
+namespace tinydictate.app.paste_probe
+
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Random, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip } {
+    let said = std.os.args().get(0) ?? ""
+    let dir = std.test.TempDir.with_prefix("bf-paste") catch { _ => { std.sys.Stdio.eprintln("no folder"); return 2 } }
+    defer std.test.TempDir.close_quiet(move dir)
+    let a = tinydictate.app.App.load(dir.path())
+    let rules = tinydictate.flow.Rules { cleanup: true }
+    let (_, place) = tinydictate.app.place_in_front()
+    let text = rules.apply_in(said, if place.lines { place.kind } else { .Prompt }, "en")
+    let before = tinydictate.platform.Clip.text() ?? ""
+    let problem = ""
+    if tinydictate.platform.Typer.is_secure() { problem = "secure" } else {
+        try { let _ = a.put_text(tinydictate.core.LiveText.new(tinydictate.core.EraseUnit.host()), text, place.lines)? } catch { e => { problem = "${e.what} ${e.code}" } }
+    }
+    let pasted = a.pasted is .Some(_)
+    a.finish_paste()
+    let same = (tinydictate.platform.Clip.text() ?? "") == before
+    std.sys.Stdio.eprintln("{\"kind\":\"${place.kind}\",\"lines\":${place.lines},\"pasted\":$pasted,\"clipboard_same\":$same,\"problem\":${std.json.encode(problem)},\"text\":${std.json.encode(text)}}")
+    if problem == "" { 0 } else { 1 }
+}

@@ -1,0 +1,6 @@
+/// `src/app/paste_probe.blood` with the Mac layers.
+namespace tinydictate.mac.paste_probe
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, tinydictate.mac.Live } { tinydictate.app.paste_probe.run() }
+}

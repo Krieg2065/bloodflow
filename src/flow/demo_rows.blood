@@ -146,7 +146,7 @@ pub fn enter(mut s: tinydictate.flow.Flow, state: str) needs { sql.Db } {
             s.style.tab = .Cleanup
             s.status.clean.busy = .Some(tinydictate.flow.CleanBusy { name: tinydictate.clean.BUILTIN_NAME, step: .Loading, bytes: 230_000_000, total: tinydictate.clean.BUILTIN_BYTES })
         }
-        "original" => s.on(.Home(.Original(s.home.items[0].id)), mut cmds),
+        "original" => s.on(.Home(.Original(s.home.items[1].id)), mut cmds),
         "access" => { s.status.access = .Missing }
         "allowed" => { s.status.access = .Given }
         "spoken" => s.on(.Settings(.Pick(.Language)), mut cmds),
