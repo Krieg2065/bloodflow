@@ -104,4 +104,15 @@ pub fn LiveText.edit_to(mut t: LiveText, target: str) -> Edit {
     edit
 }
 
+/// The same for a text with line breaks, which is pasted: from the beginning of the line that changes. A paste that begins
+/// with a line break in the middle of a line leaves one empty line too many in web pages such as Gmail.
+pub fn LiveText.edit_lines_to(mut t: LiveText, target: str) -> Edit {
+    let keep = common_graphemes(t.typed, target)
+    if !target[keep..].contains("\n") { return t.edit_to(target) }
+    while keep > 0 && target.byte(keep - 1) != '\n' { keep -= 1 }
+    let edit = Edit { backspaces: erase_count(t.typed, keep, t.unit), text: target[keep..].clone() }
+    t.typed = target.clone()
+    edit
+}
+
 pub fn LiveText.typed(t: LiveText) -> str { t.typed.clone() }

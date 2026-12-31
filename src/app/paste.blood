@@ -19,7 +19,7 @@ pub fn App.put_text(mut a: App, screen: tinydictate.core.LiveText, text: str, li
     needs { std.sys.Clock, tinydictate.platform.Typer, tinydictate.platform.Clip } fails { tinydictate.platform.PlatformError }
 {
     let after = screen.clone()
-    let edit = after.edit_to(if lines { text } else { on_one_line(text) })
+    let edit = if lines { after.edit_lines_to(text) } else { after.edit_to(on_one_line(text)) }
     if edit.text.contains("\n") && !a.borrow_clip() {
         after = screen.clone()
         edit = after.edit_to(on_one_line(text))

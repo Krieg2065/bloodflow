@@ -116,3 +116,21 @@ test "when the clipboard cannot be kept, the text goes in on one line" {
         assert on_one_line("a\n\n- b\n") == "a - b"
     }
 }
+
+test "words typed while speaking are replaced from the beginning of their line" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-paste")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = clean_app(dir.path())
+        in_front("com.apple.mail", "", "")
+        let screen = a.put_text(tinydictate.core.LiveText.new(tinydictate.core.EraseUnit.host()), MAIL, true)?
+        assert Fake.peek().document == MAIL
+        let set = a.put_text(screen, MAIL_SET, true)?
+        // Not "\n\nThank you" behind the greeting.
+        assert Fake.peek().document == MAIL_SET && Fake.peek().clipboard == MAIL_SET
+        // What stands on the lines before stays.
+        let _ = a.put_text(set, "$MAIL_SET B.\nBerlin", true)?
+        assert Fake.peek().document == "$MAIL_SET B.\nBerlin" && Fake.peek().clipboard == "Tom B.\nBerlin"
+        a.return_clip()
+    }
+}
