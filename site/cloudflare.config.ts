@@ -11,7 +11,7 @@ export default defineConfig({
     workersDev: false,
     previewUrls: false,
     // Static files are served without it.
-    assets: { runWorkerFirst: ["/"], notFoundHandling: "404-page" },
+    assets: { runWorkerFirst: ["/", "/launch.mp4"], notFoundHandling: "404-page" },
     env: {
       ASSETS: bindings.assets(),
       // Only for trying the page against release data of your own.

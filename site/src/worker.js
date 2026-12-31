@@ -1,5 +1,6 @@
 // Fills the newest release into the page. Everything else is a plain file.
 import { FEED, KEYS } from "./config.js";
+import { answerInParts } from "./part.js";
 import { conditions, fetchRelease, visitorSystem } from "./release.js";
 
 const HEADERS = {
@@ -13,6 +14,11 @@ const HEADERS = {
 
 export default {
   async fetch(request, env) {
+    if (new URL(request.url).pathname === "/launch.mp4") {
+      const whole = new Request(request);
+      whole.headers.delete("Range");
+      return answerInParts(request, await env.ASSETS.fetch(whole));
+    }
     const [page, release] = await Promise.all([env.ASSETS.fetch(request), fetchRelease(env.FEED ?? FEED, env.KEYS ? [env.KEYS] : KEYS)]);
     if (!page.ok || !page.body) return page;
     const true_now = conditions(release);

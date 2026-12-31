@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { FEED, KEYS, PROJECT } from "./src/config.js";
+import { answerInParts } from "./src/part.js";
 import { conditions, fetchRelease, readRelease, visitorSystem } from "./src/release.js";
 
 const base64 = (b) => Buffer.from(b).toString("base64");
@@ -51,4 +52,18 @@ test("the visitor's system", () => {
   assert.equal(visitorSystem("Mozilla/5.0 (Windows NT 10.0; Win64; x64)"), "windows");
   assert.equal(visitorSystem("Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X)"), "other");
   assert.equal(visitorSystem("Mozilla/5.0 (Linux; Android 16)"), "other");
+});
+
+test("the video comes in the parts a browser asks for", async () => {
+  const ask = async (range) => {
+    const request = new Request("https://example.com/launch.mp4", { headers: range ? { Range: range } : {} });
+    const got = await answerInParts(request, new Response("0123456789", { headers: { "Content-Type": "video/mp4" } }));
+    return [got.status, got.headers.get("Content-Range"), await got.text()];
+  };
+  assert.deepEqual(await ask("bytes=0-1"), [206, "bytes 0-1/10", "01"]);
+  assert.deepEqual(await ask("bytes=7-"), [206, "bytes 7-9/10", "789"]);
+  assert.deepEqual(await ask("bytes=-3"), [206, "bytes 7-9/10", "789"]);
+  assert.deepEqual(await ask("bytes=5-99"), [206, "bytes 5-9/10", "56789"]);
+  assert.deepEqual(await ask("bytes=10-"), [416, "bytes */10", ""]);
+  assert.deepEqual(await ask(), [200, null, "0123456789"]);
 });
