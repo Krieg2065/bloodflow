@@ -184,7 +184,7 @@ priv fn letter_of(mut d: Draft, lang: str, style: WritingStyle) -> Letter {
             d.slots.push(Slot { text: filled(Draft { text: without_tail(name), slots: d.slots.clone(), lang: d.lang.clone() }), verbatim: true })
             foot = "$phrase${if lang == "de" { "" } else { "," }}\n$foot"
         } else { foot = phrase }
-        let body = joined_words(last[..at])
+        let body = joined_words(last[..(if is_leftover(last, at) { at - 1 } else { at })])
         if !body.is_empty() {
             if body.ends_with(",") { body = body[..(body.len() - 1)].clone() }
             let mark = body.ends_with(".") || body.ends_with("?") || body.ends_with("!") || body.ends_with("…") || body.ends_with(":")
@@ -201,6 +201,13 @@ priv fn letter_of(mut d: Draft, lang: str, style: WritingStyle) -> Letter {
         foot = if lines.len() == 1 && lines[0].is_empty() { foot } else { "$gap$foot" }
     }
     Letter { head, body: std.text.join(with_looking_forward(lines, lang), "\n"), foot }
+}
+
+/// "It works. Uh, regards Omar" is sometimes heard as "It works. I regards Omar": a lone small word between the last
+/// sentence and the closing is a filler that was taken for a word.
+priv fn is_leftover(words: [Word], closing: u64) -> bool {
+    if closing < 2 || !ends_a_sentence(words[closing - 2].tail) || words[closing - 1].tail.contains("?") { return false }
+    match phrase_key(words[closing - 1].core) { "i" | "a" | "ah" | "eh" | "uh" | "um" | "the" => true, _ => false }
 }
 
 /// "We go live and have a nice day." is two things: the wish at the end becomes a sentence of its own.
@@ -290,6 +297,13 @@ test "an email that was partly misheard still gets its lines" {
     assert laid(said, .Email) == "Here you. Hey Lena,\n\n1. I wanted to tell you that we have to finish the draft\n2. We need a printer\n3. We need some kind of check for how it\n\nOmar."
     assert laid("Hi Tom, first of all, we need a key. Second of all, we need a van.", .Email) == "Hi Tom,\n\n1. We need a key\n2. We need a van"
     for text in ["He came home late. Second, he forgot the key.", "We won the race. The second place went to Ana. The third went to Tom.", "Is it done yet? Second, we need a van. Third, we need a day.", "I told her. Hello is a short word."] { assert laid(text, .Email) == text }
+}
+
+test "a filler heard as a word is not left alone before the closing" {
+    let wanted = "1. We need a key\n2. We need a van\n3. We need to check the door\n\nRegards,\nOmar"
+    for stray in ["I regards", "I. Regards,", "Ah, regards"] { assert laid("First, we need a key. Second, we need a van. Third, we need to check the door. $stray Omar.", .Email) == wanted }
+    assert laid("Hi Tom, the door works. So do I. Regards, Omar.", .Email) == "Hi Tom,\n\nThe door works. So do I.\n\nRegards,\nOmar"
+    assert laid("Hi Tom, the door works. Yes. Regards, Omar.", .Email) == "Hi Tom,\n\nThe door works. Yes.\n\nRegards,\nOmar"
 }
 
 test "an email said in one breath, wherever it goes" {
