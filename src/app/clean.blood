@@ -46,6 +46,10 @@ pub struct Cleaner {
     cancel: u64 = 0
     router_key: bool = false
     problem: str = ""
+    /// Why the service the text is sent to gave no answer the last time; "" when it did.
+    unanswered: str = ""
+    /// Checks of the usual model that failed. Each costs a whole download, so it is not fetched for ever.
+    spoiled: u64 = 0
     /// A test of OpenRouter under way, and when it began.
     probe: u64 = 0
     probe_ns: u64 = 0
@@ -135,7 +139,20 @@ pub fn App.clean_turn(mut a: App, mut flow: tinydictate.flow.Flow)
     else if a.phase == Phase.Recording && a.clean.helper == 0 && a.local_model() is .Some(m) { a.wake_helper(m) }
     a.models_turn(mut flow)
     a.poll_router_test(mut flow)
-    flow.status.clean = tinydictate.flow.CleanStatus { busy: a.model_progress(), problem: a.clean.problem.clone(), router_key: a.clean.router_key, took_ms: a.clean.took_ms, memory: a.clean.memory }
+    let next = tinydictate.flow.CleanStatus { busy: a.model_progress(), problem: if a.clean.unanswered != "" { a.clean.unanswered.clone() } else { a.clean.problem.clone() }, router_key: a.clean.router_key, took_ms: a.clean.took_ms, memory: a.clean.memory }
+    if looks_different(flow.status.clean, next) { flow.stale = true }
+    flow.status.clean = next
+}
+
+/// Whether the window has something new to draw. A download moves on every turn, which is too often for that.
+priv fn looks_different(old: tinydictate.flow.CleanStatus, next: tinydictate.flow.CleanStatus) -> bool {
+    old.problem != next.problem || old.router_key != next.router_key || old.took_ms != next.took_ms || old.memory != next.memory
+        || busy_mark(old.busy) != busy_mark(next.busy)
+}
+
+priv fn busy_mark(busy: Option<tinydictate.flow.CleanBusy>) -> str {
+    let .Some(b) = busy else { return "" }
+    "${b.step} ${b.bytes / STEP_BYTES} ${b.name}"
 }
 
 /// Takes over changed settings. The model in memory may be another one now.
@@ -151,6 +168,7 @@ priv fn App.follow_cleaning(mut a: App, flow: tinydictate.flow.Flow)
     if before != a.clean.now.mode { a.clean.problem = "" }
     a.clean.troubles = 0
     a.clean.late = 0
+    a.clean.unanswered = ""
     a.clean.router_key = false
     if a.clean.now.mode == .OpenRouter { a.look_for_router_key() }
 }
@@ -171,6 +189,7 @@ priv fn App.model_in_memory(a: App) -> str {
 priv fn App.drop_unwanted(mut a: App) needs { tinydictate.platform.Web, tinydictate.platform.Helper } {
     for id in std.mem.replace(mut a.clean.unwanted, []) { tinydictate.platform.Web.cancel(id) }
     if a.clean.cancel == 0 { return }
+    // One that is gone has nothing left to cancel; `mind_helper` notices.
     if a.clean.helper != 0 { let _ = tinydictate.platform.Helper.send(a.clean.helper, tinydictate.clean.cancel_order(a.clean.cancel)) }
     a.clean.cancel = 0
 }
@@ -183,10 +202,19 @@ priv fn App.wake_helper(mut a: App, m: tinydictate.flow.CleanModel) needs { std.
         a.clean.problem = "The clean-up program could not be started."
         return
     } }
-    a.clean.helper = id
     a.clean.ready = false
     let order = tinydictate.clean.serve_order(a.model_path(m), speech_named(m.speech), a.clean.now.idle_min.to_u64() * 60)
-    let _ = tinydictate.platform.Helper.send(id, order)
+    if tinydictate.platform.Helper.send(id, order) { a.clean.helper = id; return }
+    // It ended before it was told what to do.
+    tinydictate.platform.Helper.stop(id)
+    a.helper_ended()
+}
+
+/// The helper ended without being asked to. After some times it is left alone.
+priv fn App.helper_ended(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    a.clean.troubles += 1
+    a.log(.SystemError { area: .Cleanup, code: a.clean.troubles.to_i64() })
+    if a.clean.troubles >= CLEAN_TROUBLES && a.clean.problem == "" { a.clean.problem = "The model keeps stopping, so the simple rules are used." }
 }
 
 pub fn App.sleep_helper(mut a: App) needs { tinydictate.platform.Helper } {
@@ -207,7 +235,7 @@ priv fn App.mind_helper(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydicta
             .Failed(why) => {
                 a.clean.troubles = CLEAN_TROUBLES
                 a.clean.problem = tinydictate.clean.trouble_text(why)
-                a.log(.SystemError { area: .Cleanup, code: 0 })
+                a.log(.Trouble { area: .Cleanup, reason: a.clean.problem.clone() })
             }
             .Answer { id, text, ended } => {
                 a.clean.troubles = 0
@@ -224,9 +252,7 @@ priv fn App.mind_helper(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydicta
     a.clean.helper = 0
     a.clean.ready = false
     if idle { return }
-    a.clean.troubles += 1
-    a.log(.SystemError { area: .Cleanup, code: a.clean.troubles.to_i64() })
-    if a.clean.troubles >= CLEAN_TROUBLES && a.clean.problem == "" { a.clean.problem = "The model keeps stopping, so the simple rules are used." }
+    a.helper_ended()
     // It may just have gone to sleep; there may be time for another try.
     if a.clean.held is .Some(h) {
         let again = h.clone()
@@ -261,12 +287,22 @@ priv fn App.mind_held(mut a: App)
     }
     if !h.asked && !a.ask_model(h) { a.deliver(); return }
     if h.ai is .Some(ai) {
-        for (job, _) in h.jobs { if tinydictate.ai.poll(ai, job) is .Some(answer) { a.take_answer(job, answer.text) } }
+        for (job, _) in h.jobs { if tinydictate.ai.poll(ai, job) is .Some(answer) {
+            a.note_service(answer.problem)
+            a.take_answer(job, answer.text)
+        } }
     }
     if a.clean.held is .Some(after) && after.round.is_done() { a.deliver() }
 }
 
-/// False when there is nobody to ask.
+/// For the Style page. The log only hears that there was a problem: a service may repeat the user's words in its own.
+priv fn App.note_service(mut a: App, problem: str) needs { std.sys.Fs, std.sys.Clock } {
+    if problem != "" && a.clean.unanswered == "" { a.log(.Trouble { area: .Cleanup, reason: "the service gave no answer" }) }
+    a.clean.unanswered = problem.clone()
+}
+
+/// False when there is nobody to ask. While the program in front does not say whether this is a password field, nobody is
+/// asked yet, and the next turn tries again.
 priv fn App.ask_model(mut a: App, old: Held) -> bool
     needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Typer, tinydictate.platform.Clip, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Helper }
 {
@@ -278,14 +314,23 @@ priv fn App.ask_model(mut a: App, old: Held) -> bool
         if a.clean.helper == 0 { a.wake_helper(m) }
         if a.clean.helper == 0 { return false }
         speech = speech_named(m.speech)
-    } else if tinydictate.platform.Typer.is_secure() { return false }
+    } else {
+        match tinydictate.platform.Typer.field() {
+            .Plain => {}
+            .Secure => return false,
+            .Silent => return true,
+        }
+    }
     for i in 0..h.round.pieces.len() {
         if !h.round.pieces[i].waiting { continue }
         let said = h.round.pieces[i].said.clone()
         if h.ai is .Some(ai) {
             match (try tinydictate.ai.start(ai, tinydictate.clean.SYSTEM, tinydictate.clean.message(said))) {
                 .Ok(id) => h.jobs.push((id, i))
-                .Err(_) => h.round.take(i, "")
+                .Err(e) => {
+                    a.note_service(e.why)
+                    h.round.take(i, "")
+                }
             }
         } else {
             a.clean.job += 1

@@ -20,6 +20,7 @@ pub fn show(mut s: Flow, font_dir: str, between: |mut Flow| -> bool) needs { ui.
     let drawn_ms: i64 = 0
     let metering = false
     set_clock(mut s)
+    s.time_toast()
     s.zone = Zone.load(s.now_ms)
     // What the page read while the window was closed has no idea of today.
     s.reopen()
@@ -58,6 +59,9 @@ pub fn show(mut s: Flow, font_dir: str, between: |mut Flow| -> bool) needs { ui.
         }
     }
 }
+
+/// A toast from before the window was there: the clock stood still then, so its time begins now.
+pub fn Flow.time_toast(mut s: Flow) { s.told_ms = if s.toast == "" { 0 } else { s.now_ms } }
 
 priv fn caret_moved(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Flow) -> bool {
     let .Some(at) = r.find_slot(ui.app.MAIN) else { return false }

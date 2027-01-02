@@ -1,0 +1,12 @@
+/// Text for a line of limited length.
+namespace tinydictate.clean
+
+/// At most `most` letters, with "…" where something was cut.
+pub fn shorten(text: str, most: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..most {
+        if at >= text.len() { return text.clone() }
+        at = std.text.next_grapheme(text, at)
+    }
+    if at >= text.len() { text.clone() } else { "${text[..at].trim_end()}…" }
+}

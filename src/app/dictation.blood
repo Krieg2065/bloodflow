@@ -2,6 +2,24 @@
 namespace tinydictate.app
 
 const SAMPLES_PER_MS: u64 = 16
+/// How long the final text may take once the sound has ended, on top of the length of the sound itself. Normally it
+/// takes a second; loading another language's pack comes before it.
+const FINAL_TEXT_NS: u64 = 30_000_000_000
+/// How long the final text waits for a program that is too busy to say where the cursor is.
+const SILENT_NS: u64 = 5_000_000_000
+
+/// Whether text can go where the dictation began.
+@derive(Copy, Eq)
+priv enum Spot {
+    Here
+    /// Typing has stopped for good.
+    Away
+    /// The program does not answer at the moment. Nothing may be typed, but nothing speaks for a move either.
+    Silent
+}
+
+/// A final text that waits for its program.
+pub struct Ready { heard: str, clean: str, decode_ms: u64, until_ns: u64 }
 
 pub fn App.begin(mut a: App, mut r: tinydictate.core.Recognizer, from_menu: bool)
     needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
@@ -12,12 +30,13 @@ pub fn App.begin(mut a: App, mut r: tinydictate.core.Recognizer, from_menu: bool
     // Still writing down the last one: this one begins right after it, if the key is still held then.
     if a.phase == Phase.Finalizing && !from_menu { a.waiting = true }
     if a.phase != Phase.Idle { return }
-    if !from_menu && tinydictate.platform.Typer.is_secure() {
+    // A program that is only busy will have answered before anything is typed.
+    if !from_menu && tinydictate.platform.Typer.field() == .Secure {
         a.log(.DictationStopped { generation: 0, reason: .SecureField })
         a.cue(.Error)
         return
     }
-    let pressed_ns = std.sys.Clock.wall().ns
+    let pressed_ns = std.perf.now_ns()
     try { tinydictate.platform.Mic.open(a.settings.microphone)? } catch {
         e => {
             a.cue(.Error)
@@ -51,7 +70,7 @@ pub fn App.begin(mut a: App, mut r: tinydictate.core.Recognizer, from_menu: bool
 /// The first sound is in: now, and not at the key press, is the time to say "speak". Some
 /// microphones need most of a second to start, and words said before that are lost.
 priv fn App.listening(a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell } {
-    let wait_ms = (std.sys.Clock.wall().ns - a.current.pressed_ns) / 1_000_000
+    let wait_ms = ((std.perf.now_ns() - a.current.pressed_ns) / 1_000_000).to_i64()
     a.log(.Listening { generation: a.current.generation, wait_ms })
     a.cue(.Start)
 }
@@ -105,8 +124,20 @@ pub fn App.finish(mut a: App, mut r: tinydictate.core.Recognizer)
 priv fn App.conclude(mut a: App, mut r: tinydictate.core.Recognizer) needs { tinydictate.platform.Shell } {
     a.phase = Phase.Finalizing
     r.finish()
+    a.current.until_ns = std.perf.now_ns() + FINAL_TEXT_NS + a.current.samples / SAMPLES_PER_MS * 1_000_000
     a.cue(.Stop)
     tinydictate.platform.Shell.hud(.Finalizing, 0.0)
+}
+
+/// Once a turn: gives up on a recogniser that does not come back. Otherwise the talk key would stay dead until the
+/// app is started again.
+pub fn App.mind_final(mut a: App, mut r: tinydictate.core.Recognizer)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Mic, tinydictate.platform.Shell }
+{
+    if a.current.until_ns == 0 || std.perf.now_ns() < a.current.until_ns { return }
+    a.log(.EngineError { reason: "the final text took too long" })
+    tinydictate.platform.Shell.notify("Dictation failed", "Speech recognition took too long, so it was stopped. Please try again.")
+    a.abandon(mut r, .Error)
 }
 
 /// Another key was pressed while talking. Text already typed stays: that key may have moved the
@@ -150,12 +181,17 @@ pub fn App.on_update(mut a: App, event: tinydictate.core.Event)
     needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
 {
     match event.update {
-        .Ready { load_ms, .. } => {
+        .Ready { load_ms, para_error, .. } => {
             a.count_languages()
             a.phase = Phase.Idle
             a.log(.ModelReady { languages: a.languages.len(), load_ms })
+            if para_error != "" { a.log(.EngineError { reason: "no paragraphs: $para_error" }) }
         }
         .Refused { pack, why } => a.pack_refused(pack, why),
+        .NoDetector(why) => {
+            a.log(.EngineError { reason: "no language detection: $why" })
+            tinydictate.platform.Shell.notify("Languages are not told apart", "BloodFlow stays with the language used last. Installing BloodFlow again may help.")
+        }
         // Remembered: the next dictation begins with it.
         .Speaks(lang) => {
             a.settings.language = lang.clone()
@@ -170,7 +206,11 @@ pub fn App.on_update(mut a: App, event: tinydictate.core.Event)
             tinydictate.platform.Shell.notify("Speech model not loaded", reason)
         }
         .Text(text) => { let _ = a.show(text) }
-        .Final { text, decode_ms } => { if !a.hold(event.generation, text, decode_ms) { a.complete(event.generation, text, text, decode_ms) } }
+        .Final { text, decode_ms } => {
+            // A model that cleans it up has its own limit.
+            a.current.until_ns = 0
+            if !a.hold(event.generation, text, decode_ms) { a.complete(event.generation, text, text, decode_ms) }
+        }
         .Heard(lines) => a.heard_in_meeting(lines),
         .Taken { voice, ms } => a.meeting_taken(voice, ms),
         .MeetingOver => a.meeting_over(""),
@@ -188,6 +228,8 @@ pub fn App.on_update(mut a: App, event: tinydictate.core.Event)
 pub fn App.complete(mut a: App, generation: u64, heard: str, clean: str, decode_ms: u64)
     needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
 {
+    let spot = a.spot(!clean.is_empty())
+    if spot == .Silent && a.wait_for_program(heard, clean, decode_ms) { return }
     let audio_ms = a.current.samples / SAMPLES_PER_MS
     a.log(.DictationFinished { generation, audio_ms, characters: heard.len(), decode_ms })
     // Started from the menu and nothing typed yet: the program in front now is where it goes.
@@ -195,7 +237,7 @@ pub fn App.complete(mut a: App, generation: u64, heard: str, clean: str, decode_
     let kind = a.current.place.kind
     let text = a.rules.apply_in(clean, if a.current.place.lines { kind } else { .Prompt }, a.rules_language())
     a.current.as_is = a.rules.style_for(kind) == tinydictate.flow.WritingStyle.VeryCasual
-    let shown = a.show(text)
+    let shown = a.show_at(spot, text)
     if !text.is_empty() {
         a.last_transcript = text.clone()
         a.finished.push(tinydictate.flow.Finished {
@@ -209,29 +251,70 @@ pub fn App.complete(mut a: App, generation: u64, heard: str, clean: str, decode_
             }
         } else {
             a.joins.clear()
-            tinydictate.platform.Shell.notify("Dictation kept", "The cursor moved, so typing stopped. Choose Copy Last Transcript in the BloodFlow menu.")
+            let why = if spot == .Silent { "The program did not answer, so nothing more was typed." } else { "The cursor moved, so typing stopped." }
+            tinydictate.platform.Shell.notify("Dictation kept", "$why Choose Copy Last Transcript in the BloodFlow menu.")
         }
     }
     a.settle()
+}
+
+/// Keeps the final text for the next turns. False when it has waited long enough.
+priv fn App.wait_for_program(mut a: App, heard: str, clean: str, decode_ms: u64) -> bool {
+    // Nothing to type, and nothing to erase.
+    if clean.is_empty() && a.current.screen.typed().is_empty() { return false }
+    let now = std.perf.now_ns()
+    let until_ns = if a.current.ready is .Some(r) { r.until_ns } else { now + SILENT_NS }
+    if now >= until_ns { return false }
+    a.current.ready = .Some(Ready { heard: heard.clone(), clean: clean.clone(), decode_ms, until_ns })
+    true
+}
+
+/// Once a turn: types the final text when its program answers again. `last`: now or never.
+pub fn App.mind_ready(mut a: App, last: bool)
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
+{
+    let .Some(r) = a.current.ready.clone() else { return }
+    if last { a.current.ready = .Some(Ready { until_ns: 0, ..r.clone() }) }
+    a.complete(a.current.generation, r.heard, r.clean, r.decode_ms)
+}
+
+/// Looks where the text would go. The first place with words becomes the dictation's own.
+priv fn App.spot(mut a: App, words: bool) -> Spot
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Typer, tinydictate.platform.Clip }
+{
+    if !a.busy() || a.current.detached { return .Away }
+    let here = tinydictate.platform.Typer.focus()
+    let moved = if a.current.target is .Some(t) { here.is_elsewhere(t) } else { false }
+    // A silent program is not asked again at once: that would only hold us up.
+    let field: tinydictate.platform.Field = if here.unsure { .Silent } else { tinydictate.platform.Typer.field() }
+    if moved || field == .Secure || a.current.revision != a.revision {
+        a.detach()
+        a.log(.DictationStopped { generation: a.current.generation, reason: if field == .Secure { .SecureField } else { .FocusChanged } })
+        return .Away
+    }
+    if field == .Silent { return .Silent }
+    // Started from the menu, or while the program was silent.
+    let new = if a.current.target is .Some(t) { t.unsure } else { words }
+    if new {
+        a.current.target = .Some(here)
+        a.look_around()
+    }
+    .Here
 }
 
 /// Revises the text at the caret into `text`. False when it must not or could not be typed.
 pub fn App.show(mut a: App, text: str) -> bool
     needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
 {
-    if !a.busy() || a.current.detached { return false }
-    let here = tinydictate.platform.Typer.focus()
-    if a.current.target is .None && !text.is_empty() {
-        a.current.target = .Some(here)
-        a.look_around()
-    }
-    let moved = if a.current.target is .Some(t) { t != here } else { false }
-    let secure = tinydictate.platform.Typer.is_secure()
-    if moved || secure || a.current.revision != a.revision {
-        a.detach()
-        a.log(.DictationStopped { generation: a.current.generation, reason: if secure { .SecureField } else { .FocusChanged } })
-        return false
-    }
+    let spot = a.spot(!text.is_empty())
+    a.show_at(spot, text)
+}
+
+priv fn App.show_at(mut a: App, spot: Spot, text: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
+{
+    // While it is silent the words wait: the next revision brings them along.
+    if spot != .Here { return false }
     let placed = a.placed(text)
     try { a.current.screen = a.put_text(a.current.screen.clone(), placed, a.current.place.lines)? } catch {
         e => {

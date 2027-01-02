@@ -29,11 +29,13 @@ priv linear struct Worker {
 linear struct Bench {
     rack: Rack
     detector: Option<tinydictate.asr.Detector>
+    /// It could not be loaded. Its files come with the app, so trying again would not help.
+    no_detector: bool
 }
 
 priv fn run_worker(move w: Worker) needs { tinydictate.asr.Engine, std.sys.Fs } {
     let started = std.perf.now_ns()
-    let b = Bench { rack: Rack.new(), detector: .None }
+    let b = Bench { rack: Rack.new(), detector: .None, no_detector: false }
     match (try b.start(w)) {
         .Ok(_) => {
             let model = b.rack.in_use()
@@ -45,7 +47,7 @@ priv fn run_worker(move w: Worker) needs { tinydictate.asr.Engine, std.sys.Fs } 
             refuse(w, e.what)
         }
     }
-    let Bench { rack, detector } = move b
+    let Bench { rack, detector, .. } = move b
     rack.close()
     if move detector is .Some(d) { d.close() }
     release_worker(move w)
@@ -57,14 +59,27 @@ fn Bench.start(mut b: Bench, w: Worker) needs { tinydictate.asr.Engine, std.sys.
     if b.rack.loaded.len() == 0 { b.rack.fetch(w.config, "")? }
 }
 
-/// Loads the language detector if it is wanted and there. Without it the language stays as it is.
+/// Loads the language detector if there is one. Without it the language stays as it is.
 fn Bench.want_detector(mut b: Bench, w: Worker) needs { tinydictate.asr.Engine, std.sys.Fs } {
-    if b.detector is .Some(_) || w.config.lid_path == "" { return }
-    let model = std.sys.Fs.read(w.config.lid_path) catch { _ => return }
-    let vad = std.sys.Fs.read(w.config.vad_path) catch { _ => return }
-    if move (try tinydictate.asr.Detector.load(model, vad, w.config.threads)) is .Ok(d) {
-        if move std.mem.replace(mut b.detector, .Some(move d)) is .Some(old) { old.close() }
+    if b.detector is .Some(_) || b.no_detector || w.config.lid_path == "" { return }
+    match move (try load_detector(w.config)) {
+        .Ok(d) => { if move std.mem.replace(mut b.detector, .Some(move d)) is .Some(old) { old.close() } }
+        .Err(e) => {
+            b.no_detector = true
+            report(w, 0, .NoDetector(e.what.clone()))
+        }
     }
+}
+
+priv fn load_detector(config: tinydictate.asr.ModelConfig) -> tinydictate.asr.Detector needs { tinydictate.asr.Engine, std.sys.Fs } fails { tinydictate.asr.AsrError } {
+    let model = read_model(config.lid_path)?
+    let vad = read_model(config.vad_path)?
+    tinydictate.asr.Detector.load(model, vad, config.threads)?
+}
+
+/// The path stays out of the reason: it can hold the user's name.
+priv fn read_model(path: str) -> Vec<u8> needs { std.sys.Fs } fails { tinydictate.asr.AsrError } {
+    std.sys.Fs.read(path) catch { e => fail tinydictate.asr.AsrError { what: "${std.path.file_name(path) ?? ""}: ${std.sys.IoKind.message(e.kind)}" } }
 }
 
 /// Between dictations: load what the next one will need.

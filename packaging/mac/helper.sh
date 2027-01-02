@@ -31,7 +31,8 @@ fi
 
 if command -v ninja >/dev/null; then set -- -G Ninja; else set --; fi
 # llama.cpp's error messages name its source files; without this, with the folders of whoever built it.
-flags="-ffile-prefix-map=$work/="
+# The inner quotes are for the compiler's command line: the path may hold a space.
+flags="\"-ffile-prefix-map=$work/=\""
 cmake -S "$root/helper" -B "$work/cmake" "$@" -DLLAMA_SOURCE="$source" -DCMAKE_BUILD_TYPE=Release \
     "-DCMAKE_C_FLAGS=$flags" "-DCMAKE_CXX_FLAGS=$flags" "-DCMAKE_OBJC_FLAGS=$flags" "-DCMAKE_ASM_FLAGS=$flags" \
     -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 >"$work/configure.log" || { cat "$work/configure.log" >&2; exit 1; }

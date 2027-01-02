@@ -5,7 +5,8 @@ pub layer WinTyper: tinydictate.platform.Typer needs { Kernel, HookSys, FocusSys
     let secure: std.cell.Cell<SecureRun> = secure_start()
     defer secure_stop(secure)
     fn focus() -> tinydictate.platform.FocusId { current_focus() }
-    fn is_secure() -> bool { focus_is_secure(secure) }
+    fn field() -> tinydictate.platform.Field { focused_field(secure) }
+    fn is_secure() -> bool { focused_field(secure) != .Plain }
     fn window_title() -> str { foreground_title() }
     /// The title says enough, and reading the address would mean switching on each browser's slow accessibility tree.
     fn web_page() -> str { "" }

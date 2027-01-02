@@ -53,6 +53,13 @@ enum {
     TD_ACCESS_RESTART = 2,
 };
 
+// What the focused field is. Keep in step with src/mac/typer.blood.
+enum {
+    TD_FIELD_PLAIN = 0,
+    TD_FIELD_SECURE = 1,
+    TD_FIELD_SILENT = 2,
+};
+
 // Set in the flags of an event that another program posted, such as remote control. macOS uses no bit this high.
 // Same value as POSTED in src/mac/hold_key.blood.
 #define TD_POSTED (1ULL << 63)
@@ -102,8 +109,10 @@ bool td_mac_sound_is_refused(void);
 void td_mac_sound_close(void);
 
 // focus.m
-void td_mac_focus(uint64_t *window, uint64_t *control, uint64_t *process);
-bool td_mac_is_secure(void);
+// `unsure` when the front app was too busy to answer in time; what it did not say is 0.
+void td_mac_focus(uint64_t *window, uint64_t *control, uint64_t *process, bool *unsure);
+// One of TD_FIELD_*.
+uint32_t td_mac_field(void);
 uint64_t td_mac_window_title(uint8_t *out, size_t cap);
 // Host and first part of the path of the web page in front, such as "mail.google.com/mail"; 0 when it is not known.
 uint64_t td_mac_web_page(uint8_t *out, size_t cap);

@@ -25,6 +25,8 @@ pub enum Update {
     Unavailable(str)
     /// A downloaded pack that the engine can't open.
     Refused { pack: str, why: str }
+    /// The language detector can't be loaded, so the language stays as it is. Said once.
+    NoDetector(str)
     /// Another language than before is spoken. What was shown is replaced by the texts that follow.
     Speaks(str)
     /// The dictation holds stretches in several languages, these so far.
@@ -44,7 +46,7 @@ pub enum Update {
 }
 
 pub struct Event {
-    /// What `Recognizer.start` returned; 0 for `Ready`, `Unavailable` and `Refused`.
+    /// What `Recognizer.start` returned; 0 for `Ready`, `Unavailable`, `Refused` and `NoDetector`.
     generation: u64
     update: Update
 }

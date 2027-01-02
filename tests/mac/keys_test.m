@@ -6,7 +6,7 @@
 #import "../../src/mac/native/td_mac.h"
 
 static bool g_trusted = false, g_split = false;
-static int g_prompts = 0, g_requests = 0, g_panes = 0, g_checks = 0, g_opens = 0;
+static int g_prompts = 0, g_requests = 0, g_panes = 0, g_checks = 0, g_opens = 0, g_taps = 0;
 static int g_fresh_exit = 1;
 static double g_clock = 1000;
 static bool g_locked = false;
@@ -18,6 +18,7 @@ static bool fake_preflight(void) { return g_trusted; }
 static bool fake_request(void) { g_requests++; return g_trusted; }
 static CFMachPortRef no_tap(CGEventTapLocation a, CGEventTapPlacement b, CGEventTapOptions c, CGEventMask d, CGEventTapCallBack e, void *f) {
     (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
+    g_taps++;
     return CFMachPortCreate(NULL, NULL, NULL, NULL); // A port nothing ever arrives at.
 }
 static void no_enable(CFMachPortRef tap, bool on) { (void)tap; (void)on; }
@@ -117,6 +118,20 @@ static void events(void) {
           @"a modifier posted without any flag arrives, but does not say that it is down");
 }
 
+// It does not listen to SIGTERM, like a process that hangs. Needs the real NSTask, so it runs before the fakes are in.
+static void watchdog(void) {
+    NSTask *task = [[NSTask alloc] init];
+    NSPipe *pipe = [NSPipe pipe];
+    task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+    task.arguments = @[ @"-c", @"trap '' TERM; echo ready; exec /bin/sleep 20" ];
+    task.standardOutput = pipe;
+    end_now(task);
+    check([task launchAndReturnError:nil] && pipe.fileHandleForReading.availableData.length > 0, @"a process that ignores SIGTERM runs");
+    end_now(task);
+    [task waitUntilExit];
+    check(task.terminationReason == NSTaskTerminationReasonUncaughtSignal && task.terminationStatus == SIGKILL, @"the watchdog ends it all the same");
+}
+
 static void permission(void) {
     NSString *kind = g_split ? @"27.3: " : @"before 27.3: ";
     for (int start = 0; start < 3; start++) {
@@ -149,6 +164,18 @@ static void permission(void) {
     g_trusted = true;
     run_for(2.3);
     check(td_mac_hotkey_access() == TD_ACCESS_FINE && g_running && !g_locked, [kind stringByAppendingString:@"the listener starts within about two seconds"]);
+    int before = g_taps;
+    for (int i = 0; i < 100; i++) { g_clock += 0.1; atomic_store(&g_dead, true); drain(); }
+    check(g_taps - before >= 5 && g_taps - before <= 6, [kind stringByAppendingFormat:@"a listener that dies at once is started %d times in ten seconds", g_taps - before]);
+    g_clock += 2;
+    atomic_store(&g_dead, true);
+    drain();
+    td_mac_hotkey_start(59, false);
+    before = g_taps;
+    atomic_store(&g_dead, true);
+    drain();
+    check(g_taps - before == 1, [kind stringByAppendingString:@"after stop and start the first death is not made to wait for the last one"]);
+    g_clock += 2;
     g_trusted = false;
     on_event(NULL, kCGEventTapDisabledByUserInput, NULL, NULL);
     atomic_store(&g_dead, true);
@@ -160,6 +187,7 @@ static void permission(void) {
 int main(int argc, const char **argv) {
     @autoreleasepool {
         g_split = argc > 1 && strcmp(argv[1], "split") == 0;
+        if (!g_split) watchdog();
         swap(object_getClass(NSProcessInfo.processInfo), @selector(isOperatingSystemAtLeastVersion:), @selector(fakeAtLeast:));
         swap(object_getClass(NSProcessInfo.processInfo), @selector(systemUptime), @selector(fakeUptime));
         swap(object_getClass(NSWorkspace.sharedWorkspace), @selector(openURL:), @selector(fakeOpen:));

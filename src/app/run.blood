@@ -14,7 +14,11 @@ pub fn run(resources: str, program: str) -> u8
     needs { ui.WindowHost, std.sys.Random, tinydictate.asr.Engine, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Dialogs, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Clip, tinydictate.platform.Chords, tinydictate.platform.Helper, tinydictate.platform.Downloads, tinydictate.platform.Updater }
 {
     if !tinydictate.platform.Shell.claim_single_instance() { return 0 }
-    let dir = tinydictate.core.data_dir() ?? return 2
+    let .Some(dir) = tinydictate.core.data_dir() else {
+        // No folder, so no log either: the message is all there is.
+        if (try tinydictate.platform.Shell.start()).is_ok() { explain("BloodFlow can't start", "The system does not say where your data folder is.") }
+        return 2
+    }
     try {
         tinydictate.platform.Shell.start()?
         if !tinydictate.core.adopt_old_data() {
@@ -29,12 +33,13 @@ pub fn run(resources: str, program: str) -> u8
             log(dir, .SystemError { area: .Shell, code })
             1
         }
-        std.sys.IoError { .. } => {
-            log(dir, .SystemError { area: .Worker, code: 0 })
+        std.sys.IoError { kind, .. } => {
+            log(dir, .Trouble { area: .Worker, reason: std.sys.IoKind.message(kind) })
+            explain("BloodFlow can't start", "Its data folder or the speech recogniser could not be opened. The log folder has details.")
             1
         }
-        _ => {
-            log(dir, .SystemError { area: .Database, code: 0 })
+        e => {
+            log(dir, .Trouble { area: .Database, reason: sql_reason(e) })
             explain("BloodFlow can't start", "Its database could not be opened. The log folder has details.")
             1
         }
@@ -89,6 +94,7 @@ priv fn serve(resources: str, program: str, dir: str)
         }
     }
     a.deliver()
+    a.mind_ready(true)
     a.finish_paste()
     a.sleep_helper()
     if a.busy() { a.log(.DictationStopped { generation: r.generation(), reason: .Shutdown }) }

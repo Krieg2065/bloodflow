@@ -52,6 +52,6 @@ test "styles and replacements leave the spelling alone" {
 }
 
 test "a phrase is found as the rules find it" {
-    assert has_phrase("Send it to My Email address.", "my email address") && !has_phrase("my emails", "my email")
-    assert has_phrase("thanks, my sign-off.", "my sign off") && has_phrase("my sign off", "my sign-off") && !has_phrase("my sign-offs", "my sign off")
+    assert tinydictate.clean.has_phrase("Send it to My Email address.", "my email address") && !tinydictate.clean.has_phrase("my emails", "my email")
+    assert tinydictate.clean.has_phrase("thanks, my sign-off.", "my sign off") && tinydictate.clean.has_phrase("my sign off", "my sign-off") && !tinydictate.clean.has_phrase("my sign-offs", "my sign off")
 }

@@ -1,9 +1,27 @@
 /// Finds the user's phrases in recognised text: whole words, any case, the longest first, one pass.
 namespace tinydictate.flow
 
-/// Slots are characters of a private-use plane, which no recogniser writes.
-const SLOT: u32 = 0xF0000
-const LAST_SLOT: u32 = 0xFFFFD
+/// The text rules ask about characters all the time; the answers are `tinydictate.clean`'s.
+priv const SLOT: u32 = tinydictate.clean.SLOT
+
+priv fn is_slot(c: u32) -> bool { tinydictate.clean.is_slot(c) }
+
+priv fn lower_of(c: u32) -> u32 { tinydictate.clean.lower_of(c) }
+
+priv fn is_blank(c: u32) -> bool { tinydictate.clean.is_blank(c) }
+
+priv fn is_mark(c: u32) -> bool { tinydictate.clean.is_mark(c) }
+
+priv fn is_wordy(c: u32) -> bool { tinydictate.clean.is_wordy(c) }
+
+priv fn is_apostrophe(c: u32) -> bool { tinydictate.clean.is_apostrophe(c) }
+
+priv fn is_joiner(c: u32) -> bool { tinydictate.clean.is_joiner(c) }
+
+priv fn width_of(c: u32) -> u64 { tinydictate.clean.width_of(c) }
+
+/// The same for every spelling of a phrase that matches the same words.
+pub fn phrase_key(phrase: str) -> str { tinydictate.clean.phrase_key(phrase) }
 
 priv struct Slot {
     text: str
@@ -14,89 +32,15 @@ priv struct Slot {
 /// Text on its way through the rules.
 priv struct Draft { text: str, slots: Vec<Slot>, lang: str }
 
-priv fn is_slot(c: u32) -> bool { c >= SLOT && c <= LAST_SLOT }
-
 priv fn has_slot(text: str) -> bool {
     for c in text.chars() { if is_slot(c) { return true } }
     false
 }
 
-priv fn lower_of(c: u32) -> u32 { std.text.lower_char(std.text.Char(c)) }
-
-priv fn is_blank(c: u32) -> bool { std.text.is_whitespace(std.text.Char(c)) }
-
-priv fn is_mark(c: u32) -> bool { c >= 0x300 && std.text.combining_class(std.text.Char(c)) != 0 }
-
-/// Part of a word: a letter, a digit, an accent, or finished text.
-priv fn is_wordy(c: u32) -> bool { std.text.is_alphanumeric(std.text.Char(c)) || is_mark(c) || is_slot(c) }
-
-priv fn is_apostrophe(c: u32) -> bool { c == '\'' || c == 0x2019 || c == 0x2BC || c == 0x2018 }
-
-/// Holds a word together when letters are on both sides: don't, кто-то, a.com, me@a.
-priv fn is_joiner(c: u32) -> bool { is_apostrophe(c) || c == '-' || c == 0x2011 || c == '.' || c == '@' || c == '_' }
-
-/// Length in UTF-8.
-priv fn width_of(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
-
-/// Text for comparing: lowercase, accents composed, one kind of apostrophe, one space for many.
-priv struct Folded {
-    chars: Vec<u32>
-    /// Where each character starts in the original, and at the end the original's length.
-    at: Vec<u64>
-}
-
-priv fn fold(text: str) -> Folded {
-    let f = Folded { chars: [], at: [] }
-    let at: u64 = 0
-    while at < text.len() {
-        let c = std.text.scalar_at(text, at)
-        let n = f.chars.len()
-        if is_blank(c) {
-            if n == 0 || f.chars[n - 1] != ' ' { f.chars.push(' '); f.at.push(at) }
-        } else if n > 0 && is_mark(c) && std.text.compose(std.text.Char(f.chars[n - 1]), std.text.Char(c)) is .Some(whole) {
-            f.chars[n - 1] = scalar(whole)
-        } else {
-            f.chars.push(if is_apostrophe(c) { '\'' } else { lower_of(c) })
-            f.at.push(at)
-        }
-        at += width_of(c)
-    }
-    f.at.push(text.len())
-    f
-}
-
-/// The same for every spelling of a phrase that matches the same words.
-pub fn phrase_key(phrase: str) -> str {
-    let b = std.text.Builder.new()
-    for c in fold(phrase.trim()).chars { b.push_char(std.text.Char(c)) }
-    b.finish()
-}
-
-/// Whether a word could begin or end at `at`, between `at - 1` and `at`.
-priv fn is_edge_of_word(t: [u32], at: u64) -> bool {
-    if at == 0 || at >= t.len() { return true }
-    let before = t[at - 1]
-    let after = t[at]
-    if is_wordy(before) && is_wordy(after) { return false }
-    if is_wordy(before) && is_joiner(after) { return !(at + 1 < t.len() && is_wordy(t[at + 1])) }
-    if is_joiner(before) && is_wordy(after) { return !(at >= 2 && is_wordy(t[at - 2])) }
-    true
-}
-
-/// The recogniser writes "sign off" and "sign-off" as it likes.
-priv fn is_space_or_hyphen(c: u32) -> bool { c == ' ' || c == '-' || c == 0x2011 }
-
-priv fn stands_at(t: [u32], at: u64, phrase: [u32]) -> bool {
-    let n = phrase.len()
-    if n == 0 || at + n > t.len() { return false }
-    for i in 0..n { if t[at + i] != phrase[i] && !(is_space_or_hyphen(t[at + i]) && is_space_or_hyphen(phrase[i])) { return false } }
-    is_edge_of_word(t, at) && is_edge_of_word(t, at + n)
-}
-
 priv struct Phrase { chars: Vec<u32>, to: str, verbatim: bool }
 
 priv fn add_phrases(mut into: Vec<Phrase>, pairs: [Pair], verbatim: bool) {
-    for p in pairs { into.push(Phrase { chars: fold(p.from.trim()).chars, to: p.to.clone(), verbatim }) }
+    for p in pairs { into.push(Phrase { chars: tinydictate.clean.fold(p.from.trim()).chars, to: p.to.clone(), verbatim }) }
 }
 
 /// Puts a slot in place of every phrase. A snippet wins over a replacement of the same length.
@@ -107,21 +51,21 @@ priv fn substitute(text: str, replacements: [Pair], snippets: [Pair], terms: [Te
     add_phrases(mut phrases, snippets, true)
     add_phrases(mut phrases, replacements, false)
     let d = Draft { text: "", slots: [], lang: lang.clone() }
-    let t = fold(text)
+    let t = tinydictate.clean.fold(text)
     let copied: u64 = 0
     let i: u64 = 0
     while i < t.chars.len() {
         let best: Option<u64> = .None
         let longest: u64 = 0
         for p in 0..phrases.len() {
-            if phrases[p].chars.len() > longest && stands_at(t.chars, i, phrases[p].chars) {
+            if phrases[p].chars.len() > longest && tinydictate.clean.stands_at(t.chars, i, phrases[p].chars) {
                 best = .Some(p)
                 longest = phrases[p].chars.len()
             }
         }
-        if d.slots.len() >= (LAST_SLOT - SLOT).to_u64() { break }
+        if d.slots.len() >= (tinydictate.clean.LAST_SLOT - SLOT).to_u64() { break }
         let .Some(p) = best else {
-            let (name, n) = name_at(text, t, i, names, starts_sentence_at(text, t.at[i], lang), lang)
+            let (name, n) = name_at(text, t, i, names, lang)
             if n == 0 { i += 1; continue }
             d.text.push(text[copied..t.at[i]])
             std.text.push_scalar(mut d.text, SLOT + d.slots.len().to_u32())
@@ -144,15 +88,18 @@ priv fn substitute(text: str, replacements: [Pair], snippets: [Pair], terms: [Te
 }
 
 /// Which of `names` stands at `at`, and how long it is there: the longest one spelled so, else one that sounds so.
-priv fn name_at(text: str, t: Folded, at: u64, names: [Spelling], first: bool, lang: str) -> (u64, u64) {
+priv fn name_at(text: str, t: tinydictate.clean.Folded, at: u64, names: [Spelling], lang: str) -> (u64, u64) {
     let which: u64 = 0
     let longest: u64 = 0
+    if names.len() == 0 || !tinydictate.clean.is_edge_of_word(t.chars, at) { return (which, longest) }
     for k in 0..names.len() {
         let n = spelled_at(t.chars, at, names[k])
         if n > longest && !is_ordinary(text, t, at, n, names[k]) { which = k; longest = n }
     }
+    // A name has a capital; asking that first spares a look back at every other word.
+    if longest == 0 && lower_of(std.text.scalar_at(text, t.at[at])) == std.text.scalar_at(text, t.at[at]) { return (which, longest) }
     // At a sentence start the capital says nothing, and German gives one to every noun.
-    if longest > 0 || first || !is_at_home(lang) { return (which, longest) }
+    if longest > 0 || !is_at_home(lang) || starts_sentence_at(text, t.at[at], lang) { return (which, longest) }
     for k in 0..names.len() {
         let n = sounds_at(text, t, at, names[k])
         if n > longest { which = k; longest = n }
@@ -161,14 +108,6 @@ priv fn name_at(text: str, t: Folded, at: u64, names: [Spelling], first: bool, l
 }
 
 priv fn starts_sentence_at(text: str, at: u64, lang: str) -> bool { starts_sentence(text[..at], [], lang) }
-
-/// Whether `phrase` is said in `text`, as the rules would find it.
-pub fn has_phrase(text: str, phrase: str) -> bool {
-    let t = fold(text).chars
-    let p = fold(phrase.trim()).chars
-    for i in 0..t.len() { if stands_at(t, i, p) { return true } }
-    false
-}
 
 /// Puts the finished text back. One that brings its own full stop takes no second one.
 priv fn filled(d: Draft) -> str {
@@ -187,5 +126,3 @@ priv fn filled(d: Draft) -> str {
     }
     out
 }
-
-priv fn scalar(c: std.text.Char) -> u32 { c }

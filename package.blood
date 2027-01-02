@@ -1,8 +1,9 @@
 Package {
     name: "tinydictate"
     entry: "tinydictate.main"
-    version: "0.6.4"
+    version: "0.6.5"
     src: "src"
+    caps: [.Fs, .Env, .Clock, .Random, .Stdio, .Scheduler, .Db]
     windows: Windows {
         icon: "assets/BloodFlow.ico"
         product: "BloodFlow"

@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
+#import <time.h>
 #import <unistd.h>
 #import "td_mac.h"
 
@@ -33,17 +34,29 @@ static uint64_t identify(AXUIElementRef element) {
     return g_seen_id[slot];
 }
 
-static AXError copy_value(AXUIElementRef element, CFStringRef name, CFTypeRef *value) {
-    AXError status = AXUIElementCopyAttributeValue(element, name, value);
-    // One retry: a busy app that misses the short timeout once is not a change of focus.
-    if (status == kAXErrorCannotComplete) status = AXUIElementCopyAttributeValue(element, name, value);
+// Sets `silent`, which may be NULL, when the app was too busy to answer in time. An app that Accessibility cannot
+// reach at all gives the same error, but at once; that one is not busy.
+static AXError copy_answer(AXUIElementRef element, CFStringRef name, CFTypeRef *value, bool *silent) {
+    AXError status = kAXErrorCannotComplete;
+    uint64_t took = 0;
+    // One retry, because many delays are over by then.
+    for (int i = 0; i < 2 && status == kAXErrorCannotComplete; i++) {
+        uint64_t begin = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        status = AXUIElementCopyAttributeValue(element, name, value);
+        took = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - begin;
+    }
+    if (silent != NULL && status == kAXErrorCannotComplete && took >= kTimeoutSeconds * NSEC_PER_SEC / 2) *silent = true;
     return status;
 }
 
-// Returns an owned element, or NULL.
-static AXUIElementRef copy_element(AXUIElementRef app, CFStringRef name) {
+static AXError copy_value(AXUIElementRef element, CFStringRef name, CFTypeRef *value) {
+    return copy_answer(element, name, value, NULL);
+}
+
+// Returns an owned element, or NULL. `silent` as above.
+static AXUIElementRef ask_element(AXUIElementRef app, CFStringRef name, bool *silent) {
     CFTypeRef value = NULL;
-    if (copy_value(app, name, &value) != kAXErrorSuccess || value == NULL) return NULL;
+    if (copy_answer(app, name, &value, silent) != kAXErrorSuccess || value == NULL) return NULL;
     if (CFGetTypeID(value) != AXUIElementGetTypeID()) {
         CFRelease(value);
         return NULL;
@@ -52,6 +65,8 @@ static AXUIElementRef copy_element(AXUIElementRef app, CFStringRef name) {
     AXUIElementSetMessagingTimeout(element, kTimeoutSeconds);
     return element;
 }
+
+static AXUIElementRef copy_element(AXUIElementRef app, CFStringRef name) { return ask_element(app, name, NULL); }
 
 static pid_t front_pid(void) {
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
@@ -82,42 +97,45 @@ static uint64_t front_window_number(pid_t pid) {
     return 0;
 }
 
-void td_mac_focus(uint64_t *window, uint64_t *control, uint64_t *process) {
+void td_mac_focus(uint64_t *window, uint64_t *control, uint64_t *process, bool *unsure) {
     @autoreleasepool {
         *window = 0;
         *control = 0;
+        *unsure = false;
         pid_t pid = front_pid();
         *process = pid > 0 ? (uint64_t)pid : 0;
         if (pid <= 0) return;
         AXUIElementRef app = copy_app(pid);
         if (app != NULL) {
-            AXUIElementRef w = copy_element(app, kAXFocusedWindowAttribute);
-            AXUIElementRef c = copy_element(app, kAXFocusedUIElementAttribute);
+            AXUIElementRef w = ask_element(app, kAXFocusedWindowAttribute, unsure);
+            // Once it is silent, asking on would only hold us up.
+            AXUIElementRef c = *unsure ? NULL : ask_element(app, kAXFocusedUIElementAttribute, unsure);
             *window = identify(w);
             *control = identify(c);
             if (w != NULL) CFRelease(w);
             if (c != NULL) CFRelease(c);
             CFRelease(app);
         }
-        if (*window == 0) *window = front_window_number(pid);
+        // Not for a silent app: its window would seem to be another one.
+        if (*window == 0 && !*unsure) *window = front_window_number(pid);
     }
 }
 
 // Unknown counts as secure, except for the plain answers "no such attribute" and "no focused field".
-bool td_mac_is_secure(void) {
+uint32_t td_mac_field(void) {
     @autoreleasepool {
-        if (IsSecureEventInputEnabled()) return true;
+        if (IsSecureEventInputEnabled()) return TD_FIELD_SECURE;
         pid_t pid = front_pid();
-        if (pid <= 0) return true;
+        if (pid <= 0) return TD_FIELD_SECURE;
         // Our own window: its notes are there to be dictated into, and its password fields turn secure event input on.
-        if (pid == getpid()) return false;
+        if (pid == getpid()) return TD_FIELD_PLAIN;
         AXUIElementRef app = copy_app(pid);
-        if (app == NULL) return false; // No Accessibility access: secure event input is all there is.
-        bool secure = false;
-        AXUIElementRef field = copy_element(app, kAXFocusedUIElementAttribute);
+        if (app == NULL) return TD_FIELD_PLAIN; // No Accessibility access: secure event input is all there is.
+        bool secure = false, silent = false;
+        AXUIElementRef field = ask_element(app, kAXFocusedUIElementAttribute, &silent);
         if (field != NULL) {
             CFTypeRef subrole = NULL;
-            AXError status = copy_value(field, kAXSubroleAttribute, &subrole);
+            AXError status = copy_answer(field, kAXSubroleAttribute, &subrole, &silent);
             if (status == kAXErrorSuccess) {
                 secure = subrole != NULL && CFEqual(subrole, kAXSecureTextFieldSubrole);
             } else {
@@ -127,7 +145,7 @@ bool td_mac_is_secure(void) {
             CFRelease(field);
         }
         CFRelease(app);
-        return secure;
+        return silent ? TD_FIELD_SILENT : secure ? TD_FIELD_SECURE : TD_FIELD_PLAIN;
     }
 }
 

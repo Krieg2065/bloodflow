@@ -4,15 +4,18 @@ namespace tinydictate.flow
 
 /// 0 to 19 and the tens; none for anything else. "oh" is a zero only between digits.
 priv fn value_of(w: str) -> Option<u64> {
+    if plain_value(w) is .Some(v) { return .Some(v) }
+    // twenty-five
+    let .Some(cut) = (try w.find("-")).ok() else { return .None }
+    if plain_value(w[..cut]) is .Some(x) && plain_value(w[(cut + 1)..]) is .Some(y) { if x >= 20 && y > 0 && y < 10 { return .Some(x + y) } }
+    .None
+}
+
+priv fn plain_value(w: str) -> Option<u64> {
     let small = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"]
     for i in 0..small.len() { if small[i] == w { return .Some(i) } }
     let tens = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
     for i in 0..tens.len() { if tens[i] == w { return .Some((i + 2) * 10) } }
-    // twenty-five
-    if (try w.find("-")).ok() is .Some(cut) {
-        let (a, b) = (value_of(w[..cut].clone()), value_of(w[(cut + 1)..].clone()))
-        if a is .Some(x) && b is .Some(y) { if x >= 20 && x < 100 && y > 0 && y < 10 { return .Some(x + y) } }
-    }
     .None
 }
 
@@ -105,7 +108,7 @@ priv fn is_late_ordinal(w: str) -> bool {
 /// Two numbers in a row that are neither a time nor a year: "twenty thirty people", "one twenty over eighty", "four
 /// twenty Elm Street". How many words they take; people write them in too many ways to choose one.
 priv fn loose_pair(words: [Word], at: u64) -> u64 {
-    let .Some(a) = small_count(words, at) else { return 0 }
+    let .Some(a) = first_count(words, at) else { return 0 }
     if a.value == 0 || !flows(words, at + a.len) { return 0 }
     let .Some(b) = small_count(words, at + a.len) else { return 0 }
     let end = at + a.len + b.len
@@ -161,31 +164,58 @@ priv fn digits_at(words: [Word], at: u64) -> (str, u64) {
     if k - at >= 5 || k - at >= 3 && at > 0 && asks_for_digits(key_at(words, at - 1)) { (out, k - at) } else { ("", 0) }
 }
 
-/// "three thirty" after "at" and the like, or before "p.m.".
+/// The recogniser writes some hours as digits: "4 thirty".
+priv fn hour_in_digits(w: str) -> Option<Count> {
+    for n in 1..13u64 { if w == "$n" { return .Some(Count { len: 1, value: n, big: false }) } }
+    .None
+}
+
+/// Up to 99, where an hour may stand.
+priv fn first_count(words: [Word], at: u64) -> Option<Count> {
+    if hour_in_digits(key_at(words, at)) is .Some(h) { return .Some(h) }
+    small_count(words, at)
+}
+
+/// "three thirty" after "at" and the like, or before "p.m.", or before another time that has one.
 priv fn time_at(words: [Word], at: u64) -> (str, u64) {
-    let .Some(hour) = small_count(words, at) else { return ("", 0) }
-    if hour.len != 1 || hour.value == 0 || hour.value > 12 || !flows(words, at + 1) { return ("", 0) }
+    let (time, n, told) = clock_at(words, at)
+    if n == 0 || told { return (time, n) }
+    let next = at + n
+    // "between three thirty and four fifteen p.m."
+    if flows(words, next) && flows(words, next + 1) && match key_at(words, next) { "and" | "to" | "or" | "until" | "till" => true, _ => false } {
+        let (_, _, later) = clock_at(words, next + 1)
+        if later { return (time, n) }
+    }
+    let asked = if at == 0 { "" } else { key_at(words, at - 1) }
+    let placed = match asked { "at" | "to" | "until" | "till" | "from" | "by" | "around" | "before" | "after" => true, _ => false }
+    // "at three fifty dollars", "from two twenty people"
+    let counted = flows(words, next) && (is_measure(key_at(words, next)) || key_at(words, next) == "people" || key_at(words, next) == "hundred" || key_at(words, next) == "thousand")
+    // "at 4 oh five Elm Street"; `loose_pair` knows the others.
+    let named = flows(words, next) && hour_in_digits(key_at(words, at)) is .Some(_) && is_name(words[next])
+    if placed && !counted && !named { (time, n) } else { ("", 0) }
+}
+
+/// An hour and its minutes, how many words they take, and whether "a.m." or "p.m." follows.
+priv fn clock_at(words: [Word], at: u64) -> (str, u64, bool) {
+    let none = ("", 0u64, false)
+    let .Some(hour) = first_count(words, at) else { return none }
+    if hour.len != 1 || hour.value == 0 || hour.value > 12 || !flows(words, at + 1) { return none }
     let next = at + 1
     let minute = ""
     if key_at(words, next) == "oh" && flows(words, next + 1) {
         let d = digit_word(key_at(words, next + 1))
-        if d == "" { return ("", 0) }
+        if d == "" { return none }
         minute = "0$d"
         next += 2
     } else {
-        let .Some(m) = small_count(words, next) else { return ("", 0) }
-        if m.value < 10 || m.value > 59 { return ("", 0) }
+        let .Some(m) = small_count(words, next) else { return none }
+        if m.value < 10 || m.value > 59 { return none }
         // The day in September is no time, unless someone says so.
-        if hour.value == 9 && m.value == 11 && !(flows(words, next + m.len) && is_half_day(key_at(words, next + m.len))) { return ("", 0) }
+        if hour.value == 9 && m.value == 11 && !(flows(words, next + m.len) && is_half_day(key_at(words, next + m.len))) { return none }
         minute = "${m.value}"
         next += m.len
     }
-    let told = flows(words, next) && is_half_day(key_at(words, next))
-    let asked = if at == 0 { "" } else { key_at(words, at - 1) }
-    let placed = match asked { "at" | "to" | "until" | "till" | "from" | "by" | "around" | "before" | "after" => true, _ => false }
-    // "at three fifty dollars", "from two twenty people"
-    let counted = flows(words, next) && !told && (is_measure(key_at(words, next)) || key_at(words, next) == "people" || key_at(words, next) == "hundred" || key_at(words, next) == "thousand")
-    if told || placed && !counted { ("${hour.value}:$minute", next - at) } else { ("", 0) }
+    ("${hour.value}:$minute", next - at, flows(words, next) && is_half_day(key_at(words, next)))
 }
 
 /// "nineteen ninety five", "twenty twenty six"
@@ -195,6 +225,48 @@ priv fn year_at(words: [Word], at: u64) -> (str, u64) {
     let .Some(rest) = small_count(words, at + 1) else { return ("", 0) }
     if rest.value < 10 || flows(words, at + 1 + rest.len) && (key_at(words, at + 1 + rest.len) == "hundred" || key_at(words, at + 1 + rest.len) == "thousand") { return ("", 0) }
     ("$century${rest.value}", 1 + rest.len)
+}
+
+/// "point five" at `at`, and the number of words.
+priv fn point_at_digits(words: [Word], at: u64) -> (str, u64) {
+    if key_at(words, at) != "point" { return ("", 0) }
+    let part = ""
+    let next = at + 1
+    while flows(words, next) && digit_word(key_at(words, next)) != "" { part.push(digit_word(key_at(words, next))); next += 1 }
+    if part == "" { ("", 0) } else { (".$part", next - at) }
+}
+
+/// The digits said after each "point" from `at` on, as in "three point one point four", and the number of words.
+priv fn points_at_digits(words: [Word], at: u64) -> (str, u64) {
+    let out = ""
+    let k = at
+    while k == at || flows(words, k) {
+        let (part, n) = point_at_digits(words, k)
+        if n == 0 { break }
+        out.push(part)
+        k += n
+    }
+    (out, k - at)
+}
+
+/// "by point five percent". "At this point five percent of them" is something else.
+priv fn is_bare_fraction(words: [Word], at: u64, len: u64) -> bool {
+    if !flows(words, at) || !flows(words, at + len) { return false }
+    match key_at(words, at - 1) { "by" | "only" | "just" | "about" | "than" | "nearly" | "almost" | "around" | "another" | "is" | "was" | "to" | "from" => {}, _ => return false }
+    is_measure(key_at(words, at + len)) && !is_half_day(key_at(words, at + len))
+}
+
+/// The number `text`, said from `at` up to `next`, with the sign of what it counts.
+priv fn with_sign(words: [Word], at: u64, next: u64, text: str) -> (str, u64) {
+    if flows(words, next) {
+        match key_at(words, next) {
+            "percent" => return ("$text%", next + 1 - at)
+            "dollars" => return ("$$$text", next + 1 - at)
+            "euros" => return ("€$text", next + 1 - at)
+            _ => {}
+        }
+    }
+    (text.clone(), next - at)
 }
 
 /// What to write for the number words at `at`, and how many they are.
@@ -207,6 +279,8 @@ priv fn numeral_at(words: [Word], at: u64) -> (str, u64) {
     if n > 0 { return (digits, n) }
     let (year, y) = year_at(words, at)
     if y > 0 { return (year, y) }
+    let (fraction, f) = point_at_digits(words, at)
+    if f > 0 && is_bare_fraction(words, at, f) { return with_sign(words, at, at + f, "0$fraction") }
     let .Some(c) = count_at(words, at) else { return ("", 0) }
     let next = at + c.len
     // "a hundred pages" and "half a million two hundred" stay, "a hundred and fifty dollars" does not.
@@ -220,23 +294,13 @@ priv fn numeral_at(words: [Word], at: u64) -> (str, u64) {
     let dated = (c.value >= 2_000 || hundreds) && c.value < 2_100 && !counts && at > 0 && says_when(key_at(words, at - 1))
     let text = if c.value >= 1_000 && !dated { grouped(c.value.to_i64()) } else { "${c.value}" }
     let known = c.big || is_range(words, next)
-    if flows(words, next) && key_at(words, next) == "point" && flows(words, next + 1) {
-        let part = ""
-        let k = next + 1
-        while k < words.len() && flows(words, k) && digit_word(key_at(words, k)) != "" { part.push(digit_word(key_at(words, k))); k += 1 }
-        if part != "" { text.push(".$part"); next = k; known = true }
+    if flows(words, next) {
+        let (part, p) = points_at_digits(words, next)
+        if p > 0 { text.push(part); next += p; known = true }
     }
     if !known && c.value < 10 && c.len == 1 && !(flows(words, next) && (key_at(words, next) == "percent" || is_half_day(key_at(words, next)))) { return ("", 0) }
     if !known && !(flows(words, next) && is_measure(key_at(words, next))) { return ("", 0) }
-    if flows(words, next) {
-        match key_at(words, next) {
-            "percent" => return ("$text%", next + 1 - at)
-            "dollars" => return ("$$$text", next + 1 - at)
-            "euros" => return ("€$text", next + 1 - at)
-            _ => {}
-        }
-    }
-    (text, next - at)
+    with_sign(words, at, next, text)
 }
 
 /// Before a number around two thousand these make it a year.
@@ -250,9 +314,9 @@ priv fn is_range(words: [Word], next: u64) -> bool {
     match key_at(words, next) { "to" | "or" => {}, _ => return false }
     if key_at(words, next + 1) == "a" { return false }
     let .Some(c) = count_at(words, next + 1) else { return false }
-    // "two or three hours" stays in words.
-    if c.value < 10 { return false }
     let after = next + 1 + c.len
+    // "two or three hours" stays in words; a percentage never does.
+    if c.value < 10 && !(flows(words, after) && key_at(words, after) == "percent") { return false }
     // "ten to three p.m." is ten minutes before three.
     flows(words, after) && is_measure(key_at(words, after)) && !is_half_day(key_at(words, after))
 }

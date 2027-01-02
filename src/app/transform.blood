@@ -2,15 +2,23 @@
 /// the next turn. Whatever goes wrong, the user's text and clipboard stay as they were.
 namespace tinydictate.app
 
-const COPY_WAIT_NS: i64 = 700_000_000
-/// How long a program may take to fetch what was pasted before the clipboard goes back.
-const PASTE_WAIT_NS: i64 = 600_000_000
+const COPY_WAIT_NS: u64 = 700_000_000
 /// The keys of the shortcut itself are still on their way for so long.
-const KEYS_WAIT_NS: i64 = 700_000_000
+const KEYS_WAIT_NS: u64 = 700_000_000
 const MAX_TRANSFORM_BYTES: u64 = 40_000
+/// How long a copy may still arrive after it was given up.
+const OWED_NS: u64 = 12_000_000_000
 
 @derive(Copy, Eq)
-pub enum Step { Copying, Asking, Pasting }
+pub enum Step {
+    /// The program in front has not said yet whether this is a password field. Nothing was pressed.
+    Waiting
+    Copying
+    Asking
+    /// The answer is there, but the program is too busy to say where it would go.
+    Placing
+    Pasting
+}
 
 pub struct Job {
     name: str
@@ -18,16 +26,30 @@ pub struct Job {
     ai: tinydictate.ai.Config
     focus: tinydictate.platform.FocusId
     revision: u64
-    started_ns: i64
-    step: Step = Step.Copying
-    step_ns: i64
+    started_ns: u64
+    step: Step = Step.Waiting
+    step_ns: u64
     /// The clipboard before copying, or after our own text went there.
     stamp: u64 = 0
     request: u64 = 0
     tag: str = ""
     before: str = ""
+    /// The new text, while it is `Placing`.
+    after: str = ""
     /// The dictation to change, instead of a selection.
     screen: Option<tinydictate.core.LiveText> = .None
+}
+
+/// The program was told to copy and has not done it yet, and nobody waits for the text any more. When it does, it puts
+/// the selection in the place of what the user had on the clipboard, so that is kept until then.
+@derive(Copy)
+pub struct Owed {
+    copies: u64 = 1
+    /// The clipboard as long as nothing has arrived.
+    stamp: u64
+    /// Of the app: when the user has done something since, a new clipboard is theirs.
+    revision: u64
+    since_ns: u64
 }
 
 /// A dictation as it stands in the user's program.
@@ -70,6 +92,7 @@ pub fn App.transforms_turn(mut a: App, mut flow: tinydictate.flow.Flow)
     while tinydictate.platform.Chords.poll() is .Some(i) { if i < a.chords.len() { a.start_transform(a.chords[i]) } }
     if std.mem.replace(mut a.typed, .None) is .Some(t) { a.start_auto(t) }
     if std.mem.replace(mut a.job, .None) is .Some(job) { a.job = a.advance(job, mut flow) }
+    a.mind_owed()
     a.try_undo(mut flow)
 }
 
@@ -91,26 +114,51 @@ pub fn App.start_transform(mut a: App, id: i64)
         return
     }
     let .Some(t) = a.tools.find(id) else { return }
-    if tinydictate.platform.Typer.is_secure() { a.refuse("Transforms never work in password fields."); return }
-    if tinydictate.flow.is_windows_terminal(tinydictate.platform.Typer.front_app()) { a.refuse("Transforms do not work in terminals: the keys that copy would stop the program running there."); return }
-    let problem = a.tools.ai.problem()
-    if problem != "" { a.refuse(problem); return }
-    a.return_clip()
-    if !tinydictate.platform.Clip.keep() { a.refuse("The clipboard holds something that could not be put back afterwards. Copy something else first."); return }
-    let now = std.sys.Clock.wall().ns
-    let stamp = tinydictate.platform.Clip.stamp()
+    let now = std.perf.now_ns()
+    a.job = a.copy_selection(Job {
+        name: t.name.clone(), prompt: t.prompt.clone(), ai: a.tools.ai.clone(), focus: tinydictate.platform.Typer.focus(), revision: a.revision,
+        started_ns: now, step_ns: now,
+    })
+}
+
+/// Presses the keys that copy, once the program says that this is no password field. Gives the job back unless it was
+/// refused; it is still `Waiting` when the program has not answered.
+priv fn App.copy_selection(mut a: App, job: Job) -> Option<Job>
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
+{
+    let j = job.clone()
+    let field = tinydictate.platform.Typer.field()
     let focus = tinydictate.platform.Typer.focus()
-    try { tinydictate.platform.Clip.press(.Copy)? } catch { e => { a.trouble(.Typing, "Text not changed", e); return } }
-    a.job = .Some(Job { name: t.name.clone(), prompt: t.prompt.clone(), ai: a.tools.ai.clone(), focus, revision: a.revision, started_ns: now, step_ns: now, stamp })
+    if field == .Secure { a.refuse("Transforms never work in password fields."); return .None }
+    if focus.is_elsewhere(j.focus) || a.revision != j.revision { a.refuse("You typed or moved on before the program in front answered."); return .None }
+    if field == .Silent {
+        if std.perf.now_ns() - j.step_ns < SILENT_NS { return .Some(j) }
+        a.refuse("The program in front is busy and does not answer. Try again in a moment.")
+        return .None
+    }
+    if tinydictate.flow.is_windows_terminal(tinydictate.platform.Typer.front_app()) { a.refuse("Transforms do not work in terminals: the keys that copy would stop the program running there."); return .None }
+    let problem = j.ai.problem()
+    if problem != "" { a.refuse(problem); return .None }
+    a.return_clip()
+    a.mind_owed()
+    if !tinydictate.platform.Clip.keep() { a.refuse("The clipboard holds something that could not be put back afterwards. Copy something else first."); return .None }
+    j.stamp = tinydictate.platform.Clip.stamp()
+    j.focus = focus
+    try { tinydictate.platform.Clip.press(.Copy)? } catch { e => { a.trouble(.Typing, "Text not changed", e); return .None } }
+    // Only now: on Windows `press` first waits until the shortcut is let go, which can take longer than the whole copy.
+    j.started_ns = std.perf.now_ns()
+    j.step_ns = j.started_ns
+    j.step = .Copying
+    .Some(j)
 }
 
 /// Goes over the dictation that was just typed. Silent when it cannot: the dictation itself is fine.
 priv fn App.start_auto(mut a: App, t: Typed)
-    needs { std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Vault, tinydictate.platform.Web }
+    needs { tinydictate.platform.Shell, tinydictate.platform.Vault, tinydictate.platform.Web }
 {
     let .Some(tool) = a.tools.auto_item() else { return }
     if a.job is .Some(_) || a.busy() || a.tools.ai.problem() != "" { return }
-    let now = std.sys.Clock.wall().ns
+    let now = std.perf.now_ns()
     let job = Job {
         name: tool.name.clone(), prompt: tool.prompt.clone(), ai: a.tools.ai.clone(), focus: t.focus, revision: t.revision,
         started_ns: now, step_ns: now, before: t.screen.typed(), screen: .Some(t.screen.clone()),
@@ -120,7 +168,7 @@ priv fn App.start_auto(mut a: App, t: Typed)
 
 /// Sends the text. Returns why it could not, or "".
 priv fn App.ask(a: App, mut job: Job) -> str
-    needs { std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Vault, tinydictate.platform.Web }
+    needs { tinydictate.platform.Shell, tinydictate.platform.Vault, tinydictate.platform.Web }
 {
     if std.text.trim(job.before).is_empty() { return "Select some text first." }
     if job.before.len() > MAX_TRANSFORM_BYTES { return "This is too much text at once. Select a shorter part." }
@@ -130,7 +178,7 @@ priv fn App.ask(a: App, mut job: Job) -> str
         .Ok(id) => {
             job.request = id
             job.step = .Asking
-            job.step_ns = std.sys.Clock.wall().ns
+            job.step_ns = std.perf.now_ns()
             tinydictate.platform.Shell.hud(.Finalizing, 0.0)
             ""
         }
@@ -138,23 +186,65 @@ priv fn App.ask(a: App, mut job: Job) -> str
 }
 
 /// Stops before anything was replaced.
-priv fn App.stop_job(a: App, job: Job) needs { tinydictate.platform.Shell, tinydictate.platform.Clip, tinydictate.platform.Web } {
-    if job.step == .Copying && tinydictate.platform.Clip.stamp() != job.stamp { tinydictate.platform.Clip.put_back() }
+priv fn App.stop_job(mut a: App, job: Job) needs { tinydictate.platform.Shell, tinydictate.platform.Clip, tinydictate.platform.Web } {
+    if job.step == .Copying {
+        if tinydictate.platform.Clip.stamp() != job.stamp { a.give_back() } else { a.owe(job.stamp, std.perf.now_ns()) }
+    }
     if job.request != 0 { tinydictate.platform.Web.cancel(job.request) }
     if !a.busy() { tinydictate.platform.Shell.hud(.Hidden, 0.0) }
+}
+
+/// A copy has arrived and was read or is not wanted: the user's clipboard goes back. It is kept on for an earlier copy
+/// that may still come.
+priv fn App.give_back(mut a: App) needs { tinydictate.platform.Clip } {
+    tinydictate.platform.Clip.put_back()
+    let .Some(o) = a.owed else { return }
+    a.owed = if tinydictate.platform.Clip.keep() { .Some(Owed { stamp: tinydictate.platform.Clip.stamp(), ..o }) } else { .None }
+}
+
+/// Nobody waits for the copy any longer.
+pub fn App.owe(mut a: App, stamp: u64, since_ns: u64) {
+    let before = if a.owed is .Some(o) { o.copies } else { 0 }
+    a.owed = .Some(Owed { copies: before + 1, stamp, revision: a.revision, since_ns })
+}
+
+/// Once a turn: gives the clipboard back when a copy arrives that nobody waits for.
+pub fn App.mind_owed(mut a: App) needs { tinydictate.platform.Clip } {
+    let .Some(o) = a.owed else { return }
+    // That one looks at the clipboard itself.
+    if a.job is .Some(j) && (j.step == .Copying || j.step == .Pasting) { return }
+    let waited = std.perf.now_ns() - o.since_ns
+    if waited < KEYS_WAIT_NS { o.revision = a.revision }
+    a.owed = .Some(o)
+    if tinydictate.platform.Clip.stamp() == o.stamp {
+        if waited >= OWED_NS { a.owed = .None }
+        return
+    }
+    a.owed = if o.copies > 1 { .Some(Owed { copies: o.copies - 1, ..o }) } else { .None }
+    // The user's own newer copy is worth more than the old clipboard.
+    if a.revision == o.revision { a.give_back() } else { a.owed = .None }
+}
+
+/// Whether a copy may be about to arrive, so that the clipboard must be left alone. Forgets one that took too long.
+pub fn App.is_owed(mut a: App) -> bool needs { tinydictate.platform.Clip } {
+    a.mind_owed()
+    if a.owed is .Some(o) && std.perf.now_ns() - o.since_ns < FETCH_NS { return true }
+    a.owed = .None
+    false
 }
 
 /// One turn of a job. Gives it back while there is more to do.
 priv fn App.advance(mut a: App, job: Job, mut flow: tinydictate.flow.Flow) -> Option<Job>
     needs {
-        std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip,
+        std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip,
         tinydictate.platform.Web, tinydictate.platform.Vault,
     }
 {
     let j = job.clone()
-    let now = std.sys.Clock.wall().ns
+    let now = std.perf.now_ns()
     if j.step == .Pasting {
-        if now - j.step_ns < PASTE_WAIT_NS { return .Some(j) }
+        // As long as a dictation waits: given back too early, the old clipboard would replace the selection.
+        if now - j.step_ns < fetch_time(0) { return .Some(j) }
         // Someone else's newer copy is worth more than the old one.
         if tinydictate.platform.Clip.stamp() == j.stamp { tinydictate.platform.Clip.put_back() }
         return .None
@@ -162,19 +252,24 @@ priv fn App.advance(mut a: App, job: Job, mut flow: tinydictate.flow.Flow) -> Op
     // A dictation goes first.
     if a.busy() { a.stop_job(j); return .None }
     if j.screen is .None && now - j.started_ns < KEYS_WAIT_NS { j.revision = a.revision }
+    if j.step == .Waiting { return a.copy_selection(j) }
     if j.step == .Copying {
         if tinydictate.platform.Clip.stamp() == j.stamp {
             if now - j.step_ns < COPY_WAIT_NS { return .Some(j) }
+            a.owe(j.stamp, j.started_ns)
             a.refuse("Select some text first.")
             return .None
         }
         j.before = tinydictate.platform.Clip.text() ?? ""
-        tinydictate.platform.Clip.put_back()
+        a.give_back()
         let why = a.ask(mut j)
         if why == "" { return .Some(j) }
         a.refuse(why)
         return .None
     }
+    // Pasting now could paste that copy.
+    if a.owed is .Some(_) && a.is_owed() { return .Some(j) }
+    if j.step == .Placing { return a.place(j, mut flow) }
     let .Some(answer) = tinydictate.ai.poll(j.ai, j.request) else { return .Some(j) }
     tinydictate.platform.Shell.hud(.Hidden, 0.0)
     if answer.problem != "" {
@@ -183,24 +278,40 @@ priv fn App.advance(mut a: App, job: Job, mut flow: tinydictate.flow.Flow) -> Op
         a.report(j, "", answer.problem, mut flow)
         return .None
     }
-    let after = cleaned(answer.text, j.before, j.tag)
-    if after == j.before {
+    j.after = cleaned(answer.text, j.before, j.tag)
+    if j.after == j.before {
         if j.screen is .None { tinydictate.platform.Shell.notify("Nothing to change", "“${j.name}” left the text as it is.") }
         return .None
     }
-    let problem = a.put_in_place(mut j, after)
+    j.step = .Placing
+    j.step_ns = now
+    a.place(j, mut flow)
+}
+
+/// Puts the answer in place once the program says that this is no password field. Gives the job back while there is more
+/// to do.
+priv fn App.place(mut a: App, job: Job, mut flow: tinydictate.flow.Flow) -> Option<Job>
+    needs { std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
+{
+    let j = job.clone()
+    let field = tinydictate.platform.Typer.field()
+    let moved = field == .Secure || tinydictate.platform.Typer.focus().is_elsewhere(j.focus) || a.revision != j.revision
+    if !moved && field == .Silent && std.perf.now_ns() - j.step_ns < SILENT_NS { return .Some(j) }
+    let after = j.after.clone()
+    let problem = if moved {
+        "You typed or moved on while it was working, so nothing was replaced."
+    } else if field == .Silent {
+        "The program in front did not answer, so nothing was replaced."
+    } else { a.put_in_place(mut j, after) }
     if problem != "" && j.screen is .None { a.refuse("$problem The new text is on the Transforms page.") }
     a.report(j, after, problem, mut flow)
     if j.step == .Pasting { .Some(j) } else { .None }
 }
 
-/// Replaces the text, if the user is still where they were. Returns why not, or "".
+/// Replaces the text. Only for `place`, which has looked where it goes. Returns why it could not, or "".
 priv fn App.put_in_place(mut a: App, mut j: Job, after: str) -> str
-    needs { std.sys.Clock, tinydictate.platform.Typer, tinydictate.platform.Clip }
+    needs { tinydictate.platform.Typer, tinydictate.platform.Clip }
 {
-    if tinydictate.platform.Typer.is_secure() || tinydictate.platform.Typer.focus() != j.focus || a.revision != j.revision {
-        return "You typed or moved on while it was working, so nothing was replaced."
-    }
     if j.screen is .Some(typed) {
         let screen = a.put_text(typed, after, true) catch { e => { a.revision += 1; return e.what.clone() } }
         a.joins.record(j.revision, after)
@@ -212,11 +323,12 @@ priv fn App.put_in_place(mut a: App, mut j: Job, after: str) -> str
     if !tinydictate.platform.Clip.keep() { return "The clipboard holds something that could not be put back." }
     try {
         tinydictate.platform.Clip.put(after)?
+        // Before the keys: what somebody copies while they are pressed is not ours.
+        j.stamp = tinydictate.platform.Clip.stamp()
         tinydictate.platform.Clip.press(.Paste)?
     } catch { e => { tinydictate.platform.Clip.put_back(); return e.what.clone() } }
-    j.stamp = tinydictate.platform.Clip.stamp()
     j.step = .Pasting
-    j.step_ns = std.sys.Clock.wall().ns
+    j.step_ns = std.perf.now_ns()
     // The next dictation must not join onto text that is gone.
     a.joins.clear()
     a.done = .Some(Done { focus: j.focus, revision: j.revision, before: j.before.clone(), screen: .None })

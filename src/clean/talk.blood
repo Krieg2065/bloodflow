@@ -67,6 +67,7 @@ pub fn trouble_text(why: str) -> str {
         "read" => "The model file could not be read."
         "digest" => "The downloaded file is damaged. Please try again."
         "convert" => "The model could not be made smaller. Is there enough free space?"
+        "sandbox" => "The system did not let BloodFlow shield itself from the model, so the model was not opened."
         "processor" => "This computer's processor is too old for models."
         _ => "The model could not be started."
     }

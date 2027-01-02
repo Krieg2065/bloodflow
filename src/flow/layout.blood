@@ -117,7 +117,7 @@ priv fn announces(words: [tinydictate.clean.Tok]) -> bool {
             "list" | "agenda" | "things" | "items" | "steps" | "points" | "reasons" | "topics" | "tasks" | "goals" | "ideas" | "priorities" | "todo" | "todos" | "questions" | "changes"
                 | "options" | "follows" | "following" | "ingredients" | "rules" | "problems" | "documents" | "pack" | "buy" | "parts" | "plan" => return true
             "to" => if i + 1 < words.len() && words[i + 1].w == "do" { return true }
-            "punkte" | "dinge" | "gründe" | "schritte" | "folgendes" | "choses" | "raisons" | "étapes" | "points" | "cosas" | "razones" | "pasos" | "puntos" => return true
+            "punkte" | "dinge" | "gründe" | "schritte" | "folgendes" | "choses" | "raisons" | "étapes" | "cosas" | "razones" | "pasos" | "puntos" => return true
             _ => {}
         }
         // "two chairs. First, ..." counts them itself.

@@ -60,14 +60,7 @@ pub fn first_line(text: str, most: u64) -> str {
 }
 
 /// At most `most` letters, with "…" where something was cut.
-pub fn shorten(text: str, most: u64) -> str {
-    let at: u64 = 0
-    for _ in 0..most {
-        if at >= text.len() { return text.clone() }
-        at = std.text.next_grapheme(text, at)
-    }
-    if at >= text.len() { text.clone() } else { "${text[..at].trim_end()}…" }
-}
+pub fn shorten(text: str, most: u64) -> str { tinydictate.clean.shorten(text, most) }
 
 /// A file name every system accepts.
 pub fn file_name(title: str, ending: str) -> str {

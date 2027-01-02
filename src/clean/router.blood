@@ -20,7 +20,7 @@ pub fn read_router_models(body: str) -> Vec<RouterModel> {
         let id = text_of(m, "id")
         if !is_router_id(id) || !writes_text(m) { continue }
         let price = if m.get_view("pricing") is .Some(p) { per_million(text_of(p, "prompt")) } else { "" }
-        out.push(RouterModel { id, name: tinydictate.flow.shorten(text_of(m, "name"), 60), price })
+        out.push(RouterModel { id, name: shorten(text_of(m, "name"), 60), price })
     }
     out
 }

@@ -113,9 +113,12 @@ pub fn note_fitness(id: i64, fitness: str, pace: i64) needs { sql.Db } fails { s
 
 pub fn decline_builtin() needs { sql.Db } fails { sql.Error } { put_setting("clean.fetch", "declined")? }
 
+/// Takes a model off the list, and nothing more.
+pub fn unlist_model(id: i64) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM clean_models WHERE id = $id".exec()? }
+
 /// Forgets a model; its file is the loop's business.
 pub fn forget_model(m: CleanModel) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM clean_models WHERE id = ${m.id}".exec()?
+    unlist_model(m.id)?
     if m.is_cleanup1() { decline_builtin()? }
 }
 

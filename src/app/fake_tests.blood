@@ -25,11 +25,17 @@ pub struct FakeState {
     /// The web page in front, where the system tells.
     page: str = ""
     secure: bool = false
+    /// The program in front is too busy to say what has the focus.
+    silent: bool = false
+    /// It leaves so many more questions about the field unanswered, as a browser that was just started.
+    cold: u64 = 0
     hud: tinydictate.platform.HudState = tinydictate.platform.HudState.Hidden
     label: str = ""
     /// How often the window was brought to the front.
     raised: i64 = 0
+    /// The titles of the notifications, and what they said.
     notes: Vec<str> = []
+    said: Vec<str> = []
     /// The permission for the talk key, what the app asked for (true with the system's own request), and
     /// whether it has itself started again, and then with its window.
     access: tinydictate.platform.Access = tinydictate.platform.Access.Fine
@@ -131,9 +137,25 @@ pub layer FakeSound: tinydictate.platform.SystemAudio needs { Fake } {
     }
 }
 
+priv fn fake_field() -> tinydictate.platform.Field needs { Fake } {
+    let s = Fake.peek()
+    if s.silent { return .Silent }
+    if s.cold > 0 {
+        s.cold -= 1
+        Fake.poke(s)
+        return .Silent
+    }
+    if s.secure { .Secure } else { .Plain }
+}
+
 pub layer FakeTyper: tinydictate.platform.Typer needs { Fake } {
-    fn focus() -> tinydictate.platform.FocusId { tinydictate.platform.FocusId { window: Fake.peek().window, control: 1, process: Fake.peek().process } }
-    fn is_secure() -> bool { Fake.peek().secure }
+    fn focus() -> tinydictate.platform.FocusId {
+        let s = Fake.peek()
+        if s.silent { return tinydictate.platform.FocusId { window: 0, control: 0, process: s.process, unsure: true } }
+        tinydictate.platform.FocusId { window: s.window, control: 1, process: s.process }
+    }
+    fn field() -> tinydictate.platform.Field { fake_field() }
+    fn is_secure() -> bool { fake_field() != .Plain }
     fn window_title() -> str { Fake.peek().title.clone() }
     fn web_page() -> str { Fake.peek().page.clone() }
     fn front_app() -> tinydictate.platform.FrontApp { Fake.peek().front.clone() }
@@ -191,9 +213,10 @@ pub layer FakeShell: tinydictate.platform.Shell needs { Fake } {
         s.cues.push(c)
         Fake.poke(s)
     }
-    fn notify(title: str, _body: str) {
+    fn notify(title: str, body: str) {
         let s = Fake.peek()
         s.notes.push(title.clone())
+        s.said.push(body.clone())
         Fake.poke(s)
     }
     fn prompt(_title: str, _message: str, _initial: str) -> Option<str> {

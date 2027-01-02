@@ -216,3 +216,48 @@ test "Home and Settings start with the card while the permission is missing, and
         }
     }
 }
+
+test "the Style page and Home say why the service did not answer" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let problem = ui.key("window").child("frame").child("body").child("sheet").child("page").child("column").child("cleanup").child("problem")
+        for mode in [CleanMode.OpenRouter, CleanMode.Provider] {
+            put_setting("clean.mode", mode.name())?
+            let s = Flow.load()?
+            s.open(.Style)?
+            s.style.tab = .Cleanup
+            let w = ui.Scene.open<Msg>(4096, 1180.0, 780.0)
+            let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+            assert w.rect_of(problem) is .None && clean_notice(s) == ""
+            s.status.clean.problem = "The service has a problem right now."
+            w.invalidate()
+            let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+            assert w.rect_of(problem) is .Some(_) && clean_notice(s).starts_with("The service has a problem right now. ")
+        }
+    }
+}
+
+test "what could not be read while the window was closed is told for its full time once it opens" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.MemoryWith(migrations: migrations()) } {
+        // Never opened yet, and closed for long.
+        for closed_ms in [0i64, 1_000i64] {
+            let s = Flow.load()?
+            s.now_ms = closed_ms
+            let _ = sql"ALTER TABLE settings RENAME TO away".exec()?
+            s.show_languages()
+            assert s.toast == DATABASE_TROUBLE && s.stale && s.page == .Settings && s.settings.languages.all
+            s.now_ms = 500_000
+            s.time_toast()
+            assert s.toast == DATABASE_TROUBLE && s.told_ms == 500_000
+            // The page is read once more as the window opens.
+            s.toast = ""
+            s.time_toast()
+            assert s.told_ms == 0
+            s.reopen()
+            assert s.toast == DATABASE_TROUBLE && s.told_ms == 500_000 && s.page == .Settings
+            let _ = sql"ALTER TABLE away RENAME TO settings".exec()?
+            s.toast = ""
+            s.reopen()
+            assert s.toast == ""
+        }
+    }
+}

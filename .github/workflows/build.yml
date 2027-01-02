@@ -56,6 +56,9 @@ jobs:
           blood --version
           packaging/mac/blood.sh check
 
+      - name: Lint
+        run: packaging/mac/blood.sh lint
+
       - name: Test
         run: packaging/mac/blood.sh test
 
@@ -89,6 +92,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/blood-windows
+
+      - name: Rules
+        shell: pwsh
+        run: |
+          python packaging/rules.py .
+          exit $LASTEXITCODE
 
       - name: Check
         shell: pwsh

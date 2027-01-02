@@ -1,5 +1,7 @@
 #!/bin/sh
-# Runs blood on the Mac half of the app: packaging/mac/blood.sh check|test|build ... (arguments as for blood).
+# Runs blood on the Mac half of the app: packaging/mac/blood.sh check|test|lint|build ... (arguments as for blood).
+# `check` and `lint` also run packaging/rules.py. Plain `lint` fails over what is not in lint-known.txt, and over what is
+# there but fixed; packaging/baseline.py --write makes that list anew.
 #
 # Blood 0.0.28 compiles every @c_fn callback into every program, so with src/win loaded each Mac build is
 # refused over Windows functions. package.blood cannot name files per system, and Blood refuses symlinked
@@ -10,6 +12,9 @@ set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 tree="$root/build/mac-src"
 from=$(pwd)
+
+# Which part may use which: read from the originals, so the Windows code is checked here too.
+case ${1:-} in check | lint) python3 "$root/packaging/rules.py" "$root" ;; esac
 
 command -v blood >/dev/null || PATH="$HOME/.blood/bin:$PATH"
 command -v blood >/dev/null || { echo "blood.sh: blood is not on PATH" >&2; exit 1; }
@@ -22,6 +27,19 @@ cmp -s "$tree/package.blood.new" "$tree/package.blood" || cp "$tree/package.bloo
 rm "$tree/package.blood.new"
 # Without the lock the copy is refused: "needs blood pkg lock".
 cmp -s "$root/package.lock" "$tree/package.lock" || cp "$root/package.lock" "$tree/package.lock"
+
+if [ "$*" = lint ]; then
+    report=$(mktemp)
+    trap 'rm -f "$report"' EXIT
+    trap 'exit 1' HUP INT TERM
+    cd "$tree"
+    # Blood fails over any warning, known or not. The list decides; above 1 blood itself had trouble.
+    code=0
+    blood lint --json > "$report" || code=$?
+    python3 "$root/packaging/baseline.py" "$root/packaging/mac/lint-known.txt" < "$report"
+    [ "$code" -le 1 ] || { echo "blood.sh: blood lint ended with $code" >&2; exit "$code"; }
+    exit 0
+fi
 
 # `-o` is relative to where the caller stands.
 n=$#

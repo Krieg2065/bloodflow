@@ -1,8 +1,8 @@
 #!/bin/sh
 # Builds and runs the native tests: `run.sh sound` anywhere, `run.sh window` in a logged-in session (it takes the
-# front for about seven seconds), without a name all three. `run.sh keys` tests the talk key's listener and its
-# permission with made-up events, anywhere. `run.sh meeting` records made-up speech in about a
-# minute. `run.sh bar FOLDER` works the top bar of a real window for 15 seconds and leaves pictures in FOLDER.
+# front for about seven seconds), without a name all four. `run.sh keys` tests the talk key's listener and its
+# permission with made-up events, anywhere. `run.sh focus` tests where text would go with a made-up program, anywhere.
+# `run.sh meeting` records made-up speech in about a minute. `run.sh bar FOLDER` works the top bar of a real window for 15 seconds and leaves pictures in FOLDER.
 # `run.sh words MODEL` sends made-up speech through recogniser, rules and clean-up MODEL (a file); needs build/helper.
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -29,6 +29,10 @@ if [ "${1:-keys}" = keys ]; then
     clang $flags -Wno-unused-function -o "$out/keys" "$root/tests/mac/keys_test.m" -framework AppKit -framework ApplicationServices
     "$out/keys"
     "$out/keys" split
+fi
+if [ "${1:-focus}" = focus ]; then
+    clang $flags -Wno-unused-function -o "$out/focus" "$root/tests/mac/focus_test.m" -framework AppKit -framework ApplicationServices -framework Carbon
+    "$out/focus"
 fi
 if [ "${1:-window}" = window ]; then
     clang $flags -o "$out/window" "$root/tests/mac/window_test.m" "$native"/*.m \

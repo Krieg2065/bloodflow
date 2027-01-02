@@ -8,13 +8,16 @@ pub fn App.trade(mut a: App, mut flow: tinydictate.flow.Flow)
     a.watch_access()
     if flow.status.access != a.access { flow.stale = true }
     for d in std.mem.replace(mut a.finished, []) {
-        if (try flow.finished(d)).is_err() { a.log(.SystemError { area: .Database, code: 0 }) }
+        try { flow.finished(d)? } catch { e => {
+            a.log(.Trouble { area: .Database, reason: sql_reason(e) })
+            tinydictate.platform.Shell.notify("Not in the history", "BloodFlow could not write its database. The dictation itself was typed as usual.")
+        } }
     }
     for edit in std.mem.replace(mut a.term_edits, []) {
-        if (try flow.edit_term(edit.from, edit.to, edit.at_s)).is_err() {
-            a.log(.SystemError { area: .Vocabulary, code: 0 })
+        try { flow.edit_term(edit.from, edit.to, edit.at_s)? } catch { e => {
+            a.log(.Trouble { area: .Vocabulary, reason: sql_reason(e) })
             tinydictate.platform.Shell.notify("Vocabulary not saved", "BloodFlow could not write its database.")
-        }
+        } }
     }
     for request in std.mem.replace(mut flow.requests, []) { a.grant(request, mut flow) }
     a.file_meeting(mut flow)
@@ -31,6 +34,7 @@ pub fn App.trade(mut a: App, mut flow: tinydictate.flow.Flow)
         flow.bar_clicked = false
         tinydictate.platform.Shell.title_bar_clicked()
     }
+    if a.mind_settings() { flow.stale = true }
     flow.prefs = a.settings.clone()
     flow.status = tinydictate.flow.Status {
         ready: a.phase != Phase.Loading && a.phase != Phase.Unavailable,
@@ -99,7 +103,12 @@ priv fn App.grant(mut a: App, request: tinydictate.flow.Request, mut flow: tinyd
             if said != "" { flow.inbox.push(.Toast(said)) }
         }
         .RemoveKey => flow.inbox.push(.Toast(a.remove_key())),
-        .ListMics => { a.mics = tinydictate.platform.Mic.devices() ?? [] }
+        .ListMics => {
+            a.mics = tinydictate.platform.Mic.devices() catch { e => {
+                a.log(.SystemError { area: .Microphone, code: e.code })
+                []
+            } }
+        }
         .TestAi => a.test_ai(mut flow),
         .UndoChange => a.undo_later(),
         .ImportFile(book) => {
@@ -134,5 +143,6 @@ priv fn App.read_mail(mut a: App) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
     let now = std.perf.now_ns()
     if a.busy() || now < a.mail_ns { return }
     a.mail_ns = now + MAIL_EVERY_NS
-    tinydictate.assistant.answer_mail(a.dir)
+    let lost = tinydictate.assistant.answer_mail(a.dir)
+    if lost > 0 { a.log(.Trouble { area: .Shell, reason: "$lost answers to an assistant could not be written" }) }
 }

@@ -26,21 +26,19 @@ priv fn stroke(source: Option<EventSource>, code: u16, units: [u16]) needs { Eve
 
 /// Typing through CoreGraphics events; focus and clipboard through native/focus.m.
 ///
-/// `FocusId` numbers mean something only in this run of the app. `is_secure` is also true when this app
-/// itself is in front, or when the focused field does not answer.
+/// `FocusId` numbers mean something only in this run of the app.
 pub layer TyperLive: tinydictate.platform.Typer needs { MacSys, EventSys } {
     fn focus() -> tinydictate.platform.FocusId {
         let window: u64 = 0
         let control: u64 = 0
         let process: u64 = 0
-        if std.os.target() is .MacOs { MacSys.focus(mut window, mut control, mut process) }
-        tinydictate.platform.FocusId { window, control, process }
+        let unsure = false
+        if std.os.target() is .MacOs { MacSys.focus(mut window, mut control, mut process, mut unsure) }
+        tinydictate.platform.FocusId { window, control, process, unsure }
     }
 
-    fn is_secure() -> bool {
-        if !(std.os.target() is .MacOs) { return true }
-        MacSys.is_secure()
-    }
+    fn field() -> tinydictate.platform.Field { if std.os.target() is .MacOs { field_named(MacSys.field()) } else { .Secure } }
+    fn is_secure() -> bool { !(std.os.target() is .MacOs) || field_named(MacSys.field()) != .Plain }
 
     fn window_title() -> str {
         if !(std.os.target() is .MacOs) { return "" }
@@ -88,6 +86,11 @@ pub layer TyperLive: tinydictate.platform.Typer needs { MacSys, EventSys } {
         if !(std.os.target() is .MacOs) { fail status_error(WRONG_SYSTEM, "", 0) }
         if !MacSys.copy(s) { fail status_error(FAILED, "copy to the clipboard", 0) }
     }
+}
+
+/// As in native/td_mac.h. An unknown code counts as secure.
+pub fn field_named(code: u32) -> tinydictate.platform.Field {
+    match code { 0 => .Plain, 2 => .Silent, _ => .Secure }
 }
 
 priv fn release_source(source: Option<EventSource>) needs { EventSys } {

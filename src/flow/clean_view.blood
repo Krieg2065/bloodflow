@@ -9,8 +9,11 @@ priv fn level_words(level: Level) -> (str, str) {
     }
 }
 
-/// What is missing for the model on this computer to help; "" when nothing is.
+/// What is missing for the chosen model to help; "" when nothing is.
 pub fn clean_notice(s: Flow) -> str {
+    if s.cleaning.mode == .OpenRouter || s.cleaning.mode == .Provider {
+        return if s.status.clean.problem == "" { "" } else { "${s.status.clean.problem} Your last text was set out by the simple rules." }
+    }
     if s.cleaning.mode != .Local || !knows_some_language(s.prefs) && s.cleaning.models.len() == 0 { return "" }
     let now = s.status.clean
     if now.busy is .Some(b) {
@@ -55,10 +58,15 @@ pub fn draw_clean(s: Flow, mut v: ui.View<Msg>, p: Palette) {
         .Provider => {
             rule(mut v, p, "r-provider")
             say(mut v, "goes", if s.tools.ai.provider == .Off { "Choose a provider under “AI provider” in Settings. Until then the simple rules are used." } else { where_it_goes(s.tools.ai) }, 13.0, FACE_TEXT, p.soft)
+            clean_problem(s, mut v, p)
             say(mut v, "late", LATE, 13.0, FACE_TEXT, p.soft)
         }
         _ => {}
     }
+}
+
+priv fn clean_problem(s: Flow, mut v: ui.View<Msg>, p: Palette) {
+    if s.status.clean.problem != "" { wrapped(mut v, "problem", s.status.clean.problem, 13.0, FACE_MEDIUM, p.danger) }
 }
 
 const LATE: str = "If the answer is late or changes what you said, the simple rules are used instead."
@@ -87,7 +95,7 @@ pub fn knows_some_language(s: tinydictate.core.Settings) -> bool {
 priv fn draw_local(s: Flow, mut v: ui.View<Msg>, p: Palette) {
     let now = s.status.clean
     if now.busy is .Some(b) { draw_busy(mut v, p, b) }
-    if now.problem != "" { wrapped(mut v, "problem", now.problem, 13.0, FACE_MEDIUM, p.danger) }
+    clean_problem(s, mut v, p)
     if now.busy is .None && now.problem == "" && s.cleaning.models.len() > 0 {
         say(mut v, "state", if now.took_ms == 0 { "Ready. It starts by itself when you dictate." } else { "Ready. The last text waited ${now.took_ms} ms for it." }, 13.0, FACE_MEDIUM, p.good)
     }
@@ -215,6 +223,7 @@ priv fn draw_router(s: Flow, mut v: ui.View<Msg>, p: Palette) {
     let key = s.status.clean.router_key
     let store = if std.os.target() is .Windows { "Windows Credential Manager" } else { "the Keychain" }
     say(mut v, "goes", "What you dictate is sent to openrouter.ai and to the company behind the model you choose, unless there is nothing to clean up. No model is kept on this computer.", 13.0, FACE_MEDIUM, p.text)
+    clean_problem(s, mut v, p)
     v.row("key", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
         v.col("text", ui.Box { gap: 2.0 }) { mut v =>
             say(mut v, "name", "OpenRouter key", 14.5, FACE_MEDIUM, p.text)

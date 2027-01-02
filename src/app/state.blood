@@ -24,8 +24,12 @@ pub struct Current {
     samples: u64 = 0
     /// The languages of a dictation that changed between them.
     mixed: Vec<str> = []
-    /// Wall clock at the key press.
-    pressed_ns: i64 = 0
+    /// When the key was pressed, on the monotonic clock.
+    pressed_ns: u64 = 0
+    /// The recogniser has to give the final text by then, on the monotonic clock. 0 while nobody waits for it.
+    until_ns: u64 = 0
+    /// The final text, while the program in front is too busy to say where it would go.
+    ready: Option<Ready> = .None
 }
 
 pub struct App {
@@ -33,8 +37,12 @@ pub struct App {
     /// The program's own path.
     program: str = ""
     settings: tinydictate.core.Settings
-    /// `settings.json` is there but could not be read: it is set aside before anything is saved.
+    /// `settings.json` is there but could not be read. Until it can be, nothing is saved: see `mind_settings`.
     settings_unread: bool = false
+    /// When to try again, on the monotonic clock.
+    settings_again_ns: u64 = 0
+    /// It was damaged and is set aside, and the user has not been told yet.
+    settings_damaged: bool = false
     /// The dictionary's terms, as hints for the recogniser and for the menu.
     words: tinydictate.core.Vocabulary
     /// `vocabulary.json` could not be read this time, so it must not count as moved.
@@ -74,6 +82,10 @@ pub struct App {
     meeting: Option<MeetingRun> = .None
     meeting_wish: Option<MeetingWish> = .None
     meeting_news: Vec<MeetingNews> = []
+    /// The database refused the news: when to offer them again, on the monotonic clock. 0 when all is well.
+    meeting_again_ns: u64 = 0
+    /// The user was told of it, and is not told again until all is well.
+    meeting_warned: bool = false
     /// The permission to listen for the talk key and to type, see `access.blood`.
     access: tinydictate.flow.Access = tinydictate.flow.Access.Fine
     /// The window was asked for during a recording and has to show it.
@@ -96,6 +108,8 @@ pub struct App {
     /// A test of the AI provider under way; 0 for none.
     ai_test: u64 = 0
     mics: Vec<tinydictate.platform.MicDevice> = []
+    /// A copy for a transform that was given up before it arrived.
+    owed: Option<Owed> = .None
     /// An older dictation waiting for the user to click where it should go.
     insert: Option<Insert> = .None
     /// A text with line breaks was just pasted.
@@ -123,6 +137,7 @@ pub fn App.load(dir: str) -> App needs { std.sys.Fs, std.sys.Clock } {
         dir: dir.clone(),
         settings: settings.settings.clone(),
         settings_unread: settings.status == tinydictate.core.LoadStatus.Unreadable,
+        settings_damaged: settings.status == tinydictate.core.LoadStatus.Corrupt,
         words: words.vocabulary.clone(),
         words_unread: words.status == tinydictate.core.LoadStatus.Unreadable,
         joins: tinydictate.core.Continuation.new(),
@@ -149,14 +164,55 @@ pub fn App.trouble(a: App, area: tinydictate.core.LogArea, title: str, e: tinydi
     tinydictate.platform.Shell.notify(title, e.what)
 }
 
+/// Why the database refused, for the log.
+pub fn sql_reason(e: sql.Error) -> str { tinydictate.core.bare("$e") }
+
 pub fn App.cue(a: App, c: tinydictate.platform.Cue) needs { tinydictate.platform.Shell } {
     if a.settings.sounds { tinydictate.platform.Shell.cue(c) }
 }
 
 pub fn App.save_settings(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell } {
-    if a.settings_unread && tinydictate.core.set_settings_aside(a.dir) { a.settings_unread = false }
-    if a.settings_unread || (try a.settings.save(a.dir)).is_err() {
-        a.log(.SystemError { area: .Settings, code: 0 })
-        tinydictate.platform.Shell.notify("Settings not saved", "BloodFlow could not write its settings file.")
+    // What is in use are the defaults, and the user's own choices are still in the file.
+    if a.settings_unread {
+        a.log(.Trouble { area: .Settings, reason: "not saved, because the file could not be read" })
+        tinydictate.platform.Shell.notify("Settings not saved", "BloodFlow cannot read its settings file at the moment, and leaves it as it is.")
+        return
+    }
+    let why = if (try a.settings.save(a.dir)) is .Err(e) { std.sys.IoKind.message(e.kind) } else { return }
+    a.log(.Trouble { area: .Settings, reason: why })
+    tinydictate.platform.Shell.notify("Settings not saved", "BloodFlow could not write its settings file.")
+}
+
+const SETTINGS_AGAIN_NS: u64 = 1_000_000_000
+
+/// Once a turn: reads a settings file again that could not be read before. Another program had it open, for example.
+/// Runs when the window's wishes are granted and before it gets the settings, so that it never sends old ones back.
+/// True when the user's own settings are in use again, and the window must show them.
+pub fn App.mind_settings(mut a: App) -> bool
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Shell }
+{
+    let now = std.perf.now_ns()
+    if !a.settings_unread || now < a.settings_again_ns || a.busy() || a.phase == Phase.Meeting || a.meeting is .Some(_) { return false }
+    a.settings_again_ns = now + SETTINGS_AGAIN_NS
+    let found = tinydictate.core.Settings.load(a.dir)
+    if found.status == .Unreadable { return false }
+    a.settings_unread = false
+    a.log(.SettingsLoaded(found.status))
+    if found.status == .Corrupt { a.settings_damaged = true; a.tell_settings() }
+    if found.status != .Loaded { return false }
+    let key = a.settings.talk_key
+    a.settings = found.settings.clone()
+    a.count_languages()
+    if a.settings.talk_key != key { a.listen() }
+    true
+}
+
+/// Says once why the usual settings are in use instead of the user's own.
+pub fn App.tell_settings(mut a: App) needs { tinydictate.platform.Shell } {
+    if a.settings_unread {
+        tinydictate.platform.Shell.notify("Settings not read", "BloodFlow could not open its settings file, so it uses the usual settings until it can. Your file is left as it is.")
+    }
+    if std.mem.replace(mut a.settings_damaged, false) {
+        tinydictate.platform.Shell.notify("Settings damaged", "BloodFlow could not understand its settings file and begins with the usual settings. The old file is kept next to it, as settings.json.bad.")
     }
 }

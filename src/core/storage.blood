@@ -7,7 +7,7 @@ pub enum LoadStatus {
     Loaded
     /// First run.
     Missing
-    /// Not what we wrote: set aside as `<name>.bad`, so that saving can't destroy it.
+    /// Not what we wrote: set aside as `<name>.bad`, or `.bad.2` and so on, so that saving can't destroy it.
     Corrupt
     /// The system wouldn't let us read the file, or set a corrupt one aside.
     Unreadable
@@ -63,8 +63,17 @@ priv fn read_object(dir: str, name: str) -> Stored needs { std.sys.Fs } {
     Stored { status, value: .Null }
 }
 
+/// How many damaged files are kept of one name. With more the last one stays where it is, as an unreadable file does.
+const MOST_ASIDE: u64 = 50
+
+/// Never in the place of an earlier one: that may be the last good copy of the user's choices.
 priv fn set_aside(path: str) -> bool needs { std.sys.Fs } {
-    (try std.sys.Fs.rename(path, "$path.bad")).is_ok()
+    for n in 1..=MOST_ASIDE {
+        let to = if n == 1 { "$path.bad" } else { "$path.bad.$n" }
+        if (try std.sys.Fs.exists(to)).ok() ?? true { continue }
+        return (try std.sys.Fs.rename(path, to)).is_ok()
+    }
+    false
 }
 
 /// Writes `dir/name`, creating the folder. `Fs.write` goes through a temporary file next to it, a

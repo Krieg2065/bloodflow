@@ -11,7 +11,7 @@
 //   {"do":"prepare","from":PATH,"sha256":HEX,"to":PATH}   checks a model file and writes a smaller one; both optional
 //
 // It says {"ready":true}, {"step":"checking","bytes":N}, {"step":"converting"}, {"done":true,"sha256":HEX} or
-// {"failed":WHY}: "load", "kind", "template", "read", "digest", "convert", "processor", "order", "error".
+// {"failed":WHY}: "load", "kind", "template", "read", "digest", "convert", "processor", "sandbox", "order", "error".
 // It ends when its input closes, so it never outlives the app, and after `idle_s` seconds without work.
 #include "clean.h"
 
@@ -134,13 +134,14 @@ static void serve(const json & order) {
     }
 }
 
-// Should a crafted model file ever take this program over, it can neither send nor change anything.
+// Should a crafted model file ever take this program over, it can neither send nor change anything. Without that
+// protection no model is opened at all.
 static void lock_down(const json & order) {
 #ifdef __APPLE__
     // The system keeps the compiled graphics code in this folder; without it every start takes seconds.
     char cache[1024] = "";
     char real[PATH_MAX] = "/nowhere";
-    if (confstr(_CS_DARWIN_USER_CACHE_DIR, cache, sizeof cache) > 0 && realpath(cache, real) == nullptr) return;
+    if (confstr(_CS_DARWIN_USER_CACHE_DIR, cache, sizeof cache) > 0 && realpath(cache, real) == nullptr) strcpy(real, "/nowhere");
     const std::string rules = "(version 1)(allow default)(deny network*)(deny process-exec*)";
     const std::string writes = "(deny file-write*)(allow file-write* (subpath (param \"CACHE\")) (literal \"/dev/null\"))";
     const std::string profile = order.value("to", "").empty() ? rules + writes : rules;
@@ -148,7 +149,10 @@ static void lock_down(const json & order) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     char * problem = nullptr;
-    if (sandbox_init_with_parameters(profile.c_str(), 0, params, &problem) != 0) sandbox_free_error(problem);
+    if (sandbox_init_with_parameters(profile.c_str(), 0, params, &problem) != 0) {
+        sandbox_free_error(problem);
+        fail("sandbox");
+    }
 #pragma clang diagnostic pop
 #else
     (void) order;
