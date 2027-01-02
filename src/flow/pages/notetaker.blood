@@ -300,16 +300,13 @@ pub fn Flow.can_summarise(s: Flow) -> bool {
 }
 
 /// The user gave a new address: what the old one held goes away. True when that is saved.
-pub fn Flow.calendar_connected(mut s: Flow) -> bool needs { sql.Db } {
-    let done = try {
-        forget_agenda()?
-        put_setting(CALENDAR_ON, "1")?
-        s.notetaker.asking = true
-        s.notetaker.asked_ms = s.now_ms
-        enter_notetaker(mut s)?
-    }
+pub fn Flow.calendar_connected(mut s: Flow) needs { sql.Db } fails { sql.Error } {
     s.stale = true
-    done.is_ok()
+    forget_agenda()?
+    put_setting(CALENDAR_ON, "1")?
+    s.notetaker.asking = true
+    s.notetaker.asked_ms = s.now_ms
+    enter_notetaker(mut s)?
 }
 
 pub fn Flow.calendar_fetched(mut s: Flow, reply: tinydictate.platform.WebReply) needs { sql.Db } {

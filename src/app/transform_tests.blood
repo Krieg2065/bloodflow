@@ -26,10 +26,12 @@ priv fn turns(mut a: App, mut flow: tinydictate.flow.Flow, ms: u64)
         tinydictate.platform.Downloads,
     }
 {
+    // What was asked for begins in the first turn, so the time counts from its end, and one more turn sees that it is
+    // up. Then a slow computer makes no difference.
+    a.trade(mut flow)
     let until = std.perf.now_ns() + ms * 1_000_000
-    // The app waits by the wall clock, which the system may set back meanwhile, so that has to come as far as well.
-    let wall = std.sys.Clock.wall().ns + (ms * 1_000_000).to_i64()
-    while std.perf.now_ns() < until || std.sys.Clock.wall().ns < wall && std.perf.now_ns() < until + 5_000_000_000 { a.trade(mut flow) }
+    while std.perf.now_ns() < until { a.trade(mut flow) }
+    a.trade(mut flow)
 }
 
 priv fn hit(index: u64) needs { FakeSystem } {
@@ -60,7 +62,7 @@ test "the shortcut sends the selection, puts the answer in its place and gives t
         answer(200, ANSWER)
         turns(mut a, mut flow, 5)
         assert Fake.peek().document == "Dear A, Better words. Bye"
-        turns(mut a, mut flow, 700)
+        turns(mut a, mut flow, 1500)
         assert Fake.peek().clipboard == "mine" && a.job is .None && Fake.peek().notes.len() == 0
         let .Some(c) = flow.change else { assert false; return }
         assert c.before == "bad words" && c.after == "Better words." && c.problem == ""

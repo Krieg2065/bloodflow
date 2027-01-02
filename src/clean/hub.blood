@@ -159,7 +159,7 @@ pub fn read_repo(link: Link, reply: tinydictate.platform.WebReply) -> Repo fails
         fail HubError { why: "The owner wants you to sign in and accept terms first, which BloodFlow cannot do. You can download the file in your browser and use “Choose a file”." }
     }
     let repo = Repo { name: link.repo.clone(), revision, license: "", files: [] }
-    if v.get_view("cardData") is .Some(card) { repo.license = tinydictate.flow.shorten(text_of(card, "license"), 40) }
+    if v.get_view("cardData") is .Some(card) { repo.license = shorten(text_of(card, "license"), 40) }
     if v.get_view("gguf") is .Some(about) && is_no_writer(text_of(about, "architecture")) { fail HubError { why: "This model does not write text, so it cannot clean up yours." } }
     if v.get_view("siblings") is .Some(all) {
         for i in 0..all.len() {

@@ -2,7 +2,8 @@
 ///
 /// Classic Win32 fields answer through their window style. Browsers and modern apps draw their own
 /// fields, so UI Automation is asked too. That call can block inside the other app, so a worker
-/// thread makes it and the main thread waits only `ANSWER_WAIT_MS`.
+/// thread makes it and the main thread waits only `ANSWER_WAIT_MS`. Until the answer is there, the field is `.Silent`: it may
+/// be a password field.
 namespace tinydictate.win.input
 
 @derive(Copy)
@@ -79,21 +80,26 @@ pub fn secure_stop(run: std.cell.Cell<SecureRun>) needs { Kernel } {
     run.set(SecureRun { requests: 0, replies: 0, thread: 0, asked: 0, answered: 0 })
 }
 
-pub fn focus_is_secure(run: std.cell.Cell<SecureRun>) -> bool needs { Kernel, FocusSys, SecureSys } {
+pub fn focused_field(run: std.cell.Cell<SecureRun>) -> tinydictate.platform.Field needs { Kernel, FocusSys, SecureSys } {
     let focus = current_focus()
-    if focus.window == 0 { return false }
-    if SecureSys.is_hung(focus.window) != 0 || !foreground_reachable() { return true }
-    if focus.control != 0 && password_style(focus.control) { return true }
+    if focus.window == 0 { return .Plain }
+    if !foreground_reachable() { return .Secure }
+    if focus.control != 0 && password_style(focus.control) { return .Secure }
+    if SecureSys.is_hung(focus.window) != 0 { return .Silent }
     // Our own windows are plain Win32, and asking about them would wait for this very thread.
-    if focus.process == Kernel.process_id().to_u64() { return false }
-    automation_says_password(run)
+    if focus.process == Kernel.process_id().to_u64() { return .Plain }
+    automation_field(run)
 }
 
 /// The UI Automation answer alone, for the probe.
 pub fn automation_says_password(run: std.cell.Cell<SecureRun>) -> bool needs { Kernel } {
-    let (next, secure) = ask_worker(run.get())
+    automation_field(run) == .Secure
+}
+
+priv fn automation_field(run: std.cell.Cell<SecureRun>) -> tinydictate.platform.Field needs { Kernel } {
+    let (next, field) = ask_worker(run.get())
     run.set(next)
-    secure
+    field
 }
 
 /// `ES_PASSWORD` means something else on other window classes.
@@ -106,20 +112,24 @@ priv fn password_style(hwnd: u64) -> bool needs { SecureSys } {
 /// `Edit`, `RichEdit20W`, `TEdit`, `WindowsForms10.EDIT.app.0...` and the like.
 pub fn is_edit_class(name: str) -> bool { std.text.ascii_lower_str(name).contains("edit") }
 
-priv fn ask_worker(run: SecureRun) -> (SecureRun, bool) needs { Kernel } {
-    if run.thread == 0 { return (run, false) }
+priv fn ask_worker(run: SecureRun) -> (SecureRun, tinydictate.platform.Field) needs { Kernel } {
+    if run.thread == 0 { return (run, .Plain) }
     let r = run
     // Late answers to questions that timed out.
     while read_reply(mut r, 0) is .Some(_) {}
-    // Still stuck on an earlier question; another would only queue behind it.
-    if r.asked != r.answered { return (r, false) }
+    // Still stuck on an earlier question; another would only queue behind it. Whatever has the focus now, nobody
+    // knows what it is.
+    if r.asked != r.answered { return (r, .Silent) }
     r.asked += 1
     if Kernel.port_post(r.requests, REQUEST_ASK, r.asked, .None) == 0 {
         r.answered = r.asked
-        return (r, false)
+        return (r, .Plain)
     }
-    let secure = read_reply(mut r, ANSWER_WAIT_MS) ?? false
-    (r, secure)
+    let field: tinydictate.platform.Field = match read_reply(mut r, ANSWER_WAIT_MS) {
+        .Some(password) => if password { .Secure } else { .Plain }
+        .None => .Silent
+    }
+    (r, field)
 }
 
 priv fn read_reply(mut r: SecureRun, wait_ms: u32) -> Option<bool> needs { Kernel } {

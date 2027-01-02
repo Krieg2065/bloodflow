@@ -59,18 +59,197 @@ test "a key pressed while the last words are written starts the next dictation" 
     }
 }
 
-test "settings that cannot be read are set aside, not overwritten" {
-    provide { std.sys.Host, Desktop } {
+/// The start of `run`, and the turns after it.
+priv fn start_over(dir: str) -> App needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Shell } {
+    let a = App.load(dir)
+    a.listen()
+    a.welcome(false)
+    a
+}
+
+priv fn chosen() -> tinydictate.core.Settings {
+    tinydictate.core.Settings { talk_key: .F9, microphone: "usb", language: "ru", languages: ["ru"], sounds: false, setup_done: true, access_shown: true }
+}
+
+test "settings that cannot be read stay as they are, and are used once they can be" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
         let dir = std.test.TempDir.with_prefix("td-app")?
         defer std.test.TempDir.close_quiet(move dir)
         // A folder in its place cannot be read as a file on any system.
         let path = std.path.join(dir.path(), "settings.json")
         std.sys.Fs.make_dir_all(std.path.join(path, "mine"))?
-        let a = App.load(dir.path())
-        assert a.settings_unread
+        let flow = tinydictate.flow.Flow.load()?
+        let a = start_over(dir.path())
+        // Not greeted as a new user, but told.
+        assert a.settings_unread && Fake.peek().notes == ["Settings not read"] && !a.window
+        a.settings.sounds = false
         a.save_settings()
-        assert !a.settings_unread && Fake.peek().notes.len() == 0
-        assert std.sys.Fs.exists(std.path.join("$path.bad", "mine"))?
-        assert !App.load(dir.path()).settings_unread
+        a.trade(mut flow)
+        assert a.settings_unread && Fake.peek().notes == ["Settings not read", "Settings not saved"]
+        assert std.sys.Fs.exists(std.path.join(path, "mine"))? && !std.sys.Fs.exists("$path.bad")?
+        std.sys.Fs.rename(path, std.path.join(dir.path(), "away"))?
+        chosen().save(dir.path())?
+        let before = std.sys.Fs.read_text(path)?
+        flow.stale = false
+        a.trade(mut flow)
+        assert a.settings_unread && !flow.stale
+        a.settings_again_ns = 0
+        a.trade(mut flow)
+        // An open window shows them at once.
+        assert flow.stale
+        flow.stale = false
+        a.trade(mut flow)
+        assert !flow.stale
+        assert !a.settings_unread && a.settings.talk_key == .F9 && a.settings.microphone == "usb" && a.settings.language == "ru"
+        assert flow.prefs.talk_key == .F9 && std.sys.Fs.read_text(path)? == before
+        a.settings.sounds = true
+        a.save_settings()
+        let now = App.load(dir.path()).settings
+        assert now.sounds && now.talk_key == .F9 && Fake.peek().notes.len() == 2
     }
 }
+
+test "a settings file that one start cannot open is not replaced by it, nor by the next" {
+    // A link to itself can be replaced like a file, and reading it fails. Windows wants a special right for links.
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "settings.json")
+        std.sys.Fs.symlink(path, path)?
+        for _ in 0..2 {
+            let a = start_over(dir.path())
+            a.save_settings()
+            assert a.settings_unread && std.sys.Fs.read_link(path)? == path && !std.sys.Fs.exists("$path.bad")?
+        }
+    }
+}
+
+test "damaged settings are told and kept, and a second damage does not replace the first" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "settings.json")
+        for (text, kept) in [("{\"talk_key\":\"f9\"", "$path.bad"), ("{", "$path.bad.2"), ("", "$path.bad.3")] {
+            std.sys.Fs.write(path, std.bytes.of_str(text))?
+            let _ = start_over(dir.path())
+            assert std.sys.Fs.read_text(kept)? == text
+        }
+        assert std.sys.Fs.read_text("$path.bad")? == "{\"talk_key\":\"f9\""
+        assert Fake.peek().notes == ["Settings damaged", "Settings damaged", "Settings damaged"]
+        // The start after that is an ordinary one.
+        assert !start_over(dir.path()).settings_unread && Fake.peek().notes.len() == 3
+    }
+}
+
+test "a recogniser that never answers ends the dictation, and the next one works" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let r = open_engine()?
+        defer tinydictate.core.Recognizer.close(move r)
+        let a = App.load(dir.path())
+        assert reach(mut a, mut r, Phase.Idle)
+        say(speech()?)
+        press(.Pressed)
+        turn(mut a, mut r)
+        // It forgets the dictation, so the final text never comes.
+        r.cancel()
+        press(.Released)
+        for _ in 0..50u64 { turn(mut a, mut r) }
+        assert a.phase == Phase.Finalizing && Fake.peek().notes.len() == 0
+        a.current.until_ns = 1
+        turn(mut a, mut r)
+        assert a.phase == Phase.Idle && !a.busy() && Fake.peek().hud == tinydictate.platform.HudState.Hidden
+        assert Fake.peek().notes.len() == 1 && Fake.peek().notes[0] == "Dictation failed"
+        assert Fake.peek().cues[Fake.peek().cues.len() - 1] == tinydictate.platform.Cue.Error
+        let s = Fake.peek()
+        s.document = ""
+        Fake.poke(s)
+        say(speech()?)
+        press(.Pressed)
+        turn(mut a, mut r)
+        press(.Released)
+        assert reach(mut a, mut r, Phase.Idle)
+        assert std.text.ascii_lower_str(Fake.peek().document).contains("dictation engine") && Fake.peek().notes.len() == 1
+    }
+}
+
+test "what the database refuses is told once, kept and saved later" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = App.load(dir.path())
+        let flow = tinydictate.flow.Flow.load()?
+        let id = tinydictate.flow.begin_meeting("Plan", 1_000, tinydictate.flow.MEETING_RECORDED)?
+        let _ = sql"ALTER TABLE meeting_lines RENAME TO away".exec()?
+        a.meeting_news.push(.Line { id, line: tinydictate.core.HeardLine { voice: .Me, at_ms: 5, end_ms: 900, text: "We begin." } })
+        for _ in 0..20u64 { a.file_meeting(mut flow) }
+        a.meeting_again_ns = 1
+        a.file_meeting(mut flow)
+        assert a.meeting_news.len() == 1 && Fake.peek().notes.len() == 1
+        let _ = sql"ALTER TABLE away RENAME TO meeting_lines".exec()?
+        a.meeting_again_ns = 1
+        a.file_meeting(mut flow)
+        assert a.meeting_news.len() == 0 && a.meeting_again_ns == 0 && tinydictate.flow.load_lines(id)?.len() == 1
+        // A dictation is typed already; only the history misses it.
+        let _ = sql"DROP TABLE dictations".exec()?
+        a.finished.push(tinydictate.flow.Finished { at_ms: 1_000, text: "Hi.", heard: "hi", lang: "en", audio_ms: 900, app: "", kind: .Other })
+        a.trade(mut flow)
+        assert Fake.peek().notes.len() == 2 && Fake.peek().notes[1] == "Not in the history"
+        let log = std.sys.Fs.read_text(std.path.join(dir.path(), "BloodFlow.log"))?
+        assert log.split("area=Database reason=").len() == 3 && !log.contains("We begin")
+    }
+}
+
+test "a text nobody makes room for is not forgotten in silence" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-app")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = App.load(dir.path())
+        a.insert_later("again")
+        if a.insert is .Some(i) {
+            let old = i.clone()
+            old.until_ns = 1
+            a.insert = .Some(old)
+        }
+        a.try_insert()
+        assert a.insert is .None && Fake.peek().document == "" && Fake.peek().notes[0] == "Not inserted"
+        let flow = tinydictate.flow.Flow.load()?
+        a.done = .Some(Done { focus: tinydictate.platform.Typer.focus(), revision: 0, before: "old", screen: .None })
+        a.undo = .Some(Undoing { until_ns: 1, since_ns: 1 })
+        a.try_undo(mut flow)
+        assert a.undo is .None && Fake.peek().notes[1] == "Not undone" && FakeSystem.look().pressed.len() == 0
+    }
+}
+
+/// A meeting with one line that the database refuses.
+priv fn refused_line(mut a: App) needs { sql.Db } fails { sql.Error } {
+    let id = tinydictate.flow.begin_meeting("Plan", 1_000, tinydictate.flow.MEETING_RECORDED)?
+    let _ = sql"DROP TABLE meeting_lines".exec()?
+    a.meeting_news.push(.Line { id, line: tinydictate.core.HeardLine { voice: .Me, at_ms: 5, end_ms: 900, text: "We begin." } })
+}
+
+test "quitting does not tell of the database a second time, nor promise another try" {
+    for told in [true, false] {
+        provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+            let dir = std.test.TempDir.with_prefix("td-app")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let r = open_engine()?
+            defer tinydictate.core.Recognizer.close(move r)
+            let a = App.load(dir.path())
+            let flow = tinydictate.flow.Flow.load()?
+            refused_line(mut a)?
+            if told {
+                a.file_meeting(mut flow)
+                assert Fake.peek().notes.len() == 1 && Fake.peek().said[0].contains("tries again")
+            }
+            a.quit = true
+            a.leave_meeting(mut r, mut flow)
+            assert a.meeting_news.len() == 1 && Fake.peek().notes.len() == 1 && Fake.peek().said[0].contains("tries again") == told
+            assert std.sys.Fs.read_text(std.path.join(dir.path(), "BloodFlow.log"))?.split("area=Database reason=").len() == 2
+        }
+    }
+}
+
+test "the log names why the database refused" { assert sql_reason(.Busy) == "Busy" }

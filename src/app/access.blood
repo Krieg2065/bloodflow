@@ -7,8 +7,12 @@ namespace tinydictate.app
 pub fn App.welcome(mut a: App, back: bool) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Hotkey, tinydictate.platform.Shell } {
     let missing = tinydictate.platform.Hotkey.access() != .Fine
     a.access = if missing { .Missing } else if back { .Given } else { .Fine }
-    if back || (missing && !a.settings.access_shown) { a.open_window() }
-    if !missing && !a.settings.setup_done {
+    // Not a new user, only one whose settings are out of reach.
+    let known = a.settings_unread || a.settings_damaged
+    a.tell_settings()
+    if back || (missing && !a.settings_unread && !a.settings.access_shown) { a.open_window() }
+    if a.settings_unread { return }
+    if !missing && !known && !a.settings.setup_done {
         tinydictate.platform.Shell.notify("Hold ${talk_key_label(a.settings.talk_key)} to dictate", HELP)
     }
     if a.settings.setup_done && (a.settings.access_shown || !missing) { return }

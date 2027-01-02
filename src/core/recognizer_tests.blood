@@ -35,7 +35,7 @@ priv fn final_of(mut r: Recognizer, generation: u64) -> str {
         match event.update {
             .Final { text, .. } => return if event.generation == generation { text.clone() } else { "!mixed up" },
             .Failed(why) | .Unavailable(why) => return "!$why",
-            .Ready { .. } | .Refused { .. } | .Speaks(_) | .Mixed(_) | .Heard(_) | .Taken { .. } | .MeetingOver => {}
+            .Ready { .. } | .Refused { .. } | .NoDetector(_) | .Speaks(_) | .Mixed(_) | .Heard(_) | .Taken { .. } | .MeetingOver => {}
             .Text(_) => { if event.generation != generation { return "!mixed up" } }
         }
     }
@@ -236,4 +236,25 @@ test "judging takes the likeliest language, and holds on to the one in use" {
     assert judge([], four, "uk") == .Unsure
     let written: Vec<Tongue> = [Tongue { lang: "zh-Hans" }, Tongue { lang: "zh-Hant" }]
     assert judge([0.4, 0.4], written, "zh-Hant") == .Same
+}
+
+test "a language detector that is missing is told once, and dictation goes on" {
+    provide { tinydictate.asr.Engine, std.sys.Threads.Live, std.sys.Host } {
+        let config = models()
+        config.lid_path = "assets/models/none.bin"
+        let r = Recognizer.open_with(config, "")?
+        defer Recognizer.close(move r)
+        assert r.wait(PATIENCE_MS) is .Some(first) && first.update is .Ready { .. }
+        for _ in 0..3 { r.prepare([""], true) }
+        r.start(Dictation { lang: "en", among: [Tongue { lang: "en" }, Tongue { lang: "ru" }] })
+        feed(r, hello()?)
+        r.finish()
+        let told: u64 = 0
+        loop {
+            let .Some(event) = r.wait(PATIENCE_MS) else { assert false; return }
+            if event.update is .NoDetector(why) { told += 1; assert why.contains("none.bin") && !why.contains("/") }
+            if event.update is .Final { text, .. } { assert words_of(text) == HELLO; break }
+        }
+        assert told == 1
+    }
 }

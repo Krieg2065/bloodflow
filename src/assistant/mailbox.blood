@@ -7,7 +7,7 @@ const ASK: str = ".ask"
 const TOLD: str = ".told"
 /// A question longer than this is not one of ours.
 const MAX_ASK_BYTES: u64 = 1_048_576
-const ANSWER_MS: i64 = 5000
+const ANSWER_NS: u64 = 5_000_000_000
 const STEP_MS: i64 = 25
 
 @derive(std.Json)
@@ -16,11 +16,13 @@ pub struct Question { name: str, arguments: str }
 @derive(std.Json)
 pub struct Reply { ok: bool, text: str }
 
-/// Answers every waiting question. Called by the app, a few times a second.
-pub fn answer_mail(dir: str) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+/// Answers every waiting question. Called by the app, a few times a second. Returns how many answers could not be
+/// written; the other side stops waiting for them by itself.
+pub fn answer_mail(dir: str) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } {
     let folder = std.path.join(dir, FOLDER)
     // No folder: nobody has asked yet.
-    let entries = (try std.sys.Fs.list(folder)).ok() ?? return
+    let entries = (try std.sys.Fs.list(folder)).ok() ?? return 0
+    let lost: u64 = 0
     for e in entries {
         if !e.name.ends_with(ASK) || !(e.kind is .File) { continue }
         let path = std.path.join(folder, e.name)
@@ -35,9 +37,9 @@ pub fn answer_mail(dir: str) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
             _ => refuse("BloodFlow could not read the question.")
         }
         let id = e.name[..(e.name.len() - ASK.len())].clone()
-        // The other side stops waiting by itself when this fails.
-        let _ = try std.sys.Fs.write(std.path.join(folder, "$id$TOLD"), std.bytes.of_str(std.json.encode(reply)))
+        if (try std.sys.Fs.write(std.path.join(folder, "$id$TOLD"), std.bytes.of_str(std.json.encode(reply)))).is_err() { lost += 1 }
     }
+    lost
 }
 
 /// Removes what an assistant that was stopped halfway left behind.
@@ -69,7 +71,8 @@ pub fn collect(dir: str, id: str) -> Option<Reply> needs { std.sys.Fs } {
 /// Asks the app and waits a little.
 pub fn ask_app(dir: str, q: Question) -> Reply needs { std.sys.Fs, std.sys.Clock } {
     let id = (try post(dir, q)).ok() ?? return refuse("BloodFlow's data folder can't be written.")
-    for _ in 0..(ANSWER_MS / STEP_MS) {
+    let until = std.perf.now_ns() + ANSWER_NS
+    while std.perf.now_ns() < until {
         if collect(dir, id) is .Some(reply) { return reply }
         std.sys.Clock.sleep(std.time.millis(STEP_MS))
     }

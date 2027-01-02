@@ -4,11 +4,17 @@ namespace tinydictate.app
 
 /// What must stay free on the disk.
 const SPARE_BYTES: u64 = 500_000_000
+/// The window shows a download in steps of this size.
+const STEP_BYTES: u64 = 4_000_000
 const AGAIN_NS: u64 = 600_000_000_000
 /// A single sentence of the check.
 const TRY_WAIT_NS: u64 = 20_000_000_000
 /// Loading a large model for the first time.
 const TRY_LOAD_NS: u64 = 120_000_000_000
+/// Checking tells how far it is every 32 MB, so a silence this long means that it hangs.
+const CHECK_QUIET_NS: u64 = 120_000_000_000
+/// Making a model smaller says nothing until it is done.
+const CONVERT_NS: u64 = 1_200_000_000_000
 
 pub struct ModelJob {
     wanted: tinydictate.clean.Wanted
@@ -25,6 +31,7 @@ pub struct ModelJob {
     /// It was just added, and goes again when it cannot be loaded.
     fresh: bool = false
     trial: tinydictate.clean.Trial = tinydictate.clean.Trial {}
+    /// When the helper was last asked something, or while checking last heard from.
     asked_ns: u64 = 0
 }
 
@@ -68,7 +75,7 @@ pub fn App.models_turn(mut a: App, mut flow: tinydictate.flow.Flow)
 /// Changes when there is something new to draw.
 priv fn App.model_step(a: App) -> str {
     let .Some(j) = a.clean.fetch else { return a.clean.problem.clone() }
-    "${j.step} ${j.bytes / 4_000_000} ${a.clean.problem}"
+    "${j.step} ${j.bytes / STEP_BYTES} ${a.clean.problem}"
 }
 
 /// What is being done with a new model, or why it did not work. Our own words only, so it may be logged.
@@ -85,7 +92,7 @@ priv fn App.log_model(a: App, was: str) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 priv fn App.may_fetch_alone(a: App) -> bool needs { std.sys.Fs } {
-    a.clean.now.wants_builtin() && a.phase != Phase.Loading && a.phase != Phase.Unavailable && !a.busy() && std.perf.now_ns() >= a.clean.again_ns
+    a.clean.now.wants_builtin() && a.clean.spoiled < CLEAN_TROUBLES && a.phase != Phase.Loading && a.phase != Phase.Unavailable && !a.busy() && std.perf.now_ns() >= a.clean.again_ns
         && tinydictate.flow.knows_some_language(a.settings)
 }
 
@@ -94,7 +101,7 @@ priv fn file_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exi
 pub fn file_bytes(path: str) -> u64 needs { std.sys.Fs } { match (try std.sys.Fs.stat(path)) { .Ok(st) => st.len, .Err(_) => 0 } }
 
 pub fn App.remove_file(a: App, path: str) needs { std.sys.Fs, std.sys.Clock } {
-    if path != "" && file_there(path) && (try std.sys.Fs.remove(path)).is_err() { a.log(.SystemError { area: .Cleanup, code: 0 }) }
+    if path != "" && file_there(path) && (try std.sys.Fs.remove(path)).is_err() { a.log(.Trouble { area: .Cleanup, reason: "a model file could not be removed" }) }
 }
 
 /// Once after the start: files of downloads that were never finished, and of models that are gone.
@@ -145,6 +152,12 @@ priv fn App.no_model(mut a: App, why: str, alone: bool) {
     if alone { a.clean.again_ns = std.perf.now_ns() + AGAIN_NS }
 }
 
+/// The same once the model has arrived. Nobody asked for the usual one, so it is not tried for ever.
+priv fn App.spoil(mut a: App, j: ModelJob, why: str) {
+    if j.alone { a.clean.spoiled += 1 }
+    a.no_model(why, j.alone)
+}
+
 /// One step. False when it is over, well or not.
 priv fn App.advance_model(mut a: App, mut j: ModelJob, mut flow: tinydictate.flow.Flow) -> bool
     needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper, tinydictate.platform.Downloads }
@@ -183,28 +196,33 @@ priv fn load_text(now: tinydictate.platform.Download, alone: bool) -> str {
     }
 }
 
-/// Starts the helper on it. False when that fails.
-priv fn App.start_on(mut a: App, mut j: ModelJob, order: str) -> bool needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper } {
+/// Starts the helper on it. Returns why it could not, or "".
+priv fn App.start_on(a: App, mut j: ModelJob, order: str) -> str needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper } {
     j.helper = tinydictate.platform.Helper.start(a.helper_path()) catch { e => {
         a.log(.SystemError { area: .Cleanup, code: e.code })
-        a.no_model("The clean-up program could not be started.", j.alone)
-        return false
+        return "The clean-up program could not be started."
     } }
-    let _ = tinydictate.platform.Helper.send(j.helper, order)
-    true
+    j.asked_ns = std.perf.now_ns()
+    if tinydictate.platform.Helper.send(j.helper, order) { return "" }
+    tinydictate.platform.Helper.stop(j.helper)
+    a.log(.Trouble { area: .Cleanup, reason: "the clean-up program ended at once" })
+    "The clean-up program ended at once."
 }
 
 priv fn App.check_model(mut a: App, mut j: ModelJob) -> bool needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper } {
     j.step = .Checking
     j.bytes = 0
     let from = if j.path == "" { a.part_path(j.wanted) } else { j.path.clone() }
-    a.start_on(mut j, tinydictate.clean.prepare_order(from, j.wanted.sha256, a.small_path(j)))
+    let why = a.start_on(mut j, tinydictate.clean.prepare_order(from, j.wanted.sha256, a.small_path(j)))
+    if why != "" { a.spoil(j, why) }
+    why == ""
 }
 
 priv fn App.watch_check(mut a: App, mut j: ModelJob, mut flow: tinydictate.flow.Flow) -> bool
     needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper }
 {
     while tinydictate.platform.Helper.read(j.helper) is .Some(line) {
+        j.asked_ns = std.perf.now_ns()
         match tinydictate.clean.read_news(line) {
             .Checking { bytes } => { j.bytes = bytes }
             .Converting => { j.step = .Converting }
@@ -216,16 +234,25 @@ priv fn App.watch_check(mut a: App, mut j: ModelJob, mut flow: tinydictate.flow.
             _ => {}
         }
     }
+    if std.perf.now_ns() - j.asked_ns > (if j.step == .Converting { CONVERT_NS } else { CHECK_QUIET_NS }) {
+        a.give_up_check(j, check_trouble(j.step, true), false)
+        return false
+    }
     if tinydictate.platform.Helper.is_running(j.helper) { return true }
-    a.give_up_check(j, "The model could not be checked.", false)
+    a.give_up_check(j, check_trouble(j.step, false), false)
     false
+}
+
+priv fn check_trouble(step: tinydictate.flow.CleanStep, late: bool) -> str {
+    if step == .Converting { return if late { "Making the model smaller took too long." } else { "The model could not be made smaller." } }
+    if late { "Checking the model took too long." } else { "The model could not be checked." }
 }
 
 priv fn App.give_up_check(mut a: App, j: ModelJob, why: str, damaged: bool) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper } {
     tinydictate.platform.Helper.stop(j.helper)
     a.remove_file(a.small_path(j))
     if damaged { a.remove_file(a.part_path(j.wanted)) }
-    a.no_model(why, j.alone)
+    a.spoil(j, why)
 }
 
 /// The file is what it should be: into its place, into the list, and on to the trial.
@@ -239,9 +266,12 @@ priv fn App.keep_model(mut a: App, mut j: ModelJob, sha256: str, bytes: u64, mut
     if j.path == "" {
         let small = a.small_path(j)
         file = "${short_name(j.wanted.sha256)}${if small == "" { "" } else { "-q4" }}.gguf"
-        if small != "" { a.remove_file(part) } else if (try std.sys.Fs.rename(part, std.path.join(a.models_dir(), file))).is_err() {
-            a.no_model("The model could not be put in its place.", j.alone)
-            return false
+        if small == "" {
+            try { std.sys.Fs.rename(part, std.path.join(a.models_dir(), file))? } catch { e => {
+                a.log(.Trouble { area: .Cleanup, reason: std.sys.IoKind.message(e.kind) })
+                a.spoil(j, "The model could not be put in its place.")
+                return false
+            } }
         }
     }
     // The smaller version counts, not what it was made from.
@@ -250,17 +280,47 @@ priv fn App.keep_model(mut a: App, mut j: ModelJob, sha256: str, bytes: u64, mut
         name: j.wanted.name.clone(), speech: speech.clone(), source: j.wanted.source.clone(), file, own: if j.path == "" { 1 } else { 0 },
         bytes: (if there == 0 { bytes } else { there }).to_i64(), license: j.wanted.license.clone(),
     }
-    m.id = (try m.add(std.sys.Clock.wall().ns / 1_000_000)).ok() ?? 0
-    if m.id == 0 || (try flow.reload_cleaning()).is_err() { a.no_model("The model could not be added.", j.alone); return false }
+    try {
+        m.id = m.add(std.sys.Clock.wall().ns / 1_000_000)?
+        flow.reload_cleaning()?
+    } catch { e => {
+        a.log(.Trouble { area: .Database, reason: sql_reason(e) })
+        a.take_back(j, m, mut flow)
+        a.spoil(j, "The model could not be added.")
+        return false
+    } }
     j.fresh = true
     j.model = m
-    a.try_model(mut j)
+    let why = a.try_model(mut j)
+    if why != "" {
+        a.take_back(j, j.model, mut flow)
+        a.spoil(j, why)
+        return false
+    }
+    // Only now: until here another try goes on from what was downloaded.
+    if j.path == "" { a.remove_file(part) }
+    true
 }
 
-priv fn App.try_model(mut a: App, mut j: ModelJob) -> bool needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper } {
+/// Undoes `keep_model`. What was downloaded stays, so that the next try does not load it again.
+priv fn App.take_back(a: App, j: ModelJob, m: tinydictate.flow.CleanModel, mut flow: tinydictate.flow.Flow) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    if j.path == "" {
+        let (path, part) = (a.model_path(m), a.part_path(j.wanted))
+        // The download itself, when nothing smaller was made from it.
+        if !file_there(part) && (try std.sys.Fs.rename(path, part)).is_err() { a.log(.Trouble { area: .Cleanup, reason: "a model file could not be put back" }) }
+        a.remove_file(path)
+    }
+    if m.id == 0 { return }
+    try {
+        tinydictate.flow.unlist_model(m.id)?
+        flow.reload_cleaning()?
+    } catch { e => a.log(.Trouble { area: .Database, reason: sql_reason(e) }) }
+}
+
+/// Returns why it could not be tried, or "".
+priv fn App.try_model(a: App, mut j: ModelJob) -> str needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper } {
     j.step = .Trying
     j.trial = tinydictate.clean.Trial {}
-    j.asked_ns = std.perf.now_ns()
     a.start_on(mut j, tinydictate.clean.serve_order(a.model_path(j.model), speech_named(j.model.speech), 60))
 }
 
@@ -271,13 +331,15 @@ pub fn App.check_again(mut a: App, id: i64, mut flow: tinydictate.flow.Flow) nee
     a.clean.problem = ""
     let w = tinydictate.clean.Wanted { name: m.name.clone(), source: "", url: "", bytes: 0, sha256: "", license: "" }
     let job = ModelJob { wanted: w, path: a.model_path(m), model: m }
-    if a.try_model(mut job) { a.clean.fetch = .Some(job) }
+    let why = a.try_model(mut job)
+    if why == "" { a.clean.fetch = .Some(job) } else { a.no_model(why, false) }
 }
 
 priv fn App.ask_trial(a: App, mut j: ModelJob) needs { tinydictate.platform.Helper } {
     let _ = a
     j.asked_ns = std.perf.now_ns()
     if j.trial.sentence() is .Some(said) {
+        // When it is gone, `watch_trial` notices.
         let _ = tinydictate.platform.Helper.send(j.helper, tinydictate.clean.job_order(j.trial.at + 1, speech_named(j.model.speech), said))
     }
 }
@@ -306,11 +368,17 @@ priv fn App.watch_trial(mut a: App, mut j: ModelJob, mut flow: tinydictate.flow.
     false
 }
 
-priv fn App.end_trial(mut a: App, j: ModelJob, mut flow: tinydictate.flow.Flow) needs { sql.Db, tinydictate.platform.Helper } {
+priv fn App.end_trial(mut a: App, j: ModelJob, mut flow: tinydictate.flow.Flow) needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper } {
     tinydictate.platform.Helper.stop(j.helper)
     let fitness = j.trial.result()
-    let saved = (try tinydictate.flow.note_fitness(j.model.id, fitness.name(), j.trial.pace().to_i64())).is_ok() && (try flow.reload_cleaning()).is_ok()
-    if !saved { a.clean.problem = "The result of the check could not be saved." }
+    try {
+        tinydictate.flow.note_fitness(j.model.id, fitness.name(), j.trial.pace().to_i64())?
+        flow.reload_cleaning()?
+    } catch { e => {
+        a.log(.Trouble { area: .Database, reason: sql_reason(e) })
+        a.clean.problem = "The result of the check could not be saved."
+        return
+    } }
     flow.tell("${j.model.name}: ${std.text.lower(fitness.text())}, ${j.trial.pace()} ms a sentence")
 }
 
@@ -319,12 +387,13 @@ priv fn App.refuse_model(mut a: App, j: ModelJob, why: str, mut flow: tinydictat
     needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Helper }
 {
     tinydictate.platform.Helper.stop(j.helper)
-    a.no_model(why, false)
-    let done = if j.fresh {
-        if j.model.own == 1 { a.remove_file(a.model_path(j.model)) }
-        (try tinydictate.flow.forget_model(j.model)).is_ok()
-    } else { (try tinydictate.flow.note_fitness(j.model.id, tinydictate.clean.Fitness.Unfit.name(), 0)).is_ok() }
-    if !done || (try flow.reload_cleaning()).is_err() { a.log(.SystemError { area: .Database, code: 0 }) }
+    a.spoil(j, why)
+    if j.fresh && j.model.own == 1 { a.remove_file(a.model_path(j.model)) }
+    try {
+        if j.fresh { tinydictate.flow.forget_model(j.model)? } else { tinydictate.flow.note_fitness(j.model.id, tinydictate.clean.Fitness.Unfit.name(), 0)? }
+    } catch { e => a.log(.Trouble { area: .Database, reason: sql_reason(e) }) }
+    // Also after trouble: its file is gone, so it must not stay on the list.
+    if (try flow.reload_cleaning()) is .Err(e) { a.log(.Trouble { area: .Database, reason: sql_reason(e) }) }
 }
 
 /// The user's Cancel. What was already added stays.
@@ -337,9 +406,11 @@ pub fn App.stop_model(mut a: App, mut flow: tinydictate.flow.Flow)
     if j.step == .Trying || j.path != "" { return }
     a.remove_file(a.part_path(j.wanted))
     a.remove_file(a.small_path(j))
-    if tinydictate.clean.is_builtin(j.wanted.sha256) && ((try tinydictate.flow.decline_builtin()).is_err() || (try flow.reload_cleaning()).is_err()) {
-        a.log(.SystemError { area: .Database, code: 0 })
-    }
+    if !tinydictate.clean.is_builtin(j.wanted.sha256) { return }
+    try {
+        tinydictate.flow.decline_builtin()?
+        flow.reload_cleaning()?
+    } catch { e => a.log(.Trouble { area: .Database, reason: sql_reason(e) }) }
 }
 
 /// After the user removed a model from the list.

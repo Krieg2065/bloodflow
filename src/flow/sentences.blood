@@ -88,13 +88,22 @@ priv fn closes_sentence(run: str, slots: [Slot], lang: str) -> bool {
 
 /// Whether something written after `before` starts a sentence.
 priv fn starts_sentence(before: str, slots: [Slot], lang: str) -> bool {
-    let start = true
-    for run in runs_of(before) {
-        if is_blank_run(run) {
-            if run.contains("\n") { start = true }
-        } else if !word_of(run).core.is_empty() { start = closes_sentence(run, slots, lang) }
+    // From the end: the last word or line break decides, and a long text is not read again for every word.
+    let end = before.len()
+    while end > 0 {
+        let blank = is_blank(std.text.scalar_at(before, std.text.char_start_before(before, end)))
+        let from = end
+        while from > 0 {
+            let at = std.text.char_start_before(before, from)
+            if is_blank(std.text.scalar_at(before, at)) != blank { break }
+            from = at
+        }
+        let run = before[from..end].clone()
+        if blank { if run.contains("\n") { return true } }
+        else if !word_of(run).core.is_empty() { return closes_sentence(run, slots, lang) }
+        end = from
     }
-    start
+    true
 }
 
 /// A capital first letter, unless the first word has a spelling of its own, like iPhone or a.com.

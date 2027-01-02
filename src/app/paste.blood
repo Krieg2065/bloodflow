@@ -5,15 +5,16 @@ namespace tinydictate.app
 
 /// How long a program gets to fetch the text. It first works through every Backspace sent before, which takes a mail page
 /// seconds on a slow computer; a clipboard given back too early means that nothing is pasted and the words are gone.
-const FETCH_NS: i64 = 1_500_000_000
-const FETCH_KEY_NS: i64 = 30_000_000
-const FETCH_MOST_NS: i64 = 12_000_000_000
+const FETCH_NS: u64 = 1_500_000_000
+const FETCH_KEY_NS: u64 = 30_000_000
+const FETCH_MOST_NS: u64 = 12_000_000_000
 
-priv fn fetch_time(backspaces: u64) -> i64 { std.num.min(FETCH_NS + backspaces.to_i64() * FETCH_KEY_NS, FETCH_MOST_NS) }
+priv fn fetch_time(backspaces: u64) -> u64 { std.num.min(FETCH_NS + backspaces * FETCH_KEY_NS, FETCH_MOST_NS) }
 
-/// Our text is on the clipboard, and what was there before is kept.
+/// Our text is on the clipboard, and what was there before is kept. Since when is on the monotonic clock: the wall clock
+/// can be set while we wait.
 @derive(Copy)
-pub struct Pasted { stamp: u64, since_ns: i64, wait_ns: i64 = FETCH_NS }
+pub struct Pasted { stamp: u64, since_ns: u64, wait_ns: u64 = FETCH_NS }
 
 /// Line breaks as single spaces.
 pub fn on_one_line(text: str) -> str {
@@ -24,7 +25,7 @@ pub fn on_one_line(text: str) -> str {
 
 /// Turns what `screen` says is there into `text`.
 pub fn App.put_text(mut a: App, screen: tinydictate.core.LiveText, text: str, lines: bool) -> tinydictate.core.LiveText
-    needs { std.sys.Clock, tinydictate.platform.Typer, tinydictate.platform.Clip } fails { tinydictate.platform.PlatformError }
+    needs { tinydictate.platform.Typer, tinydictate.platform.Clip } fails { tinydictate.platform.PlatformError }
 {
     let after = screen.clone()
     let edit = if lines { after.edit_lines_to(text) } else { after.edit_to(on_one_line(text)) }
@@ -37,7 +38,7 @@ pub fn App.put_text(mut a: App, screen: tinydictate.core.LiveText, text: str, li
     if !edit.text.contains("\n") { tinydictate.platform.Typer.text(edit.text)?; return after }
     try {
         tinydictate.platform.Clip.put(edit.text)?
-        a.pasted = .Some(Pasted { stamp: tinydictate.platform.Clip.stamp(), since_ns: std.sys.Clock.wall().ns, wait_ns: fetch_time(edit.backspaces) })
+        a.pasted = .Some(Pasted { stamp: tinydictate.platform.Clip.stamp(), since_ns: std.perf.now_ns(), wait_ns: fetch_time(edit.backspaces) })
         tinydictate.platform.Clip.press(.Paste)?
     } catch { e => {
         tinydictate.platform.Clip.put_back()
@@ -52,10 +53,15 @@ priv fn App.borrow_clip(mut a: App) -> bool needs { tinydictate.platform.Clip } 
     // Still ours from the last text, so what was there before is kept already.
     if a.pasted is .Some(p) && p.stamp == tinydictate.platform.Clip.stamp() { return true }
     a.pasted = .None
-    if a.job is .Some(j) && j.step == .Pasting {
-        if tinydictate.platform.Clip.stamp() == j.stamp { tinydictate.platform.Clip.put_back() }
+    if a.job.clone() is .Some(j) && j.step == .Pasting {
         a.job = .None
+        // Likewise ours, from a transform.
+        if tinydictate.platform.Clip.stamp() == j.stamp { return true }
     }
+    // A transform waits for its copy, and has kept what was there before.
+    if a.job is .Some(j) && j.step == .Copying { return false }
+    // A copy that arrives between our text and the paste would be pasted instead.
+    if a.is_owed() { return false }
     tinydictate.platform.Clip.keep()
 }
 
@@ -67,15 +73,20 @@ pub fn App.return_clip(mut a: App) needs { tinydictate.platform.Clip } {
 }
 
 /// Once a turn: gives it back when the program has had time to fetch the text.
-pub fn App.mind_paste(mut a: App) needs { std.sys.Clock, tinydictate.platform.Clip } {
-    if a.pasted is .Some(p) && std.sys.Clock.wall().ns - p.since_ns >= p.wait_ns { a.return_clip() }
+pub fn App.mind_paste(mut a: App) needs { tinydictate.platform.Clip } {
+    if a.pasted is .Some(p) && std.perf.now_ns() - p.since_ns >= p.wait_ns { a.return_clip() }
 }
 
 /// Before the end.
 pub fn App.finish_paste(mut a: App) needs { std.sys.Clock, tinydictate.platform.Clip } {
+    if std.mem.replace(mut a.job, .None) is .Some(j) {
+        if j.step == .Copying { a.owe(j.stamp, j.step_ns) }
+        if j.step == .Pasting { a.pasted = .Some(Pasted { stamp: j.stamp, since_ns: j.step_ns }) }
+    }
+    while a.is_owed() { std.sys.Clock.sleep(std.time.millis(10)) }
     let .Some(p) = a.pasted else { return }
-    let left = p.wait_ns - (std.sys.Clock.wall().ns - p.since_ns)
-    if left > 0 { std.sys.Clock.sleep(std.time.millis(std.num.min(left, p.wait_ns) / 1_000_000)) }
+    let waited = std.perf.now_ns() - p.since_ns
+    if waited < p.wait_ns { std.sys.Clock.sleep(std.time.millis(((p.wait_ns - waited) / 1_000_000).to_i64())) }
     a.return_clip()
 }
 

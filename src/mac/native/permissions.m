@@ -10,6 +10,7 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <dlfcn.h>
+#import <signal.h>
 #import <stdatomic.h>
 #import <stdlib.h>
 #import <string.h>
@@ -23,6 +24,8 @@ static const NSTimeInterval kCheckEvery = 2.0;
 static const NSTimeInterval kCheckFor = 600.0;
 // Starting a process every two seconds for days would be a waste.
 static const NSTimeInterval kFreshCheckAtRest = 30.0;
+// It only asks one question. Without an answer by then it hangs, and no other check could ever start.
+static const NSTimeInterval kFreshCheckFor = 10.0;
 static NSString *const kSettingsApp = @"com.apple.systempreferences";
 
 static bool g_asked = false;
@@ -69,6 +72,12 @@ void td_mac_permission_ask(bool system) {
     }
 }
 
+// One that hangs may not listen to a polite request either.
+static void end_now(NSTask *task) {
+    pid_t pid = task.processIdentifier;
+    if (task.running && pid > 0) kill(pid, SIGKILL);
+}
+
 static void start_fresh_check(void) {
     NSURL *binary = NSBundle.mainBundle.executableURL;
     if (binary == nil) return;
@@ -82,7 +91,15 @@ static void start_fresh_check(void) {
         td_mac_wake();
     };
     atomic_store(&g_checking, true);
-    if (![task launchAndReturnError:nil]) atomic_store(&g_checking, false);
+    if (![task launchAndReturnError:nil]) {
+        atomic_store(&g_checking, false);
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kFreshCheckFor * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        // Ended this way, it counts as "not allowed" in the handler above.
+        end_now(task);
+    });
 }
 
 // macOS has no public call for this one. Without the private one the app only notices the silence.
@@ -96,12 +113,13 @@ bool td_mac_sound_refused(void) {
     return preflight != NULL && preflight(CFSTR("kTCCServiceAudioCapture"), NULL) == 1; // 0 allowed, 2 not decided.
 }
 
-// The paths are arguments, never part of the script. src/app/run.blood reads the variable.
+// The paths are arguments, never part of the script. src/app/run.blood reads the variable. Quitting can wait 15 seconds
+// for a meeting's last words; after a minute this one hangs, and opening it again only brings it to the front.
 bool td_mac_reopen(bool window) {
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
     task.arguments = @[
-        @"-c", @"while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open --env \"BLOODFLOW_REOPENED=$3\" \"$2\"",
+        @"-c", @"n=0; while [ $n -lt 600 ] && kill -0 \"$1\" 2>/dev/null; do sleep 0.1; n=$((n+1)); done; exec /usr/bin/open --env \"BLOODFLOW_REOPENED=$3\" \"$2\"",
         @"bloodflow-relaunch",
         [NSString stringWithFormat:@"%d", getpid()],
         NSBundle.mainBundle.bundlePath,

@@ -74,6 +74,8 @@ const LAG_KEPT_MS: i64 = 500
 const MOST_SILENCE_MS: i64 = 10_000
 /// How long to wait before trying a lost source again.
 const RETRY_NS: u64 = 3_000_000_000
+/// The same for lines that the database would not take.
+const SAVE_AGAIN_NS: u64 = 1_000_000_000
 const FILE_PIECE_MS: u64 = 1_000
 const FILE_AHEAD_MS: i64 = 20_000
 /// How long the last words may take without a sign of life. After that the meeting closes with what was heard.
@@ -223,12 +225,13 @@ pub fn missing_samples(have: i64, due_ms: i64) -> i64 {
     if behind < LAG_MS { 0 } else { std.num.min(behind - LAG_KEPT_MS, MOST_SILENCE_MS) * SAMPLES_MS }
 }
 
-priv fn App.feed_file(mut a: App, mut m: MeetingRun, mut r: tinydictate.core.Recognizer) needs { std.sys.Fs, std.sys.Clock } {
+priv fn App.feed_file(mut a: App, mut m: MeetingRun, mut r: tinydictate.core.Recognizer) needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell } {
     let .Some(f) = std.mem.replace(mut m.file, .None) else { return }
     if f.sent_ms < f.taken_ms + FILE_AHEAD_MS {
         let samples: Vec<f32> = []
-        let more = f.wav.next(FILE_PIECE_MS, mut samples) catch { _ => {
-            a.log(.SystemError { area: .Meeting, code: 0 })
+        let more = f.wav.next(FILE_PIECE_MS, mut samples) catch { e => {
+            a.log(.Trouble { area: .Meeting, reason: std.sys.IoKind.message(e.kind) })
+            tinydictate.platform.Shell.notify("The file was not read to its end", "It could not be read any further. Everything heard until then is saved.")
             false
         } }
         f.sent_ms += samples.len().to_i64() / SAMPLES_MS
@@ -347,29 +350,36 @@ const MOST_NAMED: u64 = 4
 const MUTED: str = "Only silence has come from the computer so far, though a program is using the loudspeaker. If you can hear the others, check in the system's privacy settings that BloodFlow may record the computer's sound."
 
 /// Everything about meetings that needs the database: new rows, lines, ends. A line that cannot be written now is
-/// tried again next turn, so that nothing is lost while the disk is full or busy.
+/// tried again a moment later, so that nothing is lost while the disk is full or busy.
 pub fn App.file_meeting(mut a: App, mut flow: tinydictate.flow.Flow)
     needs { sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell }
 {
     if a.meeting_wish is .Some(wish) && !(wish is .Stop) {
         let next = wish.clone()
         a.meeting_wish = .None
-        try { a.begin_meeting(next, mut flow)? } catch { _ => {
-            a.log(.SystemError { area: .Database, code: 0 })
+        try { a.begin_meeting(next, mut flow)? } catch { e => {
+            a.log(.Trouble { area: .Database, reason: sql_reason(e) })
             tinydictate.platform.Shell.notify("Recording not started", "The meeting could not be saved, so nothing is being recorded.")
         } }
     }
     if std.mem.replace(mut a.show_recording, false) && a.meeting is .Some(m) && !flow.shows_meeting(m.id) { flow.show_meeting(m.id) }
-    if a.meeting_news.len() == 0 { return }
+    if a.meeting_news.len() == 0 || std.perf.now_ns() < a.meeting_again_ns { return }
     let news = std.mem.replace(mut a.meeting_news, [])
     for i in 0..news.len() {
-        let saved = try { save_news(news[i])? }
-        if saved.is_err() {
+        if (try save_news(news[i])) is .Err(e) {
             for later in news[i..] { a.meeting_news.push(later.clone()) }
-            break
+            if !a.meeting_warned {
+                a.meeting_warned = true
+                a.log(.Trouble { area: .Database, reason: sql_reason(e) })
+                tinydictate.platform.Shell.notify("The meeting is not being saved", "BloodFlow cannot write its database. Is the disk full? ${if a.quit { "The last words may be missing." } else { "It keeps the words and tries again." }}")
+            }
+            a.meeting_again_ns = std.perf.now_ns() + SAVE_AGAIN_NS
+            return
         }
         flow.meeting_changed(match news[i] { .Line { id, .. } => id, .Ended { id, .. } => id })
     }
+    a.meeting_again_ns = 0
+    a.meeting_warned = false
 }
 
 priv fn save_news(n: MeetingNews) needs { sql.Db } fails { sql.Error } {
@@ -424,8 +434,8 @@ pub fn App.import_file(mut a: App, path: str, mut flow: tinydictate.flow.Flow) n
     let text = std.text.from_utf8_lossy(bytes.view_of())
     try {
         if tinydictate.flow.import_transcript(path, text, std.sys.Clock.wall().ns / 1_000_000)? is .Some(id) { flow.show_meeting(id) } else { flow.tell("There is no text in this file.") }
-    } catch { _ => {
-        a.log(.SystemError { area: .Database, code: 0 })
+    } catch { e => {
+        a.log(.Trouble { area: .Database, reason: sql_reason(e) })
         flow.tell("The transcript could not be saved.")
     } }
 }
@@ -442,6 +452,8 @@ pub fn App.leave_meeting(mut a: App, mut r: tinydictate.core.Recognizer, mut flo
         if r.wait(100) is .Some(event) { a.on_update(event) }
         a.file_meeting(mut flow)
     }
+    // The last chance, so it does not wait for its turn.
+    a.meeting_again_ns = 0
     a.file_meeting(mut flow)
 }
 

@@ -124,7 +124,7 @@ Layout, levels, websites and line breaks are in [formatting.md](formatting.md).
 - Any other GGUF model comes by Hugging Face link (one file, public, pinned to the commit that was looked at) or from the
   disk, where it stays. Eight sentences show whether it is suited. It gets our instructions through its chat template.
 - With OpenRouter or the AI provider the dictated text is sent there, and the page says so. No local model is started.
-- `tests/clean/*.tsv` with `src/clean/bench.blood` measures a model. "Meaning changed" must be 0.
+- `tests/clean/*.tsv` with `src/tools/bench.blood` measures a model. "Meaning changed" must be 0.
 
 ## Text pipeline after recognition
 

@@ -4,6 +4,7 @@
 //
 // Privacy: the code of any ordinary key other than the talk key is replaced before it is queued.
 #import <ApplicationServices/ApplicationServices.h>
+#import <Foundation/Foundation.h>
 #import <dispatch/dispatch.h>
 #import <pthread.h>
 #import <stdatomic.h>
@@ -34,6 +35,8 @@ static uint32_t g_wanted_key = 0;
 static bool g_wanted_swallow = false;
 static _Atomic bool g_stopping = false;
 static _Atomic bool g_dead = false;     // The tap thread ended on its own.
+static const NSTimeInterval kReviveEvery = 2.0;
+static NSTimeInterval g_next_revive = 0;     // Main thread: a listener that keeps dying is not started again before this.
 
 static void clear_locked(void) {
     g_head = 0;
@@ -197,6 +200,7 @@ int32_t td_mac_hotkey_start(uint32_t key_code, bool swallow) {
 void td_mac_hotkey_stop(void) {
     g_wanted = false;
     g_missing = false;
+    g_next_revive = 0;
     join_tap();
     pthread_mutex_lock(&g_lock);
     clear_locked();
@@ -211,8 +215,11 @@ uint32_t td_mac_hotkey_access(void) {
 
 bool td_mac_hotkey_next(uint32_t *kind, uint32_t *key_code, uint64_t *flags) {
     if (g_wanted && (!g_running || atomic_load(&g_dead))) {
-        // A listener that has just died is tried again at once, which also tells whether access is gone.
-        bool again = g_running || td_mac_permission_check();
+        // A listener that has just died is tried again at once, which also tells whether access is gone. One that
+        // dies over and over has to wait between tries.
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        bool again = g_running ? now >= g_next_revive : td_mac_permission_check();
+        if (again && g_running) g_next_revive = now + kReviveEvery;
         if (again) td_mac_show_locked(start_tap() != TD_OK);
     }
     pthread_mutex_lock(&g_lock);

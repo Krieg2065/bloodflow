@@ -49,7 +49,7 @@ pub fn on_languages(mut s: Flow, move msg: LanguagesMsg) {
 
 /// From the menu's "More Languages…".
 pub fn Flow.show_languages(mut s: Flow) needs { sql.Db } {
-    let _ = try s.open(.Settings)
+    if (try s.open(.Settings)).is_err() { s.tell(DATABASE_TROUBLE) }
     s.settings.languages = LanguagesState { all: true }
     s.stale = true
 }

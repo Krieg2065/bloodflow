@@ -1,8 +1,10 @@
 /// A helper program in memory.
 namespace tinydictate.app
 
+/// `Unloadable` prepares a model but cannot load it; `Fleeting` ends when it is to load it; `Shrinking` ends while it makes
+/// it smaller.
 @derive(Copy, Eq)
-pub enum FakeMood { Good, Silent, Crashing, Refusing }
+pub enum FakeMood { Good, Silent, Crashing, Refusing, Stillborn, Unloadable, Fleeting, Shrinking }
 
 pub struct FakeCleanState {
     mood: FakeMood = FakeMood.Good
@@ -30,9 +32,10 @@ pub layer FakeCleanLive: FakeClean {
 priv fn reply_to(s: FakeCleanState, line: str) -> str {
     let v = (try std.json.Value.parse(line)).ok() ?? std.json.Value.Null
     match tinydictate.clean.text_of(v, "do") {
-        "serve" => return if s.mood == .Refusing { "{\"failed\":\"kind\"}" } else { "{\"ready\":true,\"ms\":5}" }
+        "serve" => return if s.mood == .Refusing || s.mood == .Unloadable { "{\"failed\":\"kind\"}" } else { "{\"ready\":true,\"ms\":5}" }
         "prepare" => {
             if s.mood == .Refusing { return "{\"failed\":\"digest\"}" }
+            if s.mood == .Shrinking { return "{\"step\":\"converting\"}" }
             let digest = tinydictate.clean.text_of(v, "sha256")
             return "{\"done\":true,\"sha256\":\"${if digest == "" { "00ff" } else { digest }}\",\"bytes\":77}"
         }
@@ -53,7 +56,9 @@ pub layer FakeHelper: tinydictate.platform.Helper needs { FakeClean } {
     fn send(id: u64, line: str) -> bool {
         let s = FakeClean.view_state()
         if s.ended.contains(id) || s.stopped.contains(id) { return false }
+        if s.mood == .Stillborn || s.mood == .Fleeting && line.contains("\"serve\"") { s.ended.push(id); FakeClean.set_state(s); return false }
         s.lines.push(line.clone())
+        if s.mood == .Shrinking { s.ended.push(id) }
         if s.mood == .Crashing { s.ended.push(id) } else if s.mood != .Silent {
             let reply = reply_to(s, line)
             if reply != "" { s.waiting.push((id, reply)) }

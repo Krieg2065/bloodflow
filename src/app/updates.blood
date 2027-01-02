@@ -67,7 +67,7 @@ priv fn App.count_try(mut a: App, version: str) needs { std.sys.Fs, std.sys.Cloc
     a.updates.tries = if a.updates.tried == version { a.updates.tries + 1 } else { 1 }
     a.updates.tried = version.clone()
     let text = std.json.encode(TriedFile { version: version.clone(), tries: a.updates.tries })
-    if (try std.sys.Fs.write(std.path.join(a.dir, STATE_FILE), std.bytes.of_str(text))).is_err() { a.log(.SystemError { area: .Update, code: 0 }) }
+    if (try std.sys.Fs.write(std.path.join(a.dir, STATE_FILE), std.bytes.of_str(text))) is .Err(e) { a.log(.Trouble { area: .Update, reason: std.sys.IoKind.message(e.kind) }) }
 }
 
 pub fn App.update_status(a: App) -> tinydictate.flow.UpdateStatus {

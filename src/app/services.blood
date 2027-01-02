@@ -190,7 +190,7 @@ pub fn App.forget(mut a: App, everything: bool)
     a.term_edits = []
     a.forget_meetings()
     let words = tinydictate.core.vocabulary_path(a.dir)
-    if ((try std.sys.Fs.exists(words)).ok() ?? false) && (try std.sys.Fs.remove(words)).is_err() { a.log(.SystemError { area: .Vocabulary, code: 0 }) }
+    if ((try std.sys.Fs.exists(words)).ok() ?? false) && (try std.sys.Fs.remove(words)) is .Err(e) { a.log(.Trouble { area: .Vocabulary, reason: std.sys.IoKind.message(e.kind) }) }
     for provider in tinydictate.ai.PROVIDERS {
         if provider == .Off || provider == .Ollama { continue }
         if (try tinydictate.platform.Vault.remove(provider.key_name())) is .Err(e) { a.trouble(.Shell, "A key could not be deleted", e) }

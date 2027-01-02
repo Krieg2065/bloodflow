@@ -1,0 +1,213 @@
+/// Tables of odd input for the text rules and the transcript reader: what a recogniser or a file may bring besides
+/// ordinary sentences.
+namespace tinydictate.flow
+
+/// Every row, so that one run shows all that is wrong.
+priv fn wrong_rows(rules: Rules, cases: [(str, str)]) -> str {
+    let out = ""
+    for (said, wanted) in cases {
+        let got = rules.apply_in(said, .Other, "en")
+        if got != wanted { out.push("\n[$said] gave [$got], not [$wanted]") }
+    }
+    out
+}
+
+test "edge cases: numbers and times mixed in one sentence" {
+    let cases: [(str, str); 42] = [
+        ("At nine thirty a.m. we sold twenty five percent for one thousand two hundred dollars.", "At 9:30 a.m. we sold 25% for $1,200."),
+        ("Meet at seven forty five p.m., bring twenty five dollars.", "Meet at 7:45 p.m., bring $25."),
+        ("From three thirty to four forty five", "From 3:30 to 4:45"),
+        ("At 10:30 p.m. twenty five people came.", "At 10:30 p.m. 25 people came."),
+        ("In nineteen eighty four, twenty people came.", "In 1984, twenty people came."),
+        ("It costs three point five million dollars.", "It costs 3.5 million dollars."),
+        // Both ends of a stretch of time are written alike.
+        ("Between three thirty and four fifteen p.m. we rest.", "Between 3:30 and 4:15 p.m. we rest."),
+        ("It runs three thirty to four fifteen p.m. today.", "It runs 3:30 to 4:15 p.m. today."),
+        ("Between three thirty and four fifteen people came.", "Between three thirty and four fifteen people came."),
+        // The recogniser writes some numbers itself.
+        ("Come at 4 thirty p.m. please.", "Come at 4:30 p.m. please."),
+        ("Come at 4 thirty.", "Come at 4:30."),
+        ("Come at 12 oh five a.m. please.", "Come at 12:05 a.m. please."),
+        ("After 4 thirty people came.", "After 4 thirty people came."),
+        ("We live at 4 twenty Elm Street.", "We live at 4 twenty Elm Street."),
+        ("Come at 14 thirty.", "Come at 14 thirty."),
+        // Two numbers in a row, the first in digits: no time.
+        ("At 4 fifty dollars.", "At 4 fifty dollars."),
+        ("At 4 twenty five dollars.", "At 4 twenty five dollars."),
+        ("We live at 4 twenty five Elm Street.", "We live at 4 twenty five Elm Street."),
+        ("We live at 4 oh five Elm Street.", "We live at 4 oh five Elm Street."),
+        ("After 4 thirty five people came.", "After 4 thirty five people came."),
+        ("Around 1 twenty over eighty", "Around 1 twenty over eighty"),
+        ("It was 1 twenty five over eighty five today.", "It was 1 twenty five over 85 today."),
+        ("It was one twenty five over eighty five today.", "It was one twenty five over 85 today."),
+        ("Come at 4 thirty five.", "Come at 4:35."),
+        // Versions and fractions.
+        ("Use version three point one point four today.", "Use version 3.1.4 today."),
+        ("Use version two point oh today.", "Use version 2.0 today."),
+        ("It fell by point five percent.", "It fell by 0.5%."),
+        ("It is only point two five degrees.", "It is only 0.25 degrees."),
+        ("It is only point five dollars.", "It is only $0.5."),
+        ("It is only zero point five dollars.", "It is only $0.5."),
+        ("It is about point two five euros.", "It is about €0.25."),
+        // A fraction has one point; what this means nobody knows.
+        ("It fell by point five point two percent.", "It fell by point 5.2%."),
+        ("It fell by three point five percent.", "It fell by 3.5%."),
+        ("At this point, point five percent is fine.", "At this point, point 5% is fine."),
+        ("At this point five percent of them agree.", "At this point 5% of them agree."),
+        ("It fell by zero point five percent.", "It fell by 0.5%."),
+        // Percentages are always digits, so the first of two is as well.
+        ("It fell by five or six percent.", "It fell by 5 or 6%."),
+        ("Wait two or three hours.", "Wait two or three hours."),
+        ("It rose from two to five percent.", "It rose from 2 to 5%."),
+        ("nine hundred ninety nine thousand nine hundred ninety nine", "999,999"),
+        ("A twenty-five-year-old tree", "A twenty-five-year-old tree"),
+        ("Ten, twenty, thirty.", "Ten, twenty, thirty."),
+    ]
+    assert wrong_rows(Rules { cleanup: true }, cases) == ""
+}
+
+test "edge cases: punctuation" {
+    let cases: [(str, str); 30] = [
+        ("(twenty five percent)", "(25%)"),
+        ("“twenty five percent”", "“25%”"),
+        ("twenty five percent, thirty percent; forty percent...", "25%, 30%; 40%..."),
+        ("It costs twenty-five dollars!", "It costs $25!"),
+        ("hello , world", "Hello, world"),
+        ("hello ,world", "Hello, world"),
+        ("is it you ?yes ;it is", "Is it you? Yes; it is"),
+        // Only one sign between two words, and the stronger one.
+        ("hello, ,world", "Hello, world"),
+        ("hello. ,world", "Hello. World"),
+        ("hello… ,world", "Hello… world"),
+        ("is it you, ?yes", "Is it you? Yes"),
+        ("come at 7 p.m. ,then eat", "Come at 7 p.m., then eat"),
+        // An exclamation mark may begin a word.
+        ("if !ready then stop", "If !ready then stop"),
+        ("use !important here", "Use !important here"),
+        ("stop ! now", "Stop! Now"),
+        ("use ,!important here", "Use ,!important here"),
+        ("the plan ,um works", "The plan, works"),
+        ("use .net and .5", "Use .net and .5"),
+        ("what ?! no", "What?! No"),
+        ("wait... what", "Wait... what"),
+        ("hello - world — now", "Hello - world — now"),
+        ("the “the” the", "The “the” the"),
+        ("www.example.com. hello", "www.example.com. hello"),
+        ("twenty five percent comma thirty percent period", "25%, 30%."),
+        ("at seven thirty p.m. new line bring it", "At 7:30 p.m.\nBring it"),
+        ("comma comma comma", "Comma,"),
+        ("- - -", "- - -"),
+        ("?!", "?!"),
+        ("...", "..."),
+        ("¿qué? ¡sí!", "¿Qué? ¡Sí!"),
+    ]
+    assert wrong_rows(Rules { cleanup: true }, cases) == ""
+}
+
+test "edge cases: nothing, and next to nothing" {
+    let cases: [(str, str); 13] = [
+        ("", ""), (" ", ""), ("\t", ""), ("\n", "\n"), ("um", ""), ("Um, uh, er.", ""), (".", "."), ("\"", "\""), ("()", "()"), ("a", "A"), ("Scratch that.", "Scratch that."), ("point", "Point"), ("\u{200b}", "\u{200b}"),
+    ]
+    assert wrong_rows(Rules { cleanup: true }, cases) == ""
+    // No kind of program, style or language may stumble over them.
+    for (said, _) in cases {
+        for style in [WritingStyle.Off, WritingStyle.Formal, WritingStyle.Casual, WritingStyle.VeryCasual] {
+            let r = Rules { cleanup: true, level: .Medium, personal: style, work: style, email: style, other: style }
+            for kind in [AppKind.Personal, AppKind.Work, AppKind.Email, AppKind.Prompt, AppKind.Document, AppKind.Other] {
+                for lang in ["", "en", "de", "fr", "ru", "ja", "xx"] { assert r.apply_in(said, kind, lang).len() <= said.len() + 1 }
+            }
+        }
+    }
+}
+
+test "edge cases: letters, accents and signs beyond ASCII" {
+    let cases: [(str, str); 11] = [
+        ("hello 👍. twenty five percent 👍", "Hello 👍. 25% 👍"),
+        ("👨‍👩‍👧 family", "👨‍👩‍👧 Family"),
+        ("hello 👍 um great", "Hello 👍 great"),
+        ("e\u{301}cole is out. e\u{301}cole", "E\u{301}cole is out. E\u{301}cole"),
+        ("ñandú. ñandú ñandú", "Ñandú. Ñandú"),
+        ("it’s it’s fine", "It’s fine"),
+        ("hello\u{a0}world", "Hello world"),
+        ("中文。中文", "中文。中文"),
+        ("\u{301} hello", "\u{301} hello"),
+        ("twenty five\u{a0}percent", "25%"),
+        ("\u{fffd} twenty five percent", "\u{fffd} 25%"),
+    ]
+    assert wrong_rows(Rules { cleanup: true }, cases) == ""
+    // A private sign is what the rules mark finished text with: such text is left alone.
+    assert Rules { cleanup: true }.apply("um \u{F0000} the the", .Other) == "um \u{F0000} the the"
+}
+
+test "edge cases: one letter is no word in capitals" {
+    for one in ["", "I", "Я", "É", "Ї"] { assert !is_all_capitals(one) }
+    for word in ["UN", "ЯК", "ÉT"] { assert is_all_capitals(word) }
+    for word in ["Як", "я"] { assert !is_all_capitals(word) }
+    // The word that takes the place of "Я" takes its capital too.
+    assert word_text(without_words([word_of("Я"), word_of("иду"), word_of("мы"), word_of("идём")], 0, 2)[0]) == "Мы"
+}
+
+test "edge cases: a long dictation takes no longer per word than a short one" {
+    let said = ""
+    let wanted = ""
+    for i in 0..3_000 {
+        if i > 0 { said.push(" "); wanted.push(" ") }
+        said.push("um the boat number$i left at seven thirty p.m. with Ana and and twenty five dollars.")
+        wanted.push("The boat number$i left at 7:30 p.m. with Ana and $25.")
+    }
+    let r = Rules { cleanup: true, terms: [Term { text: "BloodFlow", added_s: 0 }] }
+    assert r.apply_in(said, .Prompt, "en").len() > 0
+    assert r.tidied(said, "en") == wanted
+}
+
+test "edge cases: one endless word" {
+    for part in ["twenty-", "a.", "don't", "👍", "é", "1,"] {
+        let said = ""
+        for _ in 0..20_000 { said.push(part) }
+        assert Rules { cleanup: true, terms: [Term { text: "BloodFlow", added_s: 0 }] }.apply_in(said, .Other, "en").len() >= said.len()
+    }
+}
+
+priv fn cues_shown(text: str) -> str {
+    let out = ""
+    for c in parse_transcript(text) { out.push("[${c.at_ms}-${c.end_ms} ${c.speaker}:${c.text}]") }
+    out
+}
+
+test "edge cases: empty and malformed transcripts" {
+    let cases: [(str, str); 48] = [
+        ("", ""), ("\u{feff}", ""), (" \n\t\n", ""),
+        // A recording in which nobody spoke.
+        ("WEBVTT\n", ""), ("WEBVTT\n\n00:01 --> 00:02\n\n", ""), ("1\n00:00:01,000 --> 00:00:02,000\n\n", ""),
+        ("-->", "[0-0 :-->]"), ("I think A --> B is good", "[0-0 :I think A --> B is good]"), ("x --> y\nthen", "[0-0 :x --> y][0-0 :then]"),
+        ("00:01 --> 00:02\n\nAfter a gap", "[0-0 :After a gap]"),
+        ("00:01 --> 00:02\nHi", "[1000-2000 :Hi]"), ("00:01.000-->00:02.000\nHi", "[1000-2000 :Hi]"), ("\u{feff}WEBVTT\r\n\r\n00:01 --> 00:02\r\nHi", "[1000-2000 :Hi]"),
+        // Settings after a tab or a hard space.
+        ("00:01.000 --> 00:02.000\talign:start\nHi", "[1000-2000 :Hi]"), ("00:01 --> 00:02\u{a0}\nHi", "[1000-2000 :Hi]"),
+        // Fractions of any length.
+        ("00:01.5 --> 00:02.25\nHi", "[1500-2250 :Hi]"), ("00:01.123456 --> 00:02.987654\nHi", "[1123-2987 :Hi]"),
+        // No empty line between cues, and a line that only looks like the next number.
+        ("1\n00:01 --> 00:02\nHi.\n2\n00:08 --> 00:09\nYes", "[1000-2000 :Hi.][8000-9000 :Yes]"), ("1\n00:01 --> 00:02\nIt is\n7\n00:08 --> 00:09\nYes", "[1000-2000 :It is 7][8000-9000 :Yes]"),
+        // Times that overlap or go backwards.
+        ("00:01 --> 00:09\nLong\n\n00:02 --> 00:03\nshort", "[1000-9000 :Long short]"), ("00:05 --> 00:01\nHi", "[5000-5000 :Hi]"),
+        // Not every < is a tag.
+        ("00:01 --> 00:02\na < b and c > d", "[1000-2000 :a < b and c > d]"), ("00:01 --> 00:02\nI <3 you", "[1000-2000 :I <3 you]"), ("00:01 --> 00:02\nI <3 you > me", "[1000-2000 :I <3 you > me]"),
+        ("00:01 --> 00:02\nx<y and y>z", "[1000-2000 :x<y and y>z]"), ("00:01 --> 00:02\na <b and <b>hi</b>", "[1000-2000 :a <b and hi]"), ("00:01 --> 00:02\na </ b and c > d", "[1000-2000 :a </ b and c > d]"),
+        ("00:01 --> 00:02\na <> b </> c", "[1000-2000 :a <> b </> c]"), ("00:01 --> 00:02\na <b\nc> d", "[1000-2000 :a <b c> d]"),
+        ("00:01 --> 00:02\n<font color=\"#fff\"><I>Hi</I></font> <lang en>you</lang> <ruby>a<rt>b</rt></ruby>", "[1000-2000 :Hi you ab]"),
+        ("00:01 --> 00:02\n<v\tAna>Hi", "[1000-2000 Ana:Hi]"), ("00:01 --> 00:02\n<v.loud\tAna Lee>Hi</v>", "[1000-2000 Ana Lee:Hi]"),
+        // A point without digits after it is no time.
+        ("00:01. --> 00:02.\nHi", "[0-0 :00:01. --> 00:02.][0-0 :Hi]"), ("00:01, --> 00:02\nHi", "[0-0 :00:01, --> 00:02][0-0 :Hi]"),
+        // Headers, notes and styles are not speech, but only in WebVTT.
+        ("WEBVTT - Meeting Notes\n\n00:01 --> 00:02\n\n", ""), ("WEBVTT\tTitle\n", ""), ("WEBVTT\n\nNOTE\nmade by\na machine\n\nSTYLE\n::cue { color: red }\n\n00:01 --> 00:02\n", ""),
+        ("WEBVTT\n\nNOTE made by a machine\n\nHello", "[0-0 :Hello]"), ("WEBVTT\nNOTE\tx", ""), ("WEBVTTX\n\nNOTE this", "[0-0 :WEBVTTX][0-0 :NOTE this]"),
+        ("NOTE this down\n\nSTYLE", "[0-0 :NOTE this down][0-0 :STYLE]"), ("WEBVTT\n\nHello\nNOTE this", "[0-0 :Hello][0-0 :NOTE this]"),
+        ("00:01 --> 00:02\n<b>Hi</b> <00:01.500><c.red>you</c>", "[1000-2000 :Hi you]"), ("00:01 --> 00:02\n<v.loud Ana Lee>Hi", "[1000-2000 Ana Lee:Hi]"), ("00:01 --> 00:02\n<v Ana", "[1000-2000 :<v Ana]"),
+        ("00:01 --> 00:02\n&quot;Hi&quot;, it&#39;s &amp;quot;", "[1000-2000 :\"Hi\", it's &quot;]"),
+        ("00:01 --> 00:02\nПривет\n\n00:02 --> 00:03\n👍", "[1000-3000 :Привет 👍]"),
+        ("99999999999999999999:00 --> 1:00\nHi", "[0-0 :99999999999999999999:00 --> 1:00][0-0 :Hi]"),
+    ]
+    let wrong = ""
+    for (text, wanted) in cases { if cues_shown(text) != wanted { wrong.push("\n[$text] gave ${cues_shown(text)}, not $wanted") } }
+    assert wrong == ""
+}

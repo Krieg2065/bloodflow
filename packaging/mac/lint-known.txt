@@ -1,0 +1,37 @@
+1 large_copy_struct tinydictate.flow.Palette
+1 manual_for_else tinydictate.flow.mark_at
+1 needless_clone tinydictate.app.App.warm_up
+1 needless_clone tinydictate.app.a language is fetched, ticked and used; one the engine cannot open goes again
+1 needless_clone tinydictate.lang.a good file is unpacked, a bad one leaves nothing
+1 needless_clone tinydictate.lang.packs are fetched one after the other, checked and removed again
+1 needless_clone tinydictate.probe.packs
+1 silent_catch tinydictate.app.App.import_file
+1 silent_catch tinydictate.assistant.consult
+2 silent_catch tinydictate.lang.pour
+1 silent_try_discard tinydictate.assistant.ask_app
+1 silent_try_discard tinydictate.assistant.clear_mail
+1 silent_try_discard tinydictate.assistant.collect
+5 silent_try_discard tinydictate.flow.demo.enter
+1 silent_try_discard tinydictate.lang.Library.open
+2 silent_try_discard tinydictate.lang.unpack
+1 swappable_str_params tinydictate.assistant.consult
+1 unmarked_copy tinydictate.asr.PackReader
+1 unmarked_copy tinydictate.clean.Trial
+1 unmarked_copy tinydictate.flow.Count
+1 unmarked_copy tinydictate.flow.Opener
+1 unmarked_copy tinydictate.flow.Words
+1 unmarked_copy tinydictate.platform.ShellEvent
+1 unused_fails tinydictate.flow.Flow.on_fetched
+1 unused_fails tinydictate.flow.Flow.on_picked
+1 unused_needs tinydictate.app.App.ask_model
+1 unused_needs tinydictate.app.App.copy_last
+1 unused_needs tinydictate.app.App.fetch_model
+1 unused_needs tinydictate.app.App.follow_cleaning
+1 unused_needs tinydictate.app.App.insert_later
+1 unused_needs tinydictate.app.App.look_around
+1 unused_needs tinydictate.app.App.may_fetch_alone
+1 unused_needs tinydictate.app.App.update_turn
+1 unused_needs tinydictate.app.first_words
+2 unused_needs tinydictate.app.paste_probe.run
+1 unused_needs tinydictate.flow.Flow.on_picked
+1 unwired_export tinydictate.core.Edit.is_empty

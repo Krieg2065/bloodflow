@@ -38,6 +38,8 @@ pub enum LogEvent {
     /// The talk key is being listened for.
     TalkKeyReady
     SystemError { area: LogArea, code: i64 }
+    /// The same where there is a reason instead of a code: the name of a database or file error, never a path.
+    Trouble { area: LogArea, reason: str }
 }
 
 /// Appends one line. Returns false when it couldn't; a failing log must not stop a dictation.
@@ -82,11 +84,12 @@ priv fn log_line(event: LogEvent) -> str {
             "meeting recorded audioMs=$audio_ms micPeak=$mic_peak soundPeak=$sound_peak lines=$lines",
         .TalkKeyReady => "talk key ready",
         .SystemError { area, code } => "system error area=${bare("$area")} code=$code",
+        .Trouble { area, reason } => "system error area=${bare("$area")} reason=${one_line(reason)}",
     }
 }
 
 /// `Shell` for `LogArea.Shell`.
-priv fn bare(name: str) -> str {
+pub fn bare(name: str) -> str {
     let dot = name.find(".") ?? return name.clone()
     name[(dot + 1)..].clone()
 }

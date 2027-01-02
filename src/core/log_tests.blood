@@ -8,8 +8,9 @@ test "log lines hold counts and codes" {
         assert write_log("logs", .SystemError { area: .Microphone, code: -5 })
         assert write_log("logs", .VocabularyLoaded { status: .Missing, terms: 0 })
         assert write_log("logs", .DictationStopped { generation: 3, reason: .FocusChanged })
+        assert write_log("logs", .Trouble { area: .Database, reason: bare("Error.Busy") })
         let lines = std.sys.Fs.read_text("logs/BloodFlow.log")?.trim().lines()
-        assert lines.len() == 6
+        assert lines.len() == 7 && lines[6].ends_with("system error area=Database reason=Busy")
         assert lines[0].starts_with("1970-01-01T00:00:00") && lines[0].ends_with(" started")
         assert lines[1].ends_with("dictation 2 finished audioMs=900 characters=12 decodeMs=80")
         assert lines[2].ends_with("engine error: bad file")

@@ -1,0 +1,317 @@
+/// Programs that are busy for a moment: what the user has on the clipboard, selected or said must not be lost to that.
+namespace tinydictate.app
+
+/// A transform of "bad words" whose shortcut was just pressed in a busy program.
+priv fn asked_while_busy(dir: str) -> (App, tinydictate.flow.Flow)
+    needs {
+        sql.Db, std.sys.Fs, std.sys.Clock, Fake, FakeSystem, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell,
+        tinydictate.platform.Typer, tinydictate.platform.Dialogs, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Clip, tinydictate.platform.Chords,
+        tinydictate.platform.Downloads,
+    } fails { sql.Error }
+{
+    let (a, flow) = ready(dir, "bad words")?
+    a.trade(mut flow)
+    program_busy()
+    hit(0)
+    a.trade(mut flow)
+    (a, flow)
+}
+
+test "a program that is busy for 0.8 s when the answer is pasted still gets the answer" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-slow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = ready(dir.path(), "bad words")?
+        a.trade(mut flow)
+        hit(0)
+        turns(mut a, mut flow, 5)
+        program_busy()
+        answer(200, ANSWER)
+        turns(mut a, mut flow, 800)
+        assert Fake.peek().document == "Dear A, bad words Bye" && Fake.peek().clipboard == "Better words."
+        catch_up()
+        assert Fake.peek().document == "Dear A, Better words. Bye"
+        turns(mut a, mut flow, 800)
+        assert Fake.peek().clipboard == "mine" && a.job is .None
+    }
+}
+
+test "leaving right after a transform was pasted gives the clipboard back" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-slow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = ready(dir.path(), "bad words")?
+        a.trade(mut flow)
+        hit(0)
+        turns(mut a, mut flow, 5)
+        answer(200, ANSWER)
+        turns(mut a, mut flow, 5)
+        assert Fake.peek().clipboard == "Better words."
+        a.finish_paste()
+        assert Fake.peek().clipboard == "mine"
+    }
+}
+
+test "a copy that arrives after 0.7 s does not cost the clipboard" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-slow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = asked_while_busy(dir.path())?
+        turns(mut a, mut flow, 750)
+        assert a.job is .None && Fake.peek().notes.len() == 1 && a.owed is .Some(_)
+        catch_up()
+        assert Fake.peek().clipboard == "bad words"
+        a.trade(mut flow)
+        assert Fake.peek().clipboard == "mine" && a.owed is .None
+        // What the user copies afterwards is theirs.
+        tinydictate.platform.Clip.put("new")?
+        turns(mut a, mut flow, 5)
+        assert Fake.peek().clipboard == "new"
+    }
+}
+
+test "a copy that arrives after cancelling or under a dictation does not cost the clipboard" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        for dictating in [false, true] {
+            let dir = std.test.TempDir.with_prefix("td-slow")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let (a, flow) = asked_while_busy(dir.path())?
+            if dictating { a.current.generation = 1 } else { hit(0) }
+            a.trade(mut flow)
+            // The keys of the second press are reported late.
+            if !dictating { a.user_input() }
+            a.trade(mut flow)
+            assert a.job is .None && Fake.peek().clipboard == "mine"
+            catch_up()
+            a.trade(mut flow)
+            assert Fake.peek().clipboard == "mine" && a.owed is .None
+        }
+    }
+}
+
+test "the shortcut pressed again while the first copy is still on its way keeps the clipboard through both" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-slow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = asked_while_busy(dir.path())?
+        for _ in 0..2 {
+            hit(0)
+            a.trade(mut flow)
+        }
+        let s = FakeSystem.look()
+        assert s.todo.len() == 2
+        // One after the other, with a turn in between.
+        for _ in 0..2 {
+            obey(.Copy)
+            a.trade(mut flow)
+            assert Fake.peek().clipboard == "mine"
+        }
+        assert a.owed is .None && FakeSystem.look().sent.len() == 1
+    }
+}
+
+test "what the user copies after a transform found nothing selected is never replaced" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-slow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = ready(dir.path(), "")?
+        a.trade(mut flow)
+        hit(0)
+        turns(mut a, mut flow, 750)
+        assert a.owed is .Some(_)
+        a.user_input()
+        tinydictate.platform.Clip.put("the user's newer copy")?
+        turns(mut a, mut flow, 5)
+        assert Fake.peek().clipboard == "the user's newer copy" && a.owed is .None
+    }
+}
+
+test "a dictation with line breaks does not use the clipboard while a copy may still arrive" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-slow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = asked_while_busy(dir.path())?
+        hit(0)
+        a.trade(mut flow)
+        FakeSystem.set(FakeSystemState { busy: false, todo: [], ..FakeSystem.look() })
+        let d = Fake.peek()
+        d.document = ""
+        Fake.poke(d)
+        let blank = tinydictate.core.LiveText.new(tinydictate.core.EraseUnit.host())
+        let _ = a.put_text(blank, "one\ntwo ", true)?
+        assert Fake.peek().document == "one two" && a.pasted is .None
+        let .Some(o) = a.owed else { assert false; return }
+        a.owed = .Some(Owed { since_ns: o.since_ns - FETCH_NS, ..o })
+        let pressed = FakeSystem.look().pressed.len()
+        let _ = a.put_text(blank, "three\nfour", true)?
+        assert FakeSystem.look().pressed.len() == pressed + 1 && a.pasted is .Some(_) && a.owed is .None
+        a.return_clip()
+        assert Fake.peek().clipboard == "mine"
+    }
+}
+
+test "an insert or an undo with line breaks leaves the clipboard to a transform that waits for its copy" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        for undoing in [false, true] {
+            let dir = std.test.TempDir.with_prefix("td-slow")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let (a, flow) = asked_while_busy(dir.path())?
+            let d = Fake.peek()
+            d.front = tinydictate.platform.FrontApp { name: "Mail", id: "com.apple.mail" }
+            d.document = if undoing { "typed" } else { "" }
+            Fake.poke(d)
+            let (pressed, asked) = (FakeSystem.look().pressed.len(), FakeSystem.look().sent.len())
+            let here = tinydictate.platform.Typer.focus()
+            let now = std.perf.now_ns()
+            if undoing {
+                let screen = tinydictate.core.LiveText.new(tinydictate.core.EraseUnit.host())
+                let _ = screen.edit_to("typed")
+                a.done = .Some(Done { focus: here, revision: a.revision, before: "one\ntwo", screen: .Some(screen) })
+                a.undo = .Some(Undoing { until_ns: now + BACK_WAIT_NS, since_ns: now - STEADY_NS })
+                a.try_undo(mut flow)
+                assert a.undo is .None
+            } else {
+                a.insert = .Some(Insert { text: "one\ntwo", home: 0, seen: here, since_ns: now - SETTLE_NS, next_ns: now, until_ns: now + GIVE_UP_NS })
+                a.try_insert()
+                assert a.insert is .None
+            }
+            assert Fake.peek().document == "one two" && Fake.peek().clipboard == "mine"
+            assert FakeSystem.look().pressed.len() == pressed && a.pasted is .None
+            assert a.job is .Some(j) && j.step == .Copying
+            // The transform still gets its own text, and the clipboard comes back.
+            catch_up()
+            a.trade(mut flow)
+            let sent = FakeSystem.look().sent
+            assert sent.len() == asked + 1 && sent[asked].body.contains("bad words") && Fake.peek().clipboard == "mine"
+        }
+    }
+}
+
+test "on Windows a shortcut held for 0.8 s still copies, and the clipboard comes back" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-slow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = ready(dir.path(), "bad words")?
+        a.trade(mut flow)
+        let s = FakeSystem.look()
+        s.held_ms = 800
+        FakeSystem.set(s)
+        program_busy()
+        hit(0)
+        // The copy itself is quick, but it begins only when the keys are up.
+        turns(mut a, mut flow, 20)
+        assert a.job is .Some(j) && j.step == .Copying && Fake.peek().notes.len() == 0
+        catch_up()
+        a.trade(mut flow)
+        assert FakeSystem.look().sent.len() == 1 && Fake.peek().clipboard == "mine" && Fake.peek().notes.len() == 0
+    }
+}
+
+priv fn silent(on: bool) needs { Fake } {
+    let s = Fake.peek()
+    s.silent = on
+    Fake.poke(s)
+}
+
+priv fn dictating(mut a: App) needs { Fake, tinydictate.platform.Typer } {
+    let s = Fake.peek()
+    s.document = ""
+    Fake.poke(s)
+    a.joins.clear()
+    a.phase = Phase.Finalizing
+    a.current = Current { generation: 1, revision: a.revision, target: .Some(tinydictate.platform.Typer.focus()) }
+}
+
+test "a program that does not answer once does not stop the typing, and nothing is typed until it answers" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-slow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = App.load(dir.path())
+        // Busy in the middle, and busy already when the key was pressed.
+        for from_start in [false, true] {
+            silent(from_start)
+            dictating(mut a)
+            assert from_start || a.show("one")
+            silent(true)
+            assert !a.show("one two") && !a.current.detached
+            assert Fake.peek().document == if from_start { "" } else { "one" }
+            silent(false)
+            assert a.show("one two three") && Fake.peek().document == "one two three"
+            a.settle()
+        }
+    }
+}
+
+test "the final text waits for a busy program, and is kept when that never answers" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-slow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = App.load(dir.path())
+        dictating(mut a)
+        assert a.show("One")
+        silent(true)
+        a.complete(1, "One two.", "One two.", 9)
+        a.mind_ready(false)
+        assert a.busy() && a.finished.len() == 0 && Fake.peek().document == "One"
+        silent(false)
+        a.mind_ready(false)
+        assert !a.busy() && a.finished.len() == 1 && Fake.peek().document == "One two." && Fake.peek().notes.len() == 0
+        dictating(mut a)
+        silent(true)
+        a.complete(1, "Three four.", "Three four.", 9)
+        a.mind_ready(true)
+        assert !a.busy() && a.finished.len() == 2 && Fake.peek().document == ""
+        assert a.last_transcript == "Three four." && Fake.peek().notes == ["Dictation kept"]
+    }
+}
+
+test "a real move still stops the typing, also right after the program was busy" {
+    provide { std.sys.Host, Desktop } {
+        let dir = std.test.TempDir.with_prefix("td-slow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let a = App.load(dir.path())
+        for how in 0..4 {
+            dictating(mut a)
+            assert a.show("one")
+            silent(true)
+            assert !a.show("one two")
+            let s = Fake.peek()
+            if how == 0 { s.window += 1 }
+            // Another program is known at once, even if it is busy too.
+            if how == 1 { s.process += 1 }
+            if how == 2 { s.secure = true }
+            s.silent = how == 1
+            Fake.poke(s)
+            if how == 3 { a.user_input() }
+            assert !a.show("one two") && a.current.detached && Fake.peek().document == "one"
+            a.settle()
+            s = Fake.peek()
+            s.secure = false
+            s.silent = false
+            Fake.poke(s)
+        }
+    }
+}
+
+test "a field that does not say what it is counts as secure for everything that types or copies" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-slow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = ready(dir.path(), "bad words")?
+        a.trade(mut flow)
+        silent(true)
+        assert tinydictate.platform.Typer.is_secure()
+        hit(0)
+        a.trade(mut flow)
+        assert FakeSystem.look().pressed.len() == 0 && a.job is .None && Fake.peek().said[0].contains("busy")
+    }
+}
+
+test "only what is known on both sides speaks for a move" {
+    let here = tinydictate.platform.FocusId { window: 1, control: 2, process: 3 }
+    let silent = tinydictate.platform.FocusId { window: 0, control: 0, process: 3, unsure: true }
+    assert !here.is_elsewhere(here) && !silent.is_elsewhere(here) && !here.is_elsewhere(silent)
+    assert (tinydictate.platform.FocusId { control: 0, ..here }).is_elsewhere(here)
+    assert (tinydictate.platform.FocusId { process: 4, ..silent }).is_elsewhere(here)
+    assert (tinydictate.platform.FocusId { window: 9, ..silent }).is_elsewhere(here)
+}

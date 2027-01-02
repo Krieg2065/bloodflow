@@ -21,6 +21,8 @@ pub fn App.tick(mut a: App, mut r: tinydictate.core.Recognizer)
     while tinydictate.platform.Hotkey.poll() is .Some(key) { a.on_key(mut r, key) }
     if a.phase == Phase.Recording { a.pump_audio(mut r) }
     while r.poll() is .Some(event) { a.on_update(event) }
+    a.mind_final(mut r)
+    a.mind_ready(false)
     if std.mem.replace(mut a.waiting, false) { a.begin(mut r, false) }
     a.try_insert()
     a.mind_paste()

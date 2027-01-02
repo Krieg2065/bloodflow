@@ -212,8 +212,10 @@ pub fn Flow.on(mut s: Flow, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { sql.D
     try { s.run(move msg, mut cmds)? } catch { e => s.complain(e, mut cmds) }
 }
 
+const DATABASE_TROUBLE: str = "Something could not be saved or read. Please try again."
+
 pub fn Flow.complain(mut s: Flow, _e: sql.Error, mut cmds: ui.Cmds<Msg>) {
-    s.say("Something could not be saved or read. Please try again.", mut cmds)
+    s.say(DATABASE_TROUBLE, mut cmds)
 }
 
 pub fn Flow.say(mut s: Flow, text: str, mut cmds: ui.Cmds<Msg>) {
@@ -317,7 +319,7 @@ priv fn Flow.pasted(mut s: Flow, text: str, mut cmds: ui.Cmds<Msg>) needs { sql.
 /// Reads the open page again, for example after the clock or the zone became known.
 pub fn Flow.reopen(mut s: Flow) needs { sql.Db } {
     let page = s.page
-    let _ = try s.open(page)
+    if (try s.open(page)).is_err() { s.tell(DATABASE_TROUBLE) }
 }
 
 /// A dictation just finished: save it and refresh the open page.

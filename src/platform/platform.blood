@@ -68,7 +68,31 @@ pub service Mic {
 
 /// Opaque identity of the focused window and control.
 @derive(Copy, Eq)
-pub struct FocusId { window: u64, control: u64, process: u64 }
+pub struct FocusId {
+    window: u64
+    control: u64
+    process: u64
+    /// The program did not answer in time. What it did not say is 0, which is no sign that the user has moved.
+    unsure: bool = false
+}
+
+/// Whether the user has moved from `before` to here, as far as both are known.
+pub fn FocusId.is_elsewhere(here: FocusId, before: FocusId) -> bool {
+    if !here.unsure && !before.unsure { return here != before }
+    here.process != before.process || differ(here.window, before.window) || differ(here.control, before.control)
+}
+
+priv fn differ(a: u64, b: u64) -> bool { a != 0 && b != 0 && a != b }
+
+/// What the focused field is.
+@derive(Copy, Eq, Show)
+pub enum Field {
+    Plain
+    /// A password field or another place that must never be typed into.
+    Secure
+    /// The program did not answer in time, so it may be a password field. Ask again before typing.
+    Silent
+}
 
 /// The program in front.
 pub struct FrontApp {
@@ -81,7 +105,8 @@ pub struct FrontApp {
 /// Synthetic typing into whatever is focused, marked so `Hotkey` ignores it.
 pub service Typer {
     fn focus() -> FocusId
-    /// True for password fields and other places that must never be typed into.
+    fn field() -> Field
+    /// Whether nothing may be typed now: anything but `Field.Plain`.
     fn is_secure() -> bool
     fn window_title() -> str
     /// Host and first part of the path of the web page in front, such as "mail.google.com/mail". "" when it is not known.

@@ -18,19 +18,49 @@ priv fn without_mark(text: str) -> str { if text.starts_with("\u{feff}") { text[
 
 priv fn paragraphs(text: str) -> Vec<Cue> {
     let out: Vec<Cue> = []
-    for line in text.lines() {
-        let words = line.trim()
-        if !words.is_empty() { out.push(Cue { at_ms: 0, end_ms: 0, speaker: "", text: words }) }
+    let lines: Vec<str> = []
+    for line in text.lines() { lines.push(line.trim()) }
+    let is_vtt = lines.len() > 0 && begins_with_word(lines[0], "WEBVTT")
+    let skipped = false
+    for i in 0..lines.len() {
+        let words = lines[i].clone()
+        if words.is_empty() { skipped = false; continue }
+        // The header, and notes and styles up to the next empty line.
+        if is_vtt && i == 0 { continue }
+        if is_vtt && (i == 1 || lines[i - 1].is_empty()) && (begins_with_word(words, "NOTE") || words == "STYLE") { skipped = true }
+        // What is left of a subtitle file in which nobody speaks.
+        let timing = cue_times(words) is .Some(_) || i + 1 < lines.len() && whole_number(words) is .Some(_) && cue_times(lines[i + 1]) is .Some(_)
+        if !timing && !skipped { out.push(Cue { at_ms: 0, end_ms: 0, speaker: "", text: words }) }
     }
     out
 }
 
+/// Where the first blank is; the length of `text` when there is none.
+priv fn blank_in(text: str) -> u64 {
+    let at: u64 = 0
+    while at < text.len() && !is_blank(std.text.scalar_at(text, at)) { at += width_of(std.text.scalar_at(text, at)) }
+    at
+}
+
+priv fn begins_with_word(line: str, word: str) -> bool { line[..blank_in(line)] == word }
+
 priv fn subtitle_cues(text: str) -> Vec<Cue> {
     let out: Vec<Cue> = []
     let open: Option<Cue> = .None
+    // The number above the open cue, the last line, and the cue's text without that line.
+    let number: Option<i64> = .None
+    let above = ""
+    let shorter = ""
     for line in text.lines() {
         let words = line.trim()
+        let last = std.mem.replace(mut above, words.clone())
         if cue_times(words) is .Some((from, to)) {
+            // Without an empty line between them, the next cue's number looks like text of this one.
+            let own = whole_number(last)
+            if open is .Some(found) && number is .Some(a) && own is .Some(b) {
+                if b == a + 1 { let c = found.clone(); c.text = shorter.clone(); open = .Some(c) }
+            }
+            number = own
             if std.mem.replace(mut open, .None) is .Some(c) { if !c.text.is_empty() { out.push(c.clone()) } }
             open = .Some(Cue { at_ms: from, end_ms: to, speaker: "", text: "" })
         } else if words.is_empty() {
@@ -40,6 +70,7 @@ priv fn subtitle_cues(text: str) -> Vec<Cue> {
             let c = found.clone()
             let (speaker, said) = cue_text(words)
             if !speaker.is_empty() { c.speaker = speaker }
+            shorter = c.text.clone()
             if !c.text.is_empty() && !said.is_empty() { c.text.push(" ") }
             c.text.push(said)
             open = .Some(c)
@@ -49,14 +80,22 @@ priv fn subtitle_cues(text: str) -> Vec<Cue> {
     out
 }
 
+/// The number of a cue.
+priv fn whole_number(line: str) -> Option<i64> {
+    if line.is_empty() || line.len() > 9 { return .None }
+    let n: i64 = 0
+    for c in line.chars() { if c >= '0' && c <= '9' { n = n * 10 + digit_of(c) } else { return .None } }
+    .Some(n)
+}
+
 /// "00:01:02.500 --> 00:01:04,000 align:start"
 priv fn cue_times(line: str) -> Option<(i64, i64)> {
     let .Some(arrow) = (try line.find("-->")).ok() else { return .None }
     let rest = line[arrow + 3..].trim()
-    let end = rest.find(" ") ?? rest.len()
+    // Settings may follow after any blank.
     let .Some(from) = clock_ms(line[..arrow].trim()) else { return .None }
-    let .Some(to) = clock_ms(rest[..end].clone()) else { return .None }
-    .Some((from, to))
+    let .Some(to) = clock_ms(rest[..blank_in(rest)].clone()) else { return .None }
+    .Some((from, std.num.max(from, to)))
 }
 
 /// "1:02:03.450", "02:03,450" or "02:03"
@@ -65,14 +104,15 @@ priv fn clock_ms(text: str) -> Option<i64> {
     let part: i64 = 0
     let digits: i64 = 0
     let ms: i64 = 0
+    // What the last digit after the point was worth; 0 before the point.
     let scale: i64 = 0
     let colons: i64 = 0
     for c in text.chars() {
         if c >= '0' && c <= '9' {
             let d = digit_of(c)
             if scale > 0 {
-                scale /= 10
-                ms += d * scale
+                // Digits after the third say less than a millisecond.
+                if scale > 1 { scale /= 10; ms += d * scale }
             } else {
                 part = part * 10 + d
                 digits += 1
@@ -85,12 +125,29 @@ priv fn clock_ms(text: str) -> Option<i64> {
             colons += 1
         } else if (c == '.' || c == ',') && scale == 0 && digits > 0 { scale = 1000 } else { return .None }
     }
-    if colons == 0 || colons > 2 || digits == 0 { .None } else { .Some((total + part) * 1000 + ms) }
+    // A point needs digits after it.
+    if colons == 0 || colons > 2 || digits == 0 || scale == 1000 { .None } else { .Some((total + part) * 1000 + ms) }
 }
 
 priv fn digit_of(c: std.text.Char) -> i64 {
     let code: u32 = c
     code.to_i64() - 48
+}
+
+/// "c" in "c.red", "v" in "v Ana".
+priv fn tag_name(tag: str) -> str {
+    let word = tag[..blank_in(tag)]
+    std.text.lower(word[..(word.find(".") ?? word.len())])
+}
+
+/// "b", "/b", "c.red" or a time; anything else between < and > is what somebody said.
+priv fn is_tag(tag: str) -> bool {
+    if tag.contains("<") || tag.contains("\n") { return false }
+    if tag.starts_with("/") {
+        for c in tag[1..].chars() { if !std.text.is_alphabetic(c) { return false } }
+        return tag.len() > 1
+    }
+    match tag_name(tag) { "b" | "i" | "u" | "s" | "c" | "v" | "lang" | "ruby" | "rt" | "font" => true, _ => clock_ms(tag) is .Some(_) }
 }
 
 /// The voice of `<v Ana>` and the words without any tags.
@@ -102,11 +159,10 @@ priv fn cue_text(line: str) -> (str, str) {
         let rest = line[at..]
         if rest.starts_with("<") {
             let .Some(end) = (try rest.find(">")).ok() else { out.push(rest); break }
-            let tag = rest[1..end]
-            if tag.starts_with("v ") || tag.starts_with("v.") {
-                let gap = tag.find(" ") ?? tag.len()
-                speaker = tag[gap..].trim()
-            }
+            let tag = rest[1..std.num.max(end, 1)]
+            // "a < b and c > d"
+            if !is_tag(tag) { out.push("<"); at += 1; continue }
+            if tag_name(tag) == "v" && tag.len() > 1 { speaker = tag[blank_in(tag)..].trim() }
             at += end + 1
         } else {
             let end = rest.find("<") ?? rest.len()
@@ -115,7 +171,7 @@ priv fn cue_text(line: str) -> (str, str) {
         }
     }
     let said = out
-    for (code, sign) in [("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " "), ("&lrm;", ""), ("&rlm;", ""), ("&amp;", "&")] { said = std.text.replace(said, code, sign) }
+    for (code, sign) in [("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " "), ("&lrm;", ""), ("&rlm;", ""), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"), ("&amp;", "&")] { said = std.text.replace(said, code, sign) }
     (speaker, said.trim())
 }
 
@@ -131,7 +187,7 @@ priv fn joined(cues: [Cue]) -> Vec<Cue> {
             if p.speaker == c.speaker && c.at_ms >= p.at_ms && c.at_ms - p.end_ms <= JOIN_GAP_MS && p.text.len() < JOIN_LETTERS {
                 p.text.push(" ")
                 p.text.push(c.text)
-                p.end_ms = c.end_ms
+                p.end_ms = std.num.max(p.end_ms, c.end_ms)
                 out[last - 1] = move p
                 continue
             }

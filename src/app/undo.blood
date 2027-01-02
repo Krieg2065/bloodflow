@@ -2,15 +2,15 @@
 /// the text is.
 namespace tinydictate.app
 
-const BACK_WAIT_NS: i64 = 30_000_000_000
-const STEADY_NS: i64 = 300_000_000
+const BACK_WAIT_NS: u64 = 30_000_000_000
+const STEADY_NS: u64 = 300_000_000
 
 @derive(Copy)
-pub struct Undoing { until_ns: i64, since_ns: i64 }
+pub struct Undoing { until_ns: u64, since_ns: u64 }
 
-pub fn App.undo_later(mut a: App) needs { std.sys.Clock } {
+pub fn App.undo_later(mut a: App) {
     if a.done is .None { return }
-    let now = std.sys.Clock.wall().ns
+    let now = std.perf.now_ns()
     a.undo = .Some(Undoing { until_ns: now + BACK_WAIT_NS, since_ns: now })
 }
 
@@ -19,9 +19,14 @@ pub fn App.try_undo(mut a: App, mut flow: tinydictate.flow.Flow)
 {
     let .Some(u) = a.undo.clone() else { return }
     let .Some(d) = a.done.clone() else { a.undo = .None; return }
-    let now = std.sys.Clock.wall().ns
-    if a.busy() || now > u.until_ns { a.undo = .None; return }
-    if tinydictate.platform.Typer.focus() != d.focus || tinydictate.platform.Typer.is_secure() {
+    let now = std.perf.now_ns()
+    if a.busy() { a.undo = .None; return }
+    if now > u.until_ns {
+        a.undo = .None
+        tinydictate.platform.Shell.notify("Not undone", "You did not go back to where the text is, so it was left as it is.")
+        return
+    }
+    if tinydictate.platform.Typer.focus().is_elsewhere(d.focus) || tinydictate.platform.Typer.is_secure() {
         u.since_ns = now
         a.undo = .Some(u)
         return

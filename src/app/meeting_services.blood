@@ -26,10 +26,10 @@ pub fn App.connect_calendar(mut a: App, mut flow: tinydictate.flow.Flow)
     let problem = tinydictate.platform.url_problem(address)
     if problem != "" { return flow.tell(problem) }
     if (try tinydictate.platform.Vault.write(CALENDAR_KEY, address)) is .Err(e) { return flow.tell(e.what) }
-    if !flow.calendar_connected() {
-        a.log(.SystemError { area: .Database, code: 0 })
+    try { flow.calendar_connected()? } catch { e => {
+        a.log(.Trouble { area: .Database, reason: sql_reason(e) })
         return flow.tell("The calendar could not be saved.")
-    }
+    } }
     a.refresh_calendar(mut flow)
 }
 
@@ -93,5 +93,6 @@ pub fn App.forget_meetings(mut a: App) needs { std.sys.Fs, std.sys.Clock, tinydi
     a.drop_summary()
     a.drop_calendar_fetch()
     a.meeting_news = []
+    a.meeting_warned = false
     if (try tinydictate.platform.Vault.remove(CALENDAR_KEY)) is .Err(e) { a.trouble(.Shell, "The calendar address could not be deleted", e) }
 }

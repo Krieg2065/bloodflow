@@ -12,6 +12,7 @@ to Blood, for Windows x64 first and macOS arm64 second. GPL-3.0-or-later. The sp
 | `src/win/shell/` | win-shell | `Shell` layer: tray, HUD, sounds, dialogs, icon |
 | `src/mac/` | mac | All macOS layers, app bundle and CI workflow |
 | `src/update/`, `src/app/updates.blood` | core | Updates: what is trusted, and when one is installed; see `releasing.md` |
+| `src/tools/` | core | Programs for developers: benches, probes, the demo window. Not in the app |
 | `src/main.blood`, `package.blood` | integrator | Main loop and manifest |
 
 Rules

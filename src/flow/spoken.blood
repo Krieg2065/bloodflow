@@ -33,17 +33,18 @@ priv fn without_words(kept: [Word], from: u64, to: u64) -> Vec<Word> {
     out
 }
 
-priv fn is_all_capitals(core: str) -> bool { core.len() > 1 && std.text.upper(core) == core }
+/// One letter is no word in capitals, however many bytes it takes: "I", "Я".
+priv fn is_all_capitals(core: str) -> bool { !core.is_empty() && core.len() > width_of(std.text.scalar_at(core, 0)) && std.text.upper(core) == core }
 
 /// "Send it. Send it today." and "we should we should": the first one goes.
 priv fn drop_doubled(move kept: Vec<Word>) -> Vec<Word> {
     let words = move kept
     let i: u64 = 0
+    let t = clean_words(words)
     while i + 4 <= words.len() {
-        let t = clean_words(words)
         let n = std.num.min(MOST_DOUBLED, (words.len() - i) / 2)
         while n >= 2 && !is_doubled(words, t, i, n) { n -= 1 }
-        if n >= 2 { words = without_words(words, i, i + n) } else { i += 1 }
+        if n >= 2 { words = without_words(words, i, i + n); t = clean_words(words) } else { i += 1 }
     }
     words
 }
@@ -79,12 +80,13 @@ priv fn apply_corrections(move kept: Vec<Word>, lang: str) -> Vec<Word> {
     let words = move kept
     let cues = tinydictate.clean.Cues.of(lang)
     let i: u64 = 1
+    let t = clean_words(words)
     while i < words.len() {
-        let t = clean_words(words)
         let .Some(cue) = cues.at(t, i) else { i += 1; continue }
         let from = taken_back(words, t, i, cue)
         if from == i { i += cue.len; continue }
         words = without_words(words, from, i + cue.len)
+        t = clean_words(words)
         i = std.num.max(from, 1)
     }
     words

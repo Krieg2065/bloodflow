@@ -54,7 +54,7 @@ pub fn Round.take(mut r: Round, i: u64, answer: str) {
 
 priv fn Round.loses_phrase(r: Round, said: str, answer: str) -> bool {
     for p in r.phrases {
-        if tinydictate.flow.has_phrase(said, p) && !tinydictate.flow.has_phrase(answer, p) { return true }
+        if has_phrase(said, p) && !has_phrase(answer, p) { return true }
     }
     false
 }

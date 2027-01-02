@@ -160,3 +160,157 @@ test "the user's own file is used where it is and never deleted, leftovers are" 
         assert flow.cleaning.models.len() == 0 && file_there(mine)
     }
 }
+
+/// The helper says nothing for longer than it may.
+priv fn goes_quiet(mut a: App) {
+    if a.clean.fetch is .Some(j) {
+        let old = j.clone()
+        old.asked_ns = 0
+        a.clean.fetch = .Some(old)
+    }
+}
+
+test "a check that hangs is given up, and a model nobody asked for is not fetched for ever" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-model")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = fresh(dir.path())?
+        says(.Silent, "")
+        for n in 1..(CLEAN_TROUBLES + 1) {
+            a.clean.again_ns = 0
+            some_turns(mut a, mut flow)
+            assert tinydictate.lang.FakeNet.look().loads.len() == n
+            arrives(a, tinydictate.clean.builtin(), tinydictate.platform.Download { done: true, got: tinydictate.clean.builtin().bytes, status: 200 })?
+            some_turns(mut a, mut flow)
+            assert flow.status.clean.busy is .Some(b) && b.step == .Checking
+            goes_quiet(mut a)
+            a.clean_turn(mut flow)
+            assert flow.status.clean.busy is .None && flow.status.clean.problem.contains("took too long")
+            assert FakeClean.view_state().stopped.len() == n
+        }
+        a.clean.again_ns = 0
+        some_turns(mut a, mut flow)
+        assert tinydictate.lang.FakeNet.look().loads.len() == CLEAN_TROUBLES
+        // Asked for by hand it still comes.
+        let cmds = ui.Cmds.new<tinydictate.flow.Msg>()
+        flow.on(.Clean(.GetBuiltin), mut cmds)
+        some_turns(mut a, mut flow)
+        assert tinydictate.lang.FakeNet.look().loads.len() == CLEAN_TROUBLES + 1
+    }
+}
+
+/// The usual model comes by itself and arrives whole.
+priv fn usual_arrives(mut a: App, mut flow: tinydictate.flow.Flow)
+    needs {
+        sql.Db, std.sys.Fs, std.sys.Clock, tinydictate.lang.FakeNet, tinydictate.platform.Hotkey, tinydictate.platform.Mic, tinydictate.platform.SystemAudio, tinydictate.platform.Shell, tinydictate.platform.Typer,
+        tinydictate.platform.Dialogs, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Clip, tinydictate.platform.Chords, tinydictate.platform.Helper, tinydictate.platform.Downloads,
+    }
+    fails { std.sys.IoError }
+{
+    a.clean.again_ns = 0
+    let s = tinydictate.lang.FakeNet.look()
+    s.load = tinydictate.platform.Download {}
+    tinydictate.lang.FakeNet.set(s)
+    some_turns(mut a, mut flow)
+    let w = tinydictate.clean.builtin()
+    arrives(a, w, tinydictate.platform.Download { done: true, got: w.bytes, status: 200 })?
+    some_turns(mut a, mut flow)
+}
+
+test "the usual model that fails its trial is not fetched again at once, nor for ever" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-model")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = fresh(dir.path())?
+        // That it is not wanted any more cannot be written down, so only the wait and the count hold it back.
+        let _ = sql"CREATE TRIGGER stuck BEFORE INSERT ON settings WHEN NEW.key = 'clean.fetch' BEGIN SELECT RAISE(ABORT, 'stuck'); END".exec()?
+        says(.Unloadable, "")
+        for n in 1..(CLEAN_TROUBLES + 1) {
+            usual_arrives(mut a, mut flow)?
+            assert tinydictate.lang.FakeNet.look().loads.len() == n && a.clean.spoiled == n
+            assert flow.status.clean.busy is .None && flow.status.clean.problem.contains("kind")
+            assert flow.cleaning.models.len() == 0 && !flow.cleaning.declined && a.clean.again_ns > std.perf.now_ns()
+        }
+        a.clean.again_ns = 0
+        some_turns(mut a, mut flow)
+        assert tinydictate.lang.FakeNet.look().loads.len() == CLEAN_TROUBLES
+    }
+}
+
+test "the usual model that fails its trial is declined when that can be written down" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-model")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = fresh(dir.path())?
+        says(.Unloadable, "")
+        usual_arrives(mut a, mut flow)?
+        a.clean.again_ns = 0
+        some_turns(mut a, mut flow)
+        assert flow.cleaning.declined && a.clean.spoiled == 1 && tinydictate.lang.FakeNet.look().loads.len() == 1
+    }
+}
+
+test "what was downloaded stays until the model is on the list and its trial has begun" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-model")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = fresh(dir.path())?
+        let part = a.part_path(tinydictate.clean.builtin())
+        let _ = sql"CREATE TRIGGER full BEFORE INSERT ON clean_models BEGIN SELECT RAISE(ABORT, 'full'); END".exec()?
+        says(.Good, "I need to bring my cat.")
+        usual_arrives(mut a, mut flow)?
+        assert flow.status.clean.problem.contains("could not be added") && a.clean.spoiled == 1 && file_there(part)
+        let _ = sql"DROP TRIGGER full".exec()?
+        // Now the helper ends before the trial.
+        says(.Fleeting, "")
+        usual_arrives(mut a, mut flow)?
+        assert flow.status.clean.problem.contains("ended at once") && a.clean.spoiled == 2 && file_there(part)
+        assert flow.cleaning.models.len() == 0 && !flow.cleaning.declined && a.clean.again_ns > std.perf.now_ns()
+        says(.Good, "I need to bring my cat.")
+        usual_arrives(mut a, mut flow)?
+        assert flow.cleaning.models.len() == 1 && flow.cleaning.models[0].fitness != "" && flow.status.clean.problem == "" && !file_there(part)
+        assert std.sys.Fs.read_text(std.path.join(dir.path(), "BloodFlow.log"))?.contains("area=Database reason=")
+    }
+}
+
+test "a model of the user's that cannot be added goes back to what was downloaded" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-model")?
+        defer std.test.TempDir.close_quiet(move dir)
+        tinydictate.flow.decline_builtin()?
+        let (a, flow) = fresh(dir.path())?
+        let w = tinydictate.clean.Wanted { name: "Other", source: "me/m@1", url: "https://huggingface.co/me/m/resolve/1/m.gguf", bytes: 2, sha256: "abcdef0123456789ff", license: "mit" }
+        let _ = sql"CREATE TRIGGER full BEFORE INSERT ON clean_models BEGIN SELECT RAISE(ABORT, 'full'); END".exec()?
+        says(.Good, "")
+        a.clean_wishes.push(.Fetch(w.clone()))
+        a.clean_turn(mut flow)
+        arrives(a, w, tinydictate.platform.Download { done: true, got: 2, status: 200 })?
+        some_turns(mut a, mut flow)
+        assert flow.status.clean.problem.contains("could not be added") && a.clean.spoiled == 0
+        assert file_bytes(a.part_path(w)) == 2 && std.sys.Fs.list(a.models_dir())?.len() == 1
+    }
+}
+
+test "a result that cannot be saved is not told as if it were" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-model")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = fresh(dir.path())?
+        let _ = sql"CREATE TRIGGER full BEFORE UPDATE ON clean_models BEGIN SELECT RAISE(ABORT, 'full'); END".exec()?
+        says(.Good, "I need to bring my cat.")
+        usual_arrives(mut a, mut flow)?
+        assert flow.status.clean.problem.contains("could not be saved") && flow.toast == ""
+    }
+}
+
+test "trouble while a model is made smaller is called that" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-model")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = fresh(dir.path())?
+        says(.Shrinking, "")
+        usual_arrives(mut a, mut flow)?
+        assert flow.status.clean.problem == "The model could not be made smaller."
+    }
+    assert check_trouble(.Converting, true) == "Making the model smaller took too long." && check_trouble(.Checking, false) == "The model could not be checked."
+}

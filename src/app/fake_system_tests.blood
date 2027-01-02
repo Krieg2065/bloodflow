@@ -18,6 +18,11 @@ pub struct FakeSystemState {
     kept: Option<str> = .None
     unkeepable: bool = false
     pressed: Vec<tinydictate.platform.ClipKeys> = []
+    /// The focused program is busy: the keys wait in `todo` until `catch_up`.
+    busy: bool = false
+    todo: Vec<tinydictate.platform.ClipKeys> = []
+    /// How long the shortcut stays down. Windows presses Ctrl+C only after that.
+    held_ms: u64 = 0
     chords: Vec<tinydictate.platform.Chord> = []
     /// Shortcuts another program already has.
     taken: Vec<tinydictate.platform.Chord> = []
@@ -140,22 +145,48 @@ pub layer FakeClip: tinydictate.platform.Clip needs { Fake, FakeSystem } {
     }
     fn press(keys: tinydictate.platform.ClipKeys) {
         let s = FakeSystem.look()
+        let until = std.perf.now_ns() + s.held_ms * 1_000_000
+        while std.perf.now_ns() < until {}
         s.pressed.push(keys)
-        match keys {
-            .Copy => if !s.selection.is_empty() {
-                clipboard(s.selection)
-                s.stamp += 1
-            }
-            .Paste => {
-                let d = Fake.peek()
-                d.document = if s.selection.is_empty() { "${d.document}${d.clipboard}" } else { d.document.replace(s.selection, d.clipboard) }
-                Fake.poke(d)
-                s.selection = ""
-            }
-            .Undo => {}
-        }
+        if s.busy { s.todo.push(keys) }
         FakeSystem.set(s)
+        if !s.busy { obey(keys) }
     }
+}
+
+/// What the focused program does with the keys, with the clipboard as it is at that moment.
+priv fn obey(keys: tinydictate.platform.ClipKeys) needs { Fake, FakeSystem } {
+    let s = FakeSystem.look()
+    match keys {
+        .Copy => if !s.selection.is_empty() {
+            clipboard(s.selection)
+            s.stamp += 1
+        }
+        .Paste => {
+            let d = Fake.peek()
+            d.document = if s.selection.is_empty() { "${d.document}${d.clipboard}" } else { d.document.replace(s.selection, d.clipboard) }
+            Fake.poke(d)
+            s.selection = ""
+        }
+        .Undo => {}
+    }
+    FakeSystem.set(s)
+}
+
+pub fn program_busy() needs { FakeSystem } {
+    let s = FakeSystem.look()
+    s.busy = true
+    FakeSystem.set(s)
+}
+
+/// The busy program gets to the keys that waited, in their order.
+pub fn catch_up() needs { Fake, FakeSystem } {
+    let s = FakeSystem.look()
+    let waiting = s.todo.clone()
+    s.todo = []
+    s.busy = false
+    FakeSystem.set(s)
+    for keys in waiting { obey(keys) }
 }
 
 priv fn clipboard(text: str) needs { Fake } {

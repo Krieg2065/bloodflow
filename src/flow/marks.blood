@@ -26,7 +26,7 @@ priv fn points_at(w: str) -> bool {
         "a" | "an" | "the" | "this" | "that" | "these" | "my" | "your" | "our" | "their" | "his" | "her" | "its" | "each" | "every" | "one" | "another" | "any"
             | "no" | "same" | "whole" | "entire" | "last" | "first" | "second" | "third" | "fourth" | "fifth" | "sixth" | "seventh" | "eighth" | "ninth" | "tenth" | "of" | "in" | "on" | "per" | "with" | "without" | "by" | "for" | "to"
             | "add" | "insert" | "remove" | "delete" | "use" | "type" | "put" | "press" | "say" | "says" | "said" | "called" | "word" | "missing" | "extra" | "oxford"
-            | "brand" | "whole" | "some" | "or" | "eine" | "einen" | "einer" | "der" | "die" | "den" | "une" | "la" | "le" | "un" | "una" => true
+            | "brand" | "some" | "or" | "eine" | "einen" | "einer" | "der" | "die" | "den" | "une" | "la" | "le" | "un" | "una" => true
         _ => false
     }
 }

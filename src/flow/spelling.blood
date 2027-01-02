@@ -20,7 +20,7 @@ priv struct Spelling {
 priv fn spellings(terms: [Term]) -> Vec<Spelling> {
     let out: Vec<Spelling> = []
     for t in terms {
-        let letters = letters_of(fold(t.text.trim()).chars)
+        let letters = letters_of(tinydictate.clean.fold(t.text.trim()).chars)
         if letters.len() == 0 { continue }
         out.push(Spelling { text: t.text.trim().clone(), sounds: if all_sounds_of(letters, true).len() < LEAST_SOUNDS { "" } else { sounds_of(letters) }, letters, plain: is_only_capitalised(t.text.trim()) })
     }
@@ -38,13 +38,13 @@ priv fn is_gap(c: u32) -> bool { c == ' ' || (is_joiner(c) && !is_apostrophe(c))
 
 /// Where the word at `at` ends, before a possessive 's.
 priv fn end_of_name(t: [u32], at: u64) -> bool {
-    if is_edge_of_word(t, at) { return true }
-    is_apostrophe(t[at]) && at + 1 < t.len() && t[at + 1] == 's' && is_edge_of_word(t, at + 2)
+    if tinydictate.clean.is_edge_of_word(t, at) { return true }
+    is_apostrophe(t[at]) && at + 1 < t.len() && t[at + 1] == 's' && tinydictate.clean.is_edge_of_word(t, at + 2)
 }
 
 /// How much of `t` from `at` on is written with the letters of `s`, whatever the gaps; 0 for no match.
 priv fn spelled_at(t: [u32], at: u64, s: Spelling) -> u64 {
-    if !is_edge_of_word(t, at) { return 0 }
+    if !tinydictate.clean.is_edge_of_word(t, at) { return 0 }
     let i = at
     let joined = false
     for n in 0..s.letters.len() {
@@ -64,7 +64,7 @@ priv fn is_common_word(w: str) -> bool {
 
 /// What stands at `at` is made of ordinary words that only share their letters with `s`: "I am" for IAM, "it in" for
 /// ITIN, "a dam" for Adam, "I ran" for Iran, "it" for IT.
-priv fn is_ordinary(text: str, t: Folded, at: u64, n: u64, s: Spelling) -> bool {
+priv fn is_ordinary(text: str, t: tinydictate.clean.Folded, at: u64, n: u64, s: Spelling) -> bool {
     let parts: Vec<str> = [""]
     for c in t.chars[at..(at + n)] {
         if is_gap(c) { parts.push("") } else { std.text.push_scalar(mut parts[parts.len() - 1], c) }
@@ -136,8 +136,8 @@ priv fn distance(a: [u32], b: [u32]) -> u64 {
 
 /// How much of `t` from `at` on sounds like `s`; 0 for no match. Only for what the recogniser itself took for a
 /// name, with a capital on every word: "clipper" stays when Caliper is in the dictionary.
-priv fn sounds_at(text: str, t: Folded, at: u64, s: Spelling) -> u64 {
-    if s.sounds == "" || !is_edge_of_word(t.chars, at) { return 0 }
+priv fn sounds_at(text: str, t: tinydictate.clean.Folded, at: u64, s: Spelling) -> u64 {
+    if s.sounds == "" || !tinydictate.clean.is_edge_of_word(t.chars, at) { return 0 }
     let i = at
     let best: u64 = 0
     for _ in 0..MOST_HEARD {
@@ -146,7 +146,7 @@ priv fn sounds_at(text: str, t: Folded, at: u64, s: Spelling) -> u64 {
         while i < t.chars.len() && is_wordy(t.chars[i]) { i += 1 }
         if end_of_name(t.chars, i) && is_alike(t.chars[at..i], s) { best = i - at }
         // "Musty's" for "Mustiz".
-        if i + 1 < t.chars.len() && is_apostrophe(t.chars[i]) && t.chars[i + 1] == 's' && is_edge_of_word(t.chars, i + 2) && is_alike(t.chars[at..(i + 2)], s) {
+        if i + 1 < t.chars.len() && is_apostrophe(t.chars[i]) && t.chars[i + 1] == 's' && tinydictate.clean.is_edge_of_word(t.chars, i + 2) && is_alike(t.chars[at..(i + 2)], s) {
             best = i + 2 - at
         }
         if i >= t.chars.len() || t.chars[i] != ' ' { break }

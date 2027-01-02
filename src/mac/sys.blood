@@ -28,8 +28,8 @@ pub extern service MacSys {
     fn sound_is_muted() -> bool = "td_mac_sound_is_muted"
     fn sound_close() = "td_mac_sound_close"
 
-    fn focus(mut window: u64, mut control: u64, mut process: u64) = "td_mac_focus"
-    fn is_secure() -> bool = "td_mac_is_secure"
+    fn focus(mut window: u64, mut control: u64, mut process: u64, mut unsure: bool) = "td_mac_focus"
+    fn field() -> u32 = "td_mac_field"
     fn window_title(mut out: [u8]) -> u64 = "td_mac_window_title"
     fn web_page(mut out: [u8]) -> u64 = "td_mac_web_page"
     fn front_app(mut id: [u8], mut id_len: u64, mut name: [u8], mut name_len: u64) = "td_mac_front_app"
