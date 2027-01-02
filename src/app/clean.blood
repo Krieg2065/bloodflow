@@ -301,7 +301,8 @@ priv fn App.note_service(mut a: App, problem: str) needs { std.sys.Fs, std.sys.C
     a.clean.unanswered = problem.clone()
 }
 
-/// False when there is nobody to ask.
+/// False when there is nobody to ask. While the program in front does not say whether this is a password field, nobody is
+/// asked yet, and the next turn tries again.
 priv fn App.ask_model(mut a: App, old: Held) -> bool
     needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Typer, tinydictate.platform.Clip, tinydictate.platform.Web, tinydictate.platform.Vault, tinydictate.platform.Helper }
 {
@@ -313,7 +314,13 @@ priv fn App.ask_model(mut a: App, old: Held) -> bool
         if a.clean.helper == 0 { a.wake_helper(m) }
         if a.clean.helper == 0 { return false }
         speech = speech_named(m.speech)
-    } else if tinydictate.platform.Typer.is_secure() { return false }
+    } else {
+        match tinydictate.platform.Typer.field() {
+            .Plain => {}
+            .Secure => return false,
+            .Silent => return true,
+        }
+    }
     for i in 0..h.round.pieces.len() {
         if !h.round.pieces[i].waiting { continue }
         let said = h.round.pieces[i].said.clone()

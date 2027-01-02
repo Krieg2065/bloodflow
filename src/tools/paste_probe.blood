@@ -4,6 +4,19 @@
 /// Prints one line of JSON.
 namespace tinydictate.app.paste_probe
 
+/// As long as a dictation waits. A browser that was just started needs more than one question to answer in time.
+const ANSWER_NS: u64 = 5_000_000_000
+
+/// What has the focus. Asks again while the program is silent, for `wait_ns` at most; then it is still `.Silent`.
+pub fn settled_field(wait_ns: u64) -> tinydictate.platform.Field needs { std.sys.Clock, tinydictate.platform.Typer } {
+    let until = std.perf.now_ns() + wait_ns
+    loop {
+        let field = tinydictate.platform.Typer.field()
+        if field != .Silent || std.perf.now_ns() >= until { return field }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
 pub fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Random, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip } {
     let said = std.os.args().get(0) ?? ""
     let dir = std.test.TempDir.with_prefix("bf-paste") catch { _ => { std.sys.Stdio.eprintln("no folder"); return 2 } }
@@ -13,8 +26,8 @@ pub fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env
     let (_, place) = tinydictate.app.place_in_front()
     let text = rules.apply_in(said, if place.lines { place.kind } else { .Prompt }, "en")
     let before = tinydictate.platform.Clip.text() ?? ""
-    let problem = ""
-    if tinydictate.platform.Typer.is_secure() { problem = "secure" } else {
+    let problem = match settled_field(ANSWER_NS) { .Plain => "", .Secure => "secure", .Silent => "silent" }
+    if problem == "" {
         try {
             let screen = tinydictate.core.LiveText.new(tinydictate.core.EraseUnit.host())
             // As while speaking: the words are typed first, and then set out.

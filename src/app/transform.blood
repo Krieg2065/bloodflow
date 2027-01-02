@@ -10,7 +10,15 @@ const MAX_TRANSFORM_BYTES: u64 = 40_000
 const OWED_NS: u64 = 12_000_000_000
 
 @derive(Copy, Eq)
-pub enum Step { Copying, Asking, Pasting }
+pub enum Step {
+    /// The program in front has not said yet whether this is a password field. Nothing was pressed.
+    Waiting
+    Copying
+    Asking
+    /// The answer is there, but the program is too busy to say where it would go.
+    Placing
+    Pasting
+}
 
 pub struct Job {
     name: str
@@ -19,13 +27,15 @@ pub struct Job {
     focus: tinydictate.platform.FocusId
     revision: u64
     started_ns: u64
-    step: Step = Step.Copying
+    step: Step = Step.Waiting
     step_ns: u64
     /// The clipboard before copying, or after our own text went there.
     stamp: u64 = 0
     request: u64 = 0
     tag: str = ""
     before: str = ""
+    /// The new text, while it is `Placing`.
+    after: str = ""
     /// The dictation to change, instead of a selection.
     screen: Option<tinydictate.core.LiveText> = .None
 }
@@ -104,23 +114,42 @@ pub fn App.start_transform(mut a: App, id: i64)
         return
     }
     let .Some(t) = a.tools.find(id) else { return }
-    match tinydictate.platform.Typer.field() {
-        .Plain => {}
-        .Secure => { a.refuse("Transforms never work in password fields."); return }
-        .Silent => { a.refuse("The program in front is busy and does not answer. Try again in a moment."); return }
+    let now = std.perf.now_ns()
+    a.job = a.copy_selection(Job {
+        name: t.name.clone(), prompt: t.prompt.clone(), ai: a.tools.ai.clone(), focus: tinydictate.platform.Typer.focus(), revision: a.revision,
+        started_ns: now, step_ns: now,
+    })
+}
+
+/// Presses the keys that copy, once the program says that this is no password field. Gives the job back unless it was
+/// refused; it is still `Waiting` when the program has not answered.
+priv fn App.copy_selection(mut a: App, job: Job) -> Option<Job>
+    needs { std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
+{
+    let j = job.clone()
+    let field = tinydictate.platform.Typer.field()
+    let focus = tinydictate.platform.Typer.focus()
+    if field == .Secure { a.refuse("Transforms never work in password fields."); return .None }
+    if focus.is_elsewhere(j.focus) || a.revision != j.revision { a.refuse("You typed or moved on before the program in front answered."); return .None }
+    if field == .Silent {
+        if std.perf.now_ns() - j.step_ns < SILENT_NS { return .Some(j) }
+        a.refuse("The program in front is busy and does not answer. Try again in a moment.")
+        return .None
     }
-    if tinydictate.flow.is_windows_terminal(tinydictate.platform.Typer.front_app()) { a.refuse("Transforms do not work in terminals: the keys that copy would stop the program running there."); return }
-    let problem = a.tools.ai.problem()
-    if problem != "" { a.refuse(problem); return }
+    if tinydictate.flow.is_windows_terminal(tinydictate.platform.Typer.front_app()) { a.refuse("Transforms do not work in terminals: the keys that copy would stop the program running there."); return .None }
+    let problem = j.ai.problem()
+    if problem != "" { a.refuse(problem); return .None }
     a.return_clip()
     a.mind_owed()
-    if !tinydictate.platform.Clip.keep() { a.refuse("The clipboard holds something that could not be put back afterwards. Copy something else first."); return }
-    let stamp = tinydictate.platform.Clip.stamp()
-    let focus = tinydictate.platform.Typer.focus()
-    try { tinydictate.platform.Clip.press(.Copy)? } catch { e => { a.trouble(.Typing, "Text not changed", e); return } }
+    if !tinydictate.platform.Clip.keep() { a.refuse("The clipboard holds something that could not be put back afterwards. Copy something else first."); return .None }
+    j.stamp = tinydictate.platform.Clip.stamp()
+    j.focus = focus
+    try { tinydictate.platform.Clip.press(.Copy)? } catch { e => { a.trouble(.Typing, "Text not changed", e); return .None } }
     // Only now: on Windows `press` first waits until the shortcut is let go, which can take longer than the whole copy.
-    let now = std.perf.now_ns()
-    a.job = .Some(Job { name: t.name.clone(), prompt: t.prompt.clone(), ai: a.tools.ai.clone(), focus, revision: a.revision, started_ns: now, step_ns: now, stamp })
+    j.started_ns = std.perf.now_ns()
+    j.step_ns = j.started_ns
+    j.step = .Copying
+    .Some(j)
 }
 
 /// Goes over the dictation that was just typed. Silent when it cannot: the dictation itself is fine.
@@ -183,7 +212,7 @@ pub fn App.owe(mut a: App, stamp: u64, since_ns: u64) {
 pub fn App.mind_owed(mut a: App) needs { tinydictate.platform.Clip } {
     let .Some(o) = a.owed else { return }
     // That one looks at the clipboard itself.
-    if a.job is .Some(j) && j.step != .Asking { return }
+    if a.job is .Some(j) && (j.step == .Copying || j.step == .Pasting) { return }
     let waited = std.perf.now_ns() - o.since_ns
     if waited < KEYS_WAIT_NS { o.revision = a.revision }
     a.owed = .Some(o)
@@ -207,7 +236,7 @@ pub fn App.is_owed(mut a: App) -> bool needs { tinydictate.platform.Clip } {
 /// One turn of a job. Gives it back while there is more to do.
 priv fn App.advance(mut a: App, job: Job, mut flow: tinydictate.flow.Flow) -> Option<Job>
     needs {
-        std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip,
+        std.sys.Fs, std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip,
         tinydictate.platform.Web, tinydictate.platform.Vault,
     }
 {
@@ -223,6 +252,7 @@ priv fn App.advance(mut a: App, job: Job, mut flow: tinydictate.flow.Flow) -> Op
     // A dictation goes first.
     if a.busy() { a.stop_job(j); return .None }
     if j.screen is .None && now - j.started_ns < KEYS_WAIT_NS { j.revision = a.revision }
+    if j.step == .Waiting { return a.copy_selection(j) }
     if j.step == .Copying {
         if tinydictate.platform.Clip.stamp() == j.stamp {
             if now - j.step_ns < COPY_WAIT_NS { return .Some(j) }
@@ -239,6 +269,7 @@ priv fn App.advance(mut a: App, job: Job, mut flow: tinydictate.flow.Flow) -> Op
     }
     // Pasting now could paste that copy.
     if a.owed is .Some(_) && a.is_owed() { return .Some(j) }
+    if j.step == .Placing { return a.place(j, mut flow) }
     let .Some(answer) = tinydictate.ai.poll(j.ai, j.request) else { return .Some(j) }
     tinydictate.platform.Shell.hud(.Hidden, 0.0)
     if answer.problem != "" {
@@ -247,24 +278,40 @@ priv fn App.advance(mut a: App, job: Job, mut flow: tinydictate.flow.Flow) -> Op
         a.report(j, "", answer.problem, mut flow)
         return .None
     }
-    let after = cleaned(answer.text, j.before, j.tag)
-    if after == j.before {
+    j.after = cleaned(answer.text, j.before, j.tag)
+    if j.after == j.before {
         if j.screen is .None { tinydictate.platform.Shell.notify("Nothing to change", "“${j.name}” left the text as it is.") }
         return .None
     }
-    let problem = a.put_in_place(mut j, after)
+    j.step = .Placing
+    j.step_ns = now
+    a.place(j, mut flow)
+}
+
+/// Puts the answer in place once the program says that this is no password field. Gives the job back while there is more
+/// to do.
+priv fn App.place(mut a: App, job: Job, mut flow: tinydictate.flow.Flow) -> Option<Job>
+    needs { std.sys.Clock, tinydictate.platform.Shell, tinydictate.platform.Typer, tinydictate.platform.Clip }
+{
+    let j = job.clone()
+    let field = tinydictate.platform.Typer.field()
+    let moved = field == .Secure || tinydictate.platform.Typer.focus().is_elsewhere(j.focus) || a.revision != j.revision
+    if !moved && field == .Silent && std.perf.now_ns() - j.step_ns < SILENT_NS { return .Some(j) }
+    let after = j.after.clone()
+    let problem = if moved {
+        "You typed or moved on while it was working, so nothing was replaced."
+    } else if field == .Silent {
+        "The program in front did not answer, so nothing was replaced."
+    } else { a.put_in_place(mut j, after) }
     if problem != "" && j.screen is .None { a.refuse("$problem The new text is on the Transforms page.") }
     a.report(j, after, problem, mut flow)
     if j.step == .Pasting { .Some(j) } else { .None }
 }
 
-/// Replaces the text, if the user is still where they were. Returns why not, or "".
+/// Replaces the text. Only for `place`, which has looked where it goes. Returns why it could not, or "".
 priv fn App.put_in_place(mut a: App, mut j: Job, after: str) -> str
     needs { tinydictate.platform.Typer, tinydictate.platform.Clip }
 {
-    if tinydictate.platform.Typer.is_secure() || tinydictate.platform.Typer.focus().is_elsewhere(j.focus) || a.revision != j.revision {
-        return "You typed or moved on while it was working, so nothing was replaced."
-    }
     if j.screen is .Some(typed) {
         let screen = a.put_text(typed, after, true) catch { e => { a.revision += 1; return e.what.clone() } }
         a.joins.record(j.revision, after)

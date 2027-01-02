@@ -191,6 +191,40 @@ test "OpenRouter is asked only with a key, and no model is started or fetched" {
     }
 }
 
+test "a dictation is sent to a service only once the program says that it is no password field" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        // Slow to answer, a password field after all, or silent until the time is up.
+        for how in 0..3 {
+            let dir = std.test.TempDir.with_prefix("td-clean")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let (a, flow) = listening(dir.path(), "provider")?
+            flow.tools.ai = tinydictate.ai.Config { provider: .Ollama, model: "tiny" }
+            flow.tools.rev += 1
+            some_turns(mut a, mut flow)
+            silent(true)
+            heard(mut a, DOG)
+            some_turns(mut a, mut flow)
+            let asked = FakeSystem.look().sent.len()
+            assert a.busy() && asked == if how == 0 { 0 } else { 1 }
+            if how < 2 {
+                let s = Fake.peek()
+                s.silent = false
+                s.secure = how == 1
+                Fake.poke(s)
+            } else if a.clean.held is .Some(h) {
+                let late = h.clone()
+                late.until_ns = 0
+                a.clean.held = .Some(late)
+            }
+            some_turns(mut a, mut flow)
+            assert FakeSystem.look().sent.len() == 1 && page_is("")
+            let s = Fake.peek()
+            s.secure = false
+            Fake.poke(s)
+        }
+    }
+}
+
 test "trouble with the AI provider is drawn at once" {
     provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
         let dir = std.test.TempDir.with_prefix("td-clean")?

@@ -303,7 +303,109 @@ test "a field that does not say what it is counts as secure for everything that 
         assert tinydictate.platform.Typer.is_secure()
         hit(0)
         a.trade(mut flow)
+        assert a.job is .Some(j) && j.step == .Waiting && Fake.peek().notes.len() == 0
+        time_is_up(mut a)
+        a.trade(mut flow)
         assert FakeSystem.look().pressed.len() == 0 && a.job is .None && Fake.peek().said[0].contains("busy")
+    }
+}
+
+/// The program had its five seconds.
+priv fn time_is_up(mut a: App) {
+    let .Some(old) = a.job.clone() else { return }
+    let j = old
+    j.step_ns -= SILENT_NS
+    a.job = .Some(j)
+}
+
+priv fn cold(questions: u64) needs { Fake } {
+    let s = Fake.peek()
+    s.cold = questions
+    Fake.poke(s)
+}
+
+test "a transform waits for a program that is slow to answer, before it copies and before it pastes" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-slow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = ready(dir.path(), "bad words")?
+        a.trade(mut flow)
+        cold(3)
+        hit(0)
+        a.trade(mut flow)
+        assert FakeSystem.look().pressed.len() == 0 && a.job is .Some(_)
+        turns(mut a, mut flow, 5)
+        assert FakeSystem.look().sent.len() == 1 && FakeSystem.look().pressed.len() == 1
+        cold(3)
+        answer(200, ANSWER)
+        a.trade(mut flow)
+        assert FakeSystem.look().pressed.len() == 1 && a.job is .Some(j) && j.step == .Placing
+        turns(mut a, mut flow, 5)
+        assert Fake.peek().document == "Dear A, Better words. Bye" && Fake.peek().notes.len() == 0
+    }
+}
+
+test "a transform that waits for a silent program never goes into a password field or to another place" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        for pasting in [false, true] {
+            // It turns out to be a password field, the user moves to another program, or it never answers.
+            for how in 0..3 {
+                let dir = std.test.TempDir.with_prefix("td-slow")?
+                defer std.test.TempDir.close_quiet(move dir)
+                let (a, flow) = ready(dir.path(), "bad words")?
+                a.trade(mut flow)
+                let asked = FakeSystem.look().sent.len()
+                let pressed = FakeSystem.look().pressed.len()
+                if !pasting { silent(true) }
+                hit(0)
+                a.trade(mut flow)
+                if pasting {
+                    turns(mut a, mut flow, 5)
+                    silent(true)
+                    while FakeSystem.look().answers.len() <= asked { answer(200, ANSWER) }
+                    a.trade(mut flow)
+                }
+                assert a.job is .Some(j) && j.step == if pasting { .Placing } else { .Waiting }
+                let s = Fake.peek()
+                if how == 0 { s.secure = true }
+                if how == 1 { s.process += 1 }
+                s.silent = how == 2
+                Fake.poke(s)
+                if how == 2 { time_is_up(mut a) }
+                a.trade(mut flow)
+                assert a.job is .None && Fake.peek().document == "Dear A, bad words Bye" && Fake.peek().clipboard == "mine"
+                assert FakeSystem.look().pressed.len() == pressed + if pasting { 1 } else { 0 }
+                // The answer is not lost.
+                assert !pasting || (flow.change is .Some(c) && c.after == "Better words." && c.problem != "")
+                s = Fake.peek()
+                s.secure = false
+                s.silent = false
+                Fake.poke(s)
+            }
+        }
+    }
+}
+
+test "an undo waits for a silent program, and never goes into a password field" {
+    provide { std.sys.Host, Desktop, sql.sqlite.MemoryWith(migrations: tinydictate.flow.migrations()) } {
+        let dir = std.test.TempDir.with_prefix("td-slow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (a, flow) = ready(dir.path(), "")?
+        for secure in [false, true] {
+            let now = std.perf.now_ns()
+            let pressed = FakeSystem.look().pressed.len()
+            a.done = .Some(Done { focus: tinydictate.platform.Typer.focus(), revision: a.revision, before: "one", screen: .None })
+            a.undo = .Some(Undoing { until_ns: now + BACK_WAIT_NS, since_ns: now - STEADY_NS })
+            cold(1)
+            a.try_undo(mut flow)
+            assert a.undo is .Some(u) && u.since_ns >= now && FakeSystem.look().pressed.len() == pressed
+            let s = Fake.peek()
+            s.secure = secure
+            Fake.poke(s)
+            a.undo = .Some(Undoing { until_ns: now + BACK_WAIT_NS, since_ns: now - STEADY_NS })
+            a.try_undo(mut flow)
+            assert a.undo is .Some(_) == secure && FakeSystem.look().pressed.len() == pressed + if secure { 0 } else { 1 }
+        }
     }
 }
 

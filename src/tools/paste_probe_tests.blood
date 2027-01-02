@@ -1,0 +1,18 @@
+/// The probe on the desktop in memory.
+namespace tinydictate.app.paste_probe
+
+test "a program that answers late is asked again, and one that never answers stays silent" {
+    provide { std.sys.Host, tinydictate.app.Desktop } {
+        for secure in [false, true] {
+            let s = tinydictate.app.Fake.peek()
+            s.cold = 2
+            s.secure = secure
+            tinydictate.app.Fake.poke(s)
+            assert settled_field(ANSWER_NS) == if secure { .Secure } else { .Plain }
+        }
+        let s = tinydictate.app.Fake.peek()
+        s.silent = true
+        tinydictate.app.Fake.poke(s)
+        assert settled_field(50_000_000) == .Silent
+    }
+}
